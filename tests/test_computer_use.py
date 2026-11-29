@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import copy
 import ctypes
+import io
 import json
 import os
 import shutil
@@ -424,6 +426,9 @@ class FakeOCR:
         self.available = True
         self._responses = list(responses or [[]])
         self._calls = 0
+
+    def prewarm(self) -> None:
+        pass
 
     def close(self) -> None:
         pass
@@ -1366,6 +1371,250 @@ class TestMacOSLiveIntegration(unittest.TestCase):
                 ov.render(200.0, 200.0, 1.0, "AI", [], time.monotonic())
         finally:
             ov.close()
+
+
+class TestMCPProtocolAndSchemas(unittest.TestCase):
+    def _make_server(self, *, audit_path: str | None = None):
+        eng = mcp.DesktopEngine(
+            bus=False,
+            windows=FakeWindowManager(),
+            capture=MockEncodeCapture(),
+            a11y=FakeA11y(),
+            clipboard=FakeClipboard(),
+            input_driver=FakeInputDriver(),
+            overlay=FakeOverlay(),
+            background=FakeBackground(),
+            ocr=FakeOCR(),
+        )
+        eng._audit_path = audit_path
+        return mcp.MCPServer(engine=eng), eng
+
+    def test_tools_handler_parity_schemas_and_version(self):
+        srv, _ = self._make_server()
+        tool_names = [t["name"] for t in mcp.TOOLS]
+        self.assertEqual(len(tool_names), len(set(tool_names)), "Duplicate tool names in TOOLS")
+        self.assertEqual(set(tool_names), set(srv.handlers.keys()))
+
+        by_name: dict[str, dict[str, Any]] = {}
+        for tool in mcp.TOOLS:
+            self.assertIsInstance(tool["name"], str)
+            self.assertTrue(tool["name"])
+            self.assertIsInstance(tool["description"], str)
+            self.assertTrue(tool["description"])
+            schema = tool["inputSchema"]
+            self.assertIsInstance(schema, dict)
+            self.assertEqual(schema.get("type"), "object")
+            props = schema.get("properties")
+            self.assertIsInstance(props, dict)
+            for prop_name, prop_schema in props.items():
+                self.assertIsInstance(prop_schema, dict, f"Invalid property schema for {tool['name']}.{prop_name}")
+                self.assertTrue(
+                    "type" in prop_schema or "oneOf" in prop_schema,
+                    f"Missing type/oneOf for {tool['name']}.{prop_name}",
+                )
+            by_name[tool["name"]] = tool
+
+        # Verify aligned schema fields match runtime implementation
+        settle_schema = by_name["desktop_act"]["inputSchema"]["properties"]["settle"]
+        self.assertEqual(settle_schema.get("default"), "fast_flip")
+        str_branch = next(b for b in settle_schema["oneOf"] if b.get("type") == "string")
+        self.assertIn("fast_flip", str_branch["enum"])
+        self.assertEqual(
+            by_name["desktop_windows"]["inputSchema"]["properties"].get("wait_ms"),
+            {"type": "integer", "default": 500},
+        )
+        self.assertIn("ocr", by_name["desktop_status"]["description"].lower())
+
+        plugin_meta = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(plugin_meta["version"], mcp.SERVER_VERSION)
+
+    def test_jsonrpc_validation_ping_notifications_and_errors(self):
+        srv, _ = self._make_server()
+
+        # -32600 Invalid Request: non-object payloads and missing/non-string method
+        for bad_req in ("not-an-object", [1, 2], 42, None):
+            resp = srv.handle_request(bad_req)
+            self.assertEqual(resp["error"]["code"], -32600)
+            self.assertIsNone(resp["id"])
+
+        for req_id, bad_method_req in (
+            (10, {"jsonrpc": "2.0", "id": 10}),
+            (11, {"jsonrpc": "2.0", "id": 11, "method": 99}),
+            (12, {"jsonrpc": "2.0", "id": 12, "method": ""}),
+        ):
+            resp = srv.handle_request(bad_method_req)
+            self.assertEqual(resp["id"], req_id)
+            self.assertEqual(resp["error"]["code"], -32600)
+
+        # -32602 Invalid params: non-dict params (including falsy values like [] or "")
+        for idx, bad_params in enumerate(([], ["x"], "", "bad", 0, 123, False), start=20):
+            resp_init = srv.handle_request({"jsonrpc": "2.0", "id": idx, "method": "initialize", "params": bad_params})
+            self.assertEqual(resp_init["id"], idx)
+            self.assertEqual(resp_init["error"]["code"], -32602)
+
+            resp_call = srv.handle_request({"jsonrpc": "2.0", "id": idx + 100, "method": "tools/call", "params": bad_params})
+            self.assertEqual(resp_call["id"], idx + 100)
+            self.assertEqual(resp_call["error"]["code"], -32602)
+
+        # -32602 Invalid params: bad tool name or non-dict arguments
+        for idx, bad_name in enumerate((None, "", 123, ["desktop_status"]), start=40):
+            resp = srv.handle_request({
+                "jsonrpc": "2.0",
+                "id": idx,
+                "method": "tools/call",
+                "params": {"name": bad_name, "arguments": {}},
+            })
+            self.assertEqual(resp["id"], idx)
+            self.assertEqual(resp["error"]["code"], -32602)
+
+        for idx, bad_args in enumerate(([], ["x"], "", "bad", 0, 123, False), start=50):
+            resp = srv.handle_request({
+                "jsonrpc": "2.0",
+                "id": idx,
+                "method": "tools/call",
+                "params": {"name": "desktop_status", "arguments": bad_args},
+            })
+            self.assertEqual(resp["id"], idx)
+            self.assertEqual(resp["error"]["code"], -32602)
+
+        # Omitted or null arguments default cleanly to {}
+        for idx, params in (
+            (60, {"name": "desktop_status"}),
+            (61, {"name": "desktop_status", "arguments": None}),
+        ):
+            resp = srv.handle_request({"jsonrpc": "2.0", "id": idx, "method": "tools/call", "params": params})
+            self.assertEqual(resp["id"], idx)
+            self.assertFalse(resp["result"]["isError"])
+
+        # -32601 Method / Tool not found
+        r_method = srv.handle_request({"jsonrpc": "2.0", "id": 70, "method": "no/such_method"})
+        self.assertEqual(r_method["error"]["code"], -32601)
+        r_tool = srv.handle_request({
+            "jsonrpc": "2.0",
+            "id": 71,
+            "method": "tools/call",
+            "params": {"name": "desktop_missing", "arguments": {}},
+        })
+        self.assertEqual(r_tool["error"]["code"], -32601)
+
+        # ping and notification suppression
+        self.assertEqual(
+            srv.handle_request({"jsonrpc": "2.0", "id": 80, "method": "ping"}),
+            {"jsonrpc": "2.0", "id": 80, "result": {}},
+        )
+        self.assertIsNone(srv.handle_request({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        self.assertIsNone(srv.handle_request({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}}))
+        self.assertIsNone(srv.handle_request({"jsonrpc": "2.0", "method": "custom/notification"}))
+
+        # Handler exceptions surface as tool result with isError=True
+        srv.handlers["desktop_status"] = lambda _args: (_ for _ in ()).throw(RuntimeError("boom-handler"))
+        r_err = srv.handle_request({
+            "jsonrpc": "2.0",
+            "id": 90,
+            "method": "tools/call",
+            "params": {"name": "desktop_status", "arguments": {}},
+        })
+        self.assertEqual(r_err["id"], 90)
+        self.assertTrue(r_err["result"]["isError"])
+        self.assertIn("boom-handler", r_err["result"]["content"][0]["text"])
+
+    def test_serve_stdio_defensive_internal_error_handler(self):
+        srv, _ = self._make_server()
+        real_handle = srv.handle_request
+
+        def flaky_handle(req):
+            if isinstance(req, dict) and req.get("id") == 1:
+                raise RuntimeError("unexpected-dispatch-failure")
+            return real_handle(req)
+
+        stdin_buf = io.StringIO(
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}) + "\n"
+            + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}) + "\n"
+        )
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"COMPUTER_USE_HOT_RELOAD": "0"}),
+            mock.patch.object(srv, "handle_request", side_effect=flaky_handle),
+            mock.patch.object(sys, "stdin", stdin_buf),
+            mock.patch.object(sys, "stdout", stdout_buf),
+        ):
+            srv.serve_stdio()
+
+        lines = [json.loads(ln) for ln in stdout_buf.getvalue().splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0]["id"], 1)
+        self.assertEqual(lines[0]["error"]["code"], -32603)
+        self.assertIn("unexpected-dispatch-failure", lines[0]["error"]["message"])
+        self.assertEqual(lines[1], {"jsonrpc": "2.0", "id": 2, "result": {}})
+
+    def test_audit_redacts_nested_text_without_mutating_args(self):
+        with tempfile.TemporaryDirectory() as td:
+            audit_file = os.path.join(td, "audit.jsonl")
+            _, eng = self._make_server(audit_path=audit_file)
+            secret_top = "TOP_SECRET_" + "0" * 44
+            secret_step = "STEP_SECRET_" + "1" * 40
+            secret_val = "VALUE_SECRET_" + "2" * 35
+            secret_type_text = "TYPETEXT_SECRET_" + "3" * 45
+            secret_repeat = "REPEAT_SECRET_" + "4" * 32
+            secret_nested = "NESTED_SECRET_" + "5" * 38
+            short_exact = "x" * 40
+
+            args: dict[str, Any] = {
+                "text": secret_top,
+                "steps": [
+                    {"op": "type", "text": secret_step},
+                    {"op": "type", "text": short_exact},
+                    {"op": "click_and_type", "target": "Search", "value": secret_val},
+                    {"op": "wait_and_click", "text": "Submit", "type_text": secret_type_text},
+                    {
+                        "op": "repeat",
+                        "count": 2,
+                        "steps": [
+                            {"op": "type", "text": secret_repeat},
+                            {
+                                "op": "repeat",
+                                "count": 1,
+                                "steps": [{"op": "click_and_type", "target": "Box", "value": secret_nested}],
+                            },
+                        ],
+                    },
+                ],
+            }
+            snapshot = copy.deepcopy(args)
+            eng.audit("desktop_act", args, True, 4.2)
+
+            # Input payload must remain completely unmutated
+            self.assertEqual(args, snapshot)
+
+            raw_log = Path(audit_file).read_text(encoding="utf-8")
+            for secret in (secret_top, secret_step, secret_val, secret_type_text, secret_repeat, secret_nested):
+                self.assertNotIn(secret, raw_log)
+
+            rec = json.loads(raw_log.splitlines()[0])
+            logged_args = rec["args"]
+            self.assertEqual(logged_args["text"], f"<{len(secret_top)} chars>")
+            steps = logged_args["steps"]
+            self.assertEqual(steps[0]["text"], f"<{len(secret_step)} chars>")
+            self.assertEqual(steps[1]["text"], short_exact)
+            self.assertEqual(steps[2]["target"], "Search")
+            self.assertEqual(steps[2]["value"], f"<{len(secret_val)} chars>")
+            self.assertEqual(steps[3]["text"], "Submit")
+            self.assertEqual(steps[3]["type_text"], f"<{len(secret_type_text)} chars>")
+            self.assertEqual(steps[4]["steps"][0]["text"], f"<{len(secret_repeat)} chars>")
+            self.assertEqual(steps[4]["steps"][1]["steps"][0]["value"], f"<{len(secret_nested)} chars>")
+
+    def test_save_quick_screenshot_writes_complete_bytes(self):
+        _, eng = self._make_server()
+        frame = SyntheticCapture._make_frame(320, 200, (15, 25, 35, 255))
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(mcp.tempfile, "gettempdir", return_value=td):
+                saved = eng._save_quick_screenshot(frame, cursor_pos=(10, 20))
+            self.assertIsNotNone(saved)
+            dst, scope_label = saved
+            self.assertEqual(scope_label, "last_image")
+            self.assertEqual(Path(dst).read_bytes(), b"\xff\xd8\xff\xe0MOCKJPEG\xff\xd9")
+            # Atomic replace leaves no stray .tmp file behind
+            self.assertEqual([p.name for p in Path(td).iterdir()], [Path(dst).name])
 
 
 @unittest.skipUnless(sys.platform in ("win32", "darwin") or os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"), "Requires live desktop")

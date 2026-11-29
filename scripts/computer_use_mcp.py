@@ -320,13 +320,30 @@ class DesktopEngine:
             diff=diff,
         )
 
+    _AUDIT_REDACT_KEYS = frozenset({"text", "value", "type_text"})
+
+    @classmethod
+    def _sanitize_audit_args(cls, obj: Any, _depth: int = 0) -> Any:
+        """Recursively redact long text/value/type_text strings in audit payloads without mutating inputs."""
+        if _depth > 16:
+            return "<max-depth>"
+        if isinstance(obj, dict):
+            out: dict[str, Any] = {}
+            for k, v in obj.items():
+                if k in cls._AUDIT_REDACT_KEYS and isinstance(v, str) and len(v) > 40:
+                    out[k] = f"<{len(v)} chars>"
+                else:
+                    out[k] = cls._sanitize_audit_args(v, _depth + 1)
+            return out
+        if isinstance(obj, (list, tuple)):
+            return [cls._sanitize_audit_args(item, _depth + 1) for item in obj]
+        return obj
+
     def audit(self, tool: str, args: dict[str, Any], ok: bool, elapsed_ms: float, error: str | None = None) -> None:
         if not self._audit_path:
             return
         try:
-            safe_args = dict(args)
-            if "text" in safe_args and isinstance(safe_args["text"], str) and len(safe_args["text"]) > 40:
-                safe_args["text"] = f"<{len(safe_args['text'])} chars>"
+            safe_args = self._sanitize_audit_args(args)
             rec = {
                 "ts": round(time.time(), 3),
                 "tool": tool,
@@ -676,12 +693,15 @@ class DesktopEngine:
             uid_tag = str(os.getuid()) if hasattr(os, "getuid") else "user"
             dst = os.path.join(tempfile.gettempdir(), f"computer-use-last-{uid_tag}.jpg")
             tmp = f"{dst}.{os.getpid()}.tmp"
-            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
             fd = os.open(tmp, flags, 0o600)
             try:
-                os.write(fd, raw)
-            finally:
+                f = os.fdopen(fd, "wb")
+            except Exception:
                 os.close(fd)
+                raise
+            with f:
+                f.write(raw)
             os.replace(tmp, dst)
             self.last_image_rect = (frame.origin_x, frame.origin_y, frame.logical_width, frame.logical_height)
             vx, vy, vw, vh = self._virtual_bounds()
@@ -2232,7 +2252,7 @@ TOOLS: list[dict[str, Any]] = [
                 "fast": {"type": "boolean", "default": False, "description": "Instant 0ms cursor snap and skip settle/diff for maximum speed."},
                 "smooth": {"type": "boolean", "default": True},
                 "independent_cursor": {"type": "boolean", "default": True},
-                "settle": {"oneOf": [{"type": "string", "enum": ["smart", "none"]}, {"type": "integer"}], "default": "none"},
+                "settle": {"oneOf": [{"type": "string", "enum": ["fast_flip", "smart", "none"]}, {"type": "integer"}], "default": "fast_flip"},
                 "observe": {"type": "string", "enum": ["auto", "ax", "ocr", "vision", "crop_changed", "none"], "default": "auto"},
                 "verify_change": {"type": "boolean", "default": False},
                 "detect_takeover": {"type": "boolean", "default": False},
@@ -2293,6 +2313,7 @@ TOOLS: list[dict[str, Any]] = [
                 "h": {"type": "integer"},
                 "command": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
                 "wait_app": {"type": "string"},
+                "wait_ms": {"type": "integer", "default": 500},
                 "timeout_ms": {"type": "integer", "default": 4000},
             },
         },
@@ -2333,7 +2354,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "desktop_status",
-        "description": "Report OS, active backends (capture, input, windows, clipboard, a11y, cursor_overlay, background), and screen geometry.",
+        "description": "Report OS, active backends (capture, input, windows, clipboard, a11y, ocr, cursor_overlay, background), and screen geometry.",
         "inputSchema": {"type": "object", "properties": {}},
     },
 ]
@@ -2359,7 +2380,22 @@ class MCPServer:
             return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: expected JSON object"}}
         method = req.get("method")
         req_id = req.get("id")
-        params = req.get("params") or {}
+        if not isinstance(method, str) or not method:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32600, "message": "Invalid Request: missing or invalid method"},
+            }
+        raw_params = req.get("params")
+        if raw_params is not None and not isinstance(raw_params, dict):
+            if req_id is None and method.startswith("notifications/"):
+                return None
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: expected JSON object"},
+            }
+        params: dict[str, Any] = raw_params or {}
 
         if method == "notifications/initialized":
             return None
@@ -2381,7 +2417,20 @@ class MCPServer:
             return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
         if method == "tools/call":
             name = params.get("name")
-            arguments = params.get("arguments") or {}
+            if not isinstance(name, str) or not name:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "Invalid params: 'name' must be a non-empty string"},
+                }
+            raw_arguments = params.get("arguments")
+            if raw_arguments is not None and not isinstance(raw_arguments, dict):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "Invalid params: 'arguments' must be a JSON object"},
+                }
+            arguments: dict[str, Any] = raw_arguments or {}
             handler = self.handlers.get(name)
             if not handler:
                 return {
@@ -2485,7 +2534,15 @@ class MCPServer:
                         active_srv.engine.ocr.prewarm()
                         if hasattr(active_srv.engine.input, "prewarm"):
                             active_srv.engine.input.prewarm()
-                resp = active_srv.handle_request(req)
+                try:
+                    resp = active_srv.handle_request(req)
+                except Exception as exc:
+                    req_id = req.get("id") if isinstance(req, dict) else None
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32603, "message": f"Internal error: {exc}"},
+                    }
                 if resp is not None:
                     sys.stdout.write(json.dumps(resp, separators=(",", ":")) + "\n")
                     sys.stdout.flush()
