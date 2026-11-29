@@ -1,0 +1,977 @@
+"""Comprehensive cross-platform unit tests for DesktopEngine tools and helper paths."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS = ROOT / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import a11y
+import capture
+import computer_use_mcp as mcp
+import fast_ocr
+import uinput_driver
+
+
+def _make_frame(
+    w: int = 320,
+    h: int = 200,
+    color: tuple[int, int, int, int] = (30, 40, 50, 255),
+    *,
+    ox: int = 0,
+    oy: int = 0,
+    scale: float = 1.0,
+    backend: str = "synthetic",
+) -> capture.Frame:
+    arr = np.zeros((h, w, 4), dtype=np.uint8)
+    arr[:, :] = color
+    return capture.Frame(
+        rgba=arr,
+        origin_x=ox,
+        origin_y=oy,
+        width=w,
+        height=h,
+        scale=scale,
+        backend=backend,
+        capture_ms=0.5,
+    )
+
+
+def _make_elem(
+    ref: int,
+    name: str,
+    bbox: list[int],
+    *,
+    role: str = "button",
+    value: str = "",
+    states: list[str] | None = None,
+) -> dict[str, Any]:
+    x, y, w, h = bbox
+    return {
+        "ref": ref,
+        "role": role,
+        "name": name,
+        "value": value,
+        "states": list(states or []),
+        "bbox": list(bbox),
+        "center": [x + w // 2, y + h // 2],
+    }
+
+
+class RecordingWindowManager:
+    def __init__(
+        self,
+        bounds: tuple[int, int, int, int] = (0, 0, 1920, 1080),
+        cursor: tuple[int, int] = (500, 400),
+        active: dict[str, Any] | None = None,
+        windows: list[dict[str, Any]] | None = None,
+    ):
+        self.backend = "mock-wm"
+        self._bounds = bounds
+        self._cursor = cursor
+        default_win = {
+            "id": "win-1",
+            "title": "notes.txt - Kate",
+            "app": "kate",
+            "pid": 1234,
+            "x": 100,
+            "y": 50,
+            "w": 1000,
+            "h": 800,
+            "active": True,
+            "minimized": False,
+            "fullscreen": False,
+        }
+        self._active = default_win if active is None else active
+        self._windows = list(windows) if windows is not None else ([self._active] if self._active else [])
+        self.controls: list[tuple[str, dict[str, Any]]] = []
+        self.launches: list[tuple[Any, dict[str, Any]]] = []
+        self.find_calls: list[dict[str, Any]] = []
+        self.fail_focus = False
+
+    def virtual_bounds(self) -> tuple[int, int, int, int]:
+        return self._bounds
+
+    def screen_size(self) -> tuple[int, int]:
+        return self._bounds[2], self._bounds[3]
+
+    def cursor_pos(self) -> tuple[int, int]:
+        return self._cursor
+
+    def state(self) -> dict[str, Any]:
+        vx, vy, vw, vh = self._bounds
+        return {
+            "screen": {"x": vx, "y": vy, "w": vw, "h": vh},
+            "cursor": {"x": self._cursor[0], "y": self._cursor[1]},
+            "windows": list(self._windows),
+            "active": self._active,
+        }
+
+    def find_window(self, *, window_id=None, app=None, title=None):
+        self.find_calls.append({"window_id": window_id, "app": app, "title": title})
+        for w in self._windows:
+            if window_id is not None and w["id"] == window_id:
+                return w
+            if app is not None and app.lower() in (w.get("app") or "").lower():
+                return w
+            if title is not None and title.lower() in (w.get("title") or "").lower():
+                return w
+        return None
+
+    def control(self, action: str, **kwargs):
+        self.controls.append((action, kwargs))
+        if action == "focus" and self.fail_focus:
+            raise RuntimeError("window not running")
+        target = self._active or {"id": "win-0", "app": kwargs.get("app") or "app", "title": kwargs.get("title") or ""}
+        return {**target, "action": action}
+
+    def launch(self, command, **kwargs):
+        self.launches.append((command, kwargs))
+        return {"pid": 9999, "command": command, "window": self._active}
+
+
+class RecordingCapture(capture.ScreenCapture):
+    def __init__(self, frames: list[capture.Frame] | None = None, *, backend: str = "synthetic"):
+        self._bus = None
+        self._kwin_ss = None
+        self._backend = backend
+        self._last_thumb = None
+        self._last_frame_rect = None
+        self._jpeg_needs_rgb = False
+        self._tj = capture.TurboJpegEncoder()
+        self._frames = list(frames or [_make_frame(320, 200)])
+        self._idx = 0
+        self.capture_calls: list[dict[str, Any]] = []
+        self.encode_calls: list[dict[str, Any]] = []
+
+    def capture(self, **kwargs) -> capture.Frame:
+        self.capture_calls.append(dict(kwargs))
+        f = self._frames[min(self._idx, len(self._frames) - 1)]
+        self._idx += 1
+        return f
+
+    def encode(self, frame, *, max_width=1280, fmt="jpeg", quality=75, annotations=None, grid=False, cursor=None):
+        self.encode_calls.append({
+            "frame_rect": (frame.origin_x, frame.origin_y, frame.width, frame.height),
+            "max_width": max_width,
+            "fmt": fmt,
+            "quality": quality,
+            "annotations": annotations,
+            "grid": grid,
+            "cursor": cursor,
+        })
+        raw = b"\xff\xd8\xff\xe0MOCKJPEG\xff\xd9" if fmt == "jpeg" else b"\x89PNGMOCKIEND"
+        return {
+            "data_b64": base64.b64encode(raw).decode("ascii"),
+            "mime_type": "image/jpeg" if fmt == "jpeg" else "image/png",
+            "bytes": len(raw),
+            "image_w": min(frame.width, max_width),
+            "image_h": frame.height,
+            "capture_ms": frame.capture_ms,
+            "encode_ms": 0.1,
+            "total_ms": frame.capture_ms + 0.1,
+        }
+
+
+class RecordingA11y:
+    def __init__(self, elements: list[dict[str, Any]] | None = None, *, available: bool = True, is_diff: bool = False):
+        self.available = available
+        self._elements = list(elements or [])
+        self._ref_map = {e["ref"]: e for e in self._elements}
+        self._is_diff = is_diff
+        self.actions: list[tuple[int, str | None]] = []
+        self.snapshot_calls: list[dict[str, Any]] = []
+
+    def get_ref(self, ref_id: int):
+        return self._ref_map.get(int(ref_id))
+
+    def find_by_text(self, query: str):
+        q = query.lower()
+        for e in self._ref_map.values():
+            if q in e["name"].lower():
+                return e
+        return None
+
+    def do_action(self, ref_id: int, action_name=None):
+        self.actions.append((ref_id, action_name))
+        return {"ok": True, "ref": ref_id, "action": action_name or "click"}
+
+    def snapshot(self, **kwargs):
+        self.snapshot_calls.append(dict(kwargs))
+        elems = self._elements
+        if kwargs.get("find"):
+            q = str(kwargs["find"]).lower()
+            elems = [e for e in elems if q in e["name"].lower()]
+        return {
+            "available": self.available,
+            "window_key": kwargs.get("window_id") or "win-1",
+            "elements": elems,
+            "text_lines": [],
+            "formatted": "\n".join(a11y.A11yTree._format_elem(e) for e in elems) or "(empty)",
+            "is_diff": self._is_diff,
+            "visited": len(elems),
+            "elapsed_ms": 0.9,
+        }
+
+
+class RecordingClipboard:
+    def __init__(self, initial: str = "initial-clip", backend: str = "mock"):
+        self.backend = backend
+        self.value = initial
+        self.history: list[str] = []
+
+    def get_text(self) -> str:
+        return self.value
+
+    def set_text(self, text: str) -> None:
+        self.value = text
+        self.history.append(text)
+
+
+class RecordingInput:
+    def __init__(self, layout: str = "us"):
+        self.backend = "mock-input"
+        self.layout = layout
+        self._last_pos: tuple[int, int] | None = None
+        self.events: list[tuple[str, Any]] = []
+
+    def close(self) -> None:
+        pass
+
+    def move(self, x: int, y: int) -> tuple[int, int]:
+        self._last_pos = (x, y)
+        self.events.append(("move", (x, y)))
+        return x, y
+
+    def click(self, x=None, y=None, *, button="left", count=1, modifiers=None):
+        if x is not None and y is not None:
+            self._last_pos = (x, y)
+        self.events.append(("click", (x, y, button, count, modifiers)))
+        return (x, y) if x is not None and y is not None else None
+
+    def drag(self, x1, y1, x2, y2, *, button="left", duration_ms=140, steps=14, on_step=None):
+        self._last_pos = (x2, y2)
+        if on_step:
+            on_step(x2, y2)
+        self.events.append(("drag", (x1, y1, x2, y2, button)))
+        return (x1, y1), (x2, y2)
+
+    def scroll(self, direction="down", clicks=5, *, x=None, y=None):
+        self.events.append(("scroll", (direction, clicks, x, y)))
+
+    def hotkey(self, keys, *, count=1):
+        self.events.append(("hotkey", (keys, count)))
+
+    def type_keys(self, text, *, key_delay_ms=0):
+        self.events.append(("type_keys", text))
+
+    def is_pure_ascii_typable(self, text: str) -> bool:
+        return all(uinput_driver.char_to_uinput(ch, layout=self.layout) is not None for ch in text)
+
+
+class RecordingOverlay:
+    def __init__(self):
+        self.backend = "mock-overlay"
+        self.moves: list[tuple[float, float, str]] = []
+        self.clicks: list[tuple[float, float, str, bool]] = []
+
+    def show_move(self, x: float, y: float, label: str = "AI") -> None:
+        self.moves.append((x, y, label))
+
+    def show_click(self, x: float, y: float, *, button: str = "left", double: bool = False) -> None:
+        self.clicks.append((x, y, button, double))
+
+    def close(self) -> None:
+        pass
+
+
+class RecordingBackground:
+    def __init__(self, frames: list[capture.Frame] | None = None):
+        self.active = True
+        self.size = (1280, 720)
+        self._frames = list(frames or [_make_frame(320, 200, (15, 25, 35, 255), backend="mock-bg")])
+        self._idx = 0
+        self.events: list[tuple[str, Any]] = []
+        self.capture_areas: list[Any] = []
+
+    def status(self):
+        return {"active": self.active, "backend": "mock-bg", "size": list(self.size)}
+
+    def start(self, width=1920, height=1080):
+        self.active = True
+        self.size = (width, height)
+        self.events.append(("start", (width, height)))
+        return self.status()
+
+    def attach(self, **kwargs):
+        self.active = True
+        self.events.append(("attach", kwargs))
+        return {"attached": True, **kwargs, **self.status()}
+
+    def stop(self):
+        self.active = False
+        self.events.append(("stop", None))
+        return {"active": False}
+
+    def launch(self, cmd, **kwargs):
+        self.events.append(("launch", (cmd, kwargs)))
+        return {"pid": 4242, "command": cmd, **kwargs}
+
+    def capture(self, area=None):
+        self.capture_areas.append(area)
+        f = self._frames[min(self._idx, len(self._frames) - 1)]
+        self._idx += 1
+        return f
+
+    def move(self, x, y):
+        self.events.append(("move", (x, y)))
+        return x, y
+
+    def click(self, x, y, *, button="left", count=1):
+        self.events.append(("click", (x, y, button, count)))
+        return x, y
+
+    def drag(self, x1, y1, x2, y2, *, button="left", duration_ms=120, steps=10):
+        self.events.append(("drag", (x1, y1, x2, y2, button)))
+        return (x1, y1), (x2, y2)
+
+    def scroll(self, direction="down", clicks=5, *, x=None, y=None):
+        self.events.append(("scroll", (direction, clicks, x, y)))
+
+    def type_text(self, text):
+        self.events.append(("type_text", text))
+
+    def hotkey(self, keys, *, count=1):
+        self.events.append(("hotkey", (keys, count)))
+
+
+class RecordingOCR:
+    def __init__(self, words: list[dict[str, Any]] | None = None, *, available: bool = True, backend_name: str = "mock-ocr"):
+        self.available = available
+        self.backend_name = backend_name
+        self._words = list(words or [])
+        self.scans = 0
+
+    def prewarm(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    def scan_frame(self, frame, *, min_conf: float = 35.0) -> list[dict[str, Any]]:
+        self.scans += 1
+        return list(self._words)
+
+    def find_text(self, frame, query: str) -> dict[str, Any] | None:
+        return fast_ocr.match_ocr_phrase(self.scan_frame(frame), query)
+
+
+def _build_engine(
+    *,
+    bounds: tuple[int, int, int, int] = (0, 0, 1920, 1080),
+    cursor: tuple[int, int] = (500, 400),
+    active: dict[str, Any] | None = None,
+    windows: list[dict[str, Any]] | None = None,
+    frames: list[capture.Frame] | None = None,
+    bg_frames: list[capture.Frame] | None = None,
+    elements: list[dict[str, Any]] | None = None,
+    a11y_available: bool = True,
+    a11y_diff: bool = False,
+    ocr_words: list[dict[str, Any]] | None = None,
+    ocr_available: bool = True,
+    clip_initial: str = "initial-clip",
+):
+    wm = RecordingWindowManager(bounds=bounds, cursor=cursor, active=active, windows=windows)
+    cap = RecordingCapture(frames=frames)
+    ax = RecordingA11y(elements=elements, available=a11y_available, is_diff=a11y_diff)
+    clip = RecordingClipboard(initial=clip_initial)
+    inp = RecordingInput()
+    ov = RecordingOverlay()
+    bg = RecordingBackground(frames=bg_frames)
+    ocr = RecordingOCR(words=ocr_words, available=ocr_available)
+    eng = mcp.DesktopEngine(
+        bus=False,
+        windows=wm,
+        capture=cap,
+        a11y=ax,
+        clipboard=clip,
+        input_driver=inp,
+        overlay=ov,
+        background=bg,
+        ocr=ocr,
+    )
+    return eng, wm, cap, ax, clip, inp, ov, bg, ocr
+
+
+class TestDesktopStatusAndClipboard(unittest.TestCase):
+    def test_tool_status_linux_windows_and_macos_branches(self):
+        elems = [_make_elem(1, "OK", [10, 10, 40, 20])]
+        eng, *_ = _build_engine(bounds=(-1920, -200, 3840, 1280), elements=elems)
+        eng.last_image_rect = (10, 20, 300, 200)
+
+        # Linux Wayland / X11 / headless session detection
+        eng._is_windows = False
+        eng._is_macos = False
+        with mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-0", "XDG_CURRENT_DESKTOP": "KDE"}, clear=False):
+            info_wl = json.loads(eng.tool_status({})[0]["text"])
+        self.assertEqual(info_wl["session"], "wayland")
+        self.assertEqual(info_wl["desktop"], "KDE")
+        self.assertEqual(info_wl["screen"], {"x": -1920, "y": -200, "w": 3840, "h": 1280})
+        self.assertEqual(info_wl["backends"]["a11y"], "atspi2")
+        self.assertEqual(info_wl["backends"]["ocr"], "mock-ocr")
+        self.assertEqual(info_wl["cached_refs"], 1)
+        self.assertEqual(info_wl["last_image_rect"], [10, 20, 300, 200])
+
+        with mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "", "DISPLAY": ":0"}, clear=False):
+            info_x11 = json.loads(eng.tool_status({})[0]["text"])
+        self.assertEqual(info_x11["session"], "x11")
+
+        with mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "", "DISPLAY": ""}, clear=False):
+            info_hl = json.loads(eng.tool_status({})[0]["text"])
+        self.assertEqual(info_hl["session"], "headless")
+
+        # Windows branch
+        eng._is_windows = True
+        eng._is_macos = False
+        info_win = json.loads(eng.tool_status({})[0]["text"])
+        self.assertEqual(info_win["session"], "windows-win32")
+        self.assertEqual(info_win["desktop"], "Windows")
+        self.assertEqual(info_win["backends"]["a11y"], "uia-com")
+        self.assertIsNone(info_win["uinput_writable"])
+
+        # macOS branch (with mocked mac_ver and unavailable a11y)
+        eng._is_windows = False
+        eng._is_macos = True
+        eng.a11y.available = False
+        with mock.patch.object(mcp.platform, "mac_ver", return_value=("15.3", ("", "", ""), "arm64")):
+            info_mac = json.loads(eng.tool_status({})[0]["text"])
+        self.assertEqual(info_mac["session"], "macos-aqua")
+        self.assertEqual(info_mac["desktop"], "macOS 15.3")
+        self.assertEqual(info_mac["backends"]["a11y"], "unavailable")
+        self.assertIsNone(info_mac["uinput_writable"])
+
+    def test_tool_clipboard_get_set_clear_and_cancel_pending_restore(self):
+        eng, _, _, _, clip, *_ = _build_engine(clip_initial="hello-clip")
+
+        # Default action is get
+        self.assertEqual(eng.tool_clipboard({})[0]["text"], "hello-clip")
+        self.assertEqual(eng.tool_clipboard({"action": "get"})[0]["text"], "hello-clip")
+
+        # Pending async restore must be canceled by explicit set and clear
+        t1 = threading.Timer(10.0, lambda: None)
+        t1.daemon = True
+        t1.start()
+        eng._clip_restore_timer = t1
+        eng._clip_saved_orig = "stale-orig"
+        try:
+            res_set = eng.tool_clipboard({"action": "set", "text": "new-value"})[0]["text"]
+            self.assertIn("9 chars", res_set)
+            self.assertEqual(clip.value, "new-value")
+            self.assertIsNone(eng._clip_restore_timer)
+            self.assertIsNone(eng._clip_saved_orig)
+            self.assertTrue(t1.finished.is_set())
+        finally:
+            t1.cancel()
+
+        t2 = threading.Timer(10.0, lambda: None)
+        t2.daemon = True
+        t2.start()
+        eng._clip_restore_timer = t2
+        eng._clip_saved_orig = "stale-orig-2"
+        try:
+            res_clear = eng.tool_clipboard({"action": "clear"})[0]["text"]
+            self.assertIn("cleared", res_clear)
+            self.assertEqual(clip.value, "")
+            self.assertIsNone(eng._clip_restore_timer)
+            self.assertIsNone(eng._clip_saved_orig)
+            self.assertTrue(t2.finished.is_set())
+        finally:
+            t2.cancel()
+
+        for bad_act in ("paste", 123):
+            with self.assertRaisesRegex(ValueError, "Unsupported clipboard action"):
+                eng.tool_clipboard({"action": bad_act})
+
+
+class TestDesktopWindowsAndBackground(unittest.TestCase):
+    def test_tool_windows_list_launch_control_and_validation(self):
+        wins = [
+            {
+                "id": f"w-{i}",
+                "title": f"Window {i}",
+                "app": f"app{i}",
+                "pid": 1000 + i,
+                "x": i * 10,
+                "y": 0,
+                "w": 400,
+                "h": 300,
+                "active": i == 0,
+                "minimized": i == 1,
+                "fullscreen": i == 2,
+            }
+            for i in range(22)
+        ]
+        eng, wm, _, _, _, _, _, bg, _ = _build_engine(active=wins[0], windows=wins)
+        eng._is_windows = False
+        eng._is_macos = False
+
+        # List formats screen, cursor, active, flags, and truncates past max_windows=20
+        txt = eng.tool_windows({})[0]["text"]
+        self.assertIn("SCREEN: 1920x1080", txt)
+        self.assertIn("WINDOWS (22):", txt)
+        self.assertIn("[ACTIVE]", txt)
+        self.assertIn("[min]", txt)
+        self.assertIn("[fs]", txt)
+        self.assertIn("+2 more", txt)
+        self.assertEqual(mcp.format_windows_compact([]), "(none)")
+
+        # Launch: foreground Linux, background Linux, missing command
+        res_fg = json.loads(eng.tool_windows({"action": "launch", "command": "kate", "wait_app": "kate", "timeout_ms": 2000})[0]["text"])
+        self.assertEqual(res_fg["command"], "kate")
+        self.assertEqual(wm.launches[-1], ("kate", {"wait_app": "kate", "timeout_ms": 2000}))
+
+        res_bg_linux = json.loads(eng.tool_windows({"action": "launch", "command": "xterm", "background": True, "wait_ms": 250})[0]["text"])
+        self.assertEqual(res_bg_linux["command"], "xterm")
+        self.assertEqual(bg.events[-1], ("launch", ("xterm", {"wait_ms": 250})))
+
+        with self.assertRaisesRegex(ValueError, "Missing 'command'"):
+            eng.tool_windows({"action": "launch"})
+
+        # Launch with background=True on macOS passes background=True and attaches window
+        eng._is_macos = True
+        eng.last_bg_image_rect = (0, 0, 100, 100)
+        eng.tool_windows({"action": "launch", "command": "Safari", "background": True})
+        self.assertEqual(wm.launches[-1][1].get("background"), True)
+        self.assertIsNone(eng.last_bg_image_rect)
+        self.assertEqual(bg.events[-1], ("attach", {"window_id": "w-0"}))
+
+        # Window control actions forward coordinates and reject unknown actions
+        for act in ("focus", "minimize", "maximize", "unmaximize", "close", "move_resize"):
+            res_ctl = json.loads(
+                eng.tool_windows({"action": act, "app": "app0", "x": 10, "y": 20, "w": 600, "h": 400})[0]["text"]
+            )
+            self.assertEqual(res_ctl["action"], act)
+        self.assertEqual(wm.controls[-1][0], "move_resize")
+        self.assertEqual(wm.controls[-1][1]["w"], 600)
+
+        for bad_act in ("teleport", 42):
+            with self.assertRaisesRegex(ValueError, "Unsupported window action"):
+                eng.tool_windows({"action": bad_act})
+
+    def test_tool_background_linux_windows_and_macos_actions(self):
+        eng, wm, _, _, _, _, _, bg, _ = _build_engine()
+
+        # Status & stop clear last_bg_image_rect
+        st = json.loads(eng.tool_background({})[0]["text"])
+        self.assertTrue(st["active"])
+        eng.last_bg_image_rect = (0, 0, 800, 600)
+        stopped = json.loads(eng.tool_background({"action": "stop"})[0]["text"])
+        self.assertFalse(stopped["active"])
+        self.assertIsNone(eng.last_bg_image_rect)
+
+        # Linux start (with and without command), launch, errors
+        eng._is_windows = False
+        eng._is_macos = False
+        eng.last_bg_image_rect = (0, 0, 800, 600)
+        started = json.loads(
+            eng.tool_background({"action": "start", "width": 1600, "height": 900, "command": "calc", "wait_ms": 120})[0]["text"]
+        )
+        self.assertEqual(started["size"], [1600, 900])
+        self.assertEqual(started["launched"]["command"], "calc")
+        self.assertIsNone(eng.last_bg_image_rect)
+
+        launched = json.loads(eng.tool_background({"action": "launch", "command": "gedit", "wait_ms": 80})[0]["text"])
+        self.assertEqual(launched["command"], "gedit")
+
+        with self.assertRaisesRegex(ValueError, "Missing 'command'"):
+            eng.tool_background({"action": "launch"})
+        with self.assertRaisesRegex(ValueError, "Unsupported Linux background action"):
+            eng.tool_background({"action": "attach"})
+
+        # Windows attach, start+command, launch, invalid action
+        eng._is_windows = True
+        eng._is_macos = False
+        eng.last_bg_image_rect = (0, 0, 800, 600)
+        att = json.loads(eng.tool_background({"action": "attach", "app": "notepad"})[0]["text"])
+        self.assertTrue(att["attached"])
+        self.assertEqual(att["app"], "notepad")
+        self.assertIsNone(eng.last_bg_image_rect)
+
+        eng.tool_background({"action": "start", "command": "notepad.exe", "wait_app": "notepad"})
+        self.assertEqual(wm.launches[-1], ("notepad.exe", {"wait_app": "notepad", "timeout_ms": 4000}))
+        self.assertEqual(bg.events[-1], ("attach", {"window_id": "win-1"}))
+
+        res_wl = json.loads(eng.tool_background({"action": "launch", "command": "calc.exe"})[0]["text"])
+        self.assertEqual(res_wl["launched"]["command"], "calc.exe")
+        with self.assertRaisesRegex(ValueError, "Missing 'command'"):
+            eng.tool_background({"action": "launch"})
+        with self.assertRaisesRegex(ValueError, "Unsupported Windows background action"):
+            eng.tool_background({"action": "bogus"})
+
+        # macOS sets background=True on launch and names macOS in error
+        eng._is_windows = False
+        eng._is_macos = True
+        eng.tool_background({"action": "launch", "command": "TextEdit"})
+        self.assertTrue(wm.launches[-1][1]["background"])
+        with self.assertRaisesRegex(ValueError, "Unsupported macOS background action"):
+            eng.tool_background({"action": "bogus"})
+
+
+class TestDesktopScreenshotAndObserve(unittest.TestCase):
+    def test_tool_screenshot_scopes_formats_diff_and_error_validation(self):
+        f1 = _make_frame(320, 200, (20, 20, 20, 255), ox=0, oy=0)
+        f2 = _make_frame(320, 200, (20, 20, 20, 255), ox=0, oy=0)
+        f3 = _make_frame(320, 200, (20, 20, 20, 255), ox=0, oy=0)
+        f3.rgba[40:120, 50:180, :3] = (230, 230, 230)
+        full_frame = _make_frame(1920, 1080, (25, 30, 35, 255), ox=-1920, oy=-200)
+
+        elems = [_make_elem(7, "Save", [-1910, -195, 80, 30])]
+        eng, wm, cap, ax, _, _, _, bg, _ = _build_engine(
+            bounds=(-1920, -200, 3840, 1280),
+            frames=[f1, f2, f3, full_frame],
+            elements=elems,
+        )
+
+        # 1. Default screen JPEG + diff state tracking (first frame has no diff, second is 0%, third > 0%)
+        b1 = eng.tool_screenshot({"grid": True, "annotate": True})
+        self.assertEqual(len(b1), 2)
+        self.assertEqual(b1[1]["mimeType"], "image/jpeg")
+        self.assertIn("CURSOR: (500,400)", b1[0]["text"])
+        self.assertIn("coord_scope='last_image'", b1[0]["text"])
+        self.assertNotIn("DIFF:", b1[0]["text"])
+        self.assertEqual(eng.last_image_rect, (0, 0, 320, 200))
+        self.assertEqual(len(cap.encode_calls[-1]["annotations"]), 1)
+
+        b2 = eng.tool_screenshot({"cursor": False, "format": "PNG"})
+        self.assertEqual(b2[1]["mimeType"], "image/png")
+        self.assertNotIn("CURSOR:", b2[0]["text"])
+        self.assertIn("DIFF: changed=0.0%", b2[0]["text"])
+
+        b3 = eng.tool_screenshot({"diff_from_last": True})
+        self.assertIn("DIFF: changed=", b3[0]["text"])
+        self.assertNotIn("DIFF: changed=0.0%", b3[0]["text"])
+
+        # 2. scope="active", scope="window", scope="area", scope="ref" (with negative-origin clamp)
+        eng.tool_screenshot({"scope": "active", "diff_from_last": False})
+        self.assertEqual(cap.capture_calls[-1]["scope"], "active")
+        self.assertEqual(cap.capture_calls[-1]["active_rect"], (100, 50, 1000, 800))
+
+        eng.tool_screenshot({"scope": "window", "app": "kate", "diff_from_last": False})
+        self.assertEqual(cap.capture_calls[-1]["scope"], "window")
+        self.assertEqual(cap.capture_calls[-1]["window_id"], "win-1")
+
+        with self.assertRaisesRegex(ValueError, "Target window not found"):
+            eng.tool_screenshot({"scope": "window", "app": "does-not-exist"})
+
+        eng.tool_screenshot({"scope": "area", "area": [10, 20, 150, 90], "diff_from_last": False})
+        self.assertEqual(cap.capture_calls[-1]["scope"], "area")
+        self.assertEqual(cap.capture_calls[-1]["area"], (10, 20, 150, 90))
+
+        eng.tool_screenshot({"scope": "ref", "ref": 7, "pad": 40, "diff_from_last": False})
+        self.assertEqual(cap.capture_calls[-1]["scope"], "area")
+        # Clamped cleanly to virtual bounds left=-1920, top=-200
+        self.assertEqual(cap.capture_calls[-1]["area"], (-1920, -200, 130, 75))
+
+        # 3. Background screenshot updates last_bg_image_rect, validates area
+        eng.last_image_rect = (1, 2, 3, 4)
+        b_bg = eng.tool_screenshot({"background": True, "area": [5, 6, 100, 80], "grid": True, "diff_from_last": False})
+        self.assertIn("BG_SCREENSHOT", b_bg[0]["text"])
+        self.assertIn("coord_scope='last_image'", b_bg[0]["text"])
+        self.assertEqual(bg.capture_areas[-1], (5, 6, 100, 80))
+        self.assertEqual(eng.last_bg_image_rect, (0, 0, 320, 200))
+        self.assertEqual(eng.last_image_rect, (1, 2, 3, 4))
+
+        # 4. Invalid scope, format, ref, and malformed area arguments raise ValueError
+        with self.assertRaisesRegex(ValueError, "Unsupported screenshot scope"):
+            eng.tool_screenshot({"scope": "monitor"})
+        with self.assertRaisesRegex(ValueError, "Unsupported screenshot format"):
+            eng.tool_screenshot({"format": "bmp"})
+        with self.assertRaisesRegex(ValueError, "requires ref"):
+            eng.tool_screenshot({"scope": "ref"})
+        with self.assertRaisesRegex(ValueError, "Unknown ref"):
+            eng.tool_screenshot({"scope": "ref", "ref": 999})
+        for bad_area in (None, [1, 2, 3], 123, "1234", {"x": 0, "y": 0, "w": 10, "h": 10}, [0, 0, 0, 50], [0, 0, 50, -1]):
+            with self.assertRaises(ValueError, msg=f"bad_area={bad_area!r}"):
+                eng.tool_screenshot({"scope": "area", "area": bad_area})
+        with self.assertRaises(ValueError):
+            eng.tool_screenshot({"background": True, "area": "1234"})
+
+    def test_tool_observe_modes_fallback_and_validation(self):
+        rich_elems = [_make_elem(i, f"Btn{i}", [10 * i, 10, 40, 20]) for i in range(1, 7)]
+        many_words = [
+            {"text": w, "x": 20 + i * 70, "y": 40, "w": 55, "h": 18, "conf": 95.0}
+            for i, w in enumerate(("Settings", "Profile", "Billing", "Security", "Logout"))
+        ]
+        few_words = [{"text": "Icon", "x": 20, "y": 40, "w": 40, "h": 18, "conf": 95.0}]
+
+        # 1. background=True delegates to background screenshot
+        eng_bg, *_ = _build_engine()
+        obs_bg = eng_bg.tool_observe({"background": True})
+        self.assertEqual(len(obs_bg), 2)
+        self.assertIn("BG_SCREENSHOT", obs_bg[0]["text"])
+
+        # 2. mode="windows" skips AX & capture
+        eng_w, _, cap_w, ax_w, *_ = _build_engine(elements=rich_elems)
+        obs_w = eng_w.tool_observe({"mode": "windows"})
+        self.assertEqual(len(obs_w), 1)
+        self.assertIn("WINDOWS (1):", obs_w[0]["text"])
+        self.assertEqual(ax_w.snapshot_calls, [])
+        self.assertEqual(cap_w.capture_calls, [])
+
+        # 3. mode="ax" with is_diff=True and find filter
+        eng_ax, _, cap_ax, ax_ax, *_ = _build_engine(elements=rich_elems, a11y_diff=True)
+        obs_ax = eng_ax.tool_observe({"mode": "ax", "find": "Btn3", "max_elements": 25, "diff": True})
+        self.assertEqual(len(obs_ax), 1)
+        self.assertIn("AX_DIFF", obs_ax[0]["text"])
+        self.assertIn("Btn3", obs_ax[0]["text"])
+        self.assertNotIn("Btn1", obs_ax[0]["text"])
+        self.assertEqual(cap_ax.capture_calls, [])
+
+        # 4. mode="ocr" with find filter
+        eng_ocr, _, _, _, _, _, _, _, ocr_rec = _build_engine(ocr_words=many_words)
+        obs_ocr = eng_ocr.tool_observe({"mode": "ocr", "find": "sec"})
+        self.assertEqual(len(obs_ocr), 1)
+        self.assertIn("OCR_TEXT (1 words", obs_ocr[0]["text"])
+        self.assertIn("Security", obs_ocr[0]["text"])
+        self.assertNotIn("Billing", obs_ocr[0]["text"])
+
+        # 5. mode="vision" attaches screenshot even with rich AX, and scope="active" passes active_rect
+        eng_v, _, cap_v, *_ = _build_engine(elements=rich_elems)
+        obs_v = eng_v.tool_observe({"mode": "vision", "scope": "active", "grid": True, "annotate": False})
+        self.assertEqual(len(obs_v), 2)
+        self.assertIn("VISUAL:", obs_v[0]["text"])
+        self.assertEqual(cap_v.capture_calls[-1]["scope"], "active")
+        self.assertEqual(cap_v.capture_calls[-1]["active_rect"], (100, 50, 1000, 800))
+
+        # 6. mode="hybrid" with rich AX skips OCR and skips image
+        eng_hr, _, cap_hr, _, _, _, _, _, ocr_hr = _build_engine(elements=rich_elems, ocr_words=many_words)
+        obs_hr = eng_hr.tool_observe({"mode": "hybrid"})
+        self.assertEqual(len(obs_hr), 1)
+        self.assertEqual(ocr_hr.scans, 0)
+        self.assertEqual(cap_hr.capture_calls, [])
+
+        # 7. mode="hybrid" sparse AX + >=5 OCR words -> inline OCR_TEXT + SCREENSHOT_PATH, zero image block
+        eng_hs, *_ = _build_engine(elements=[], ocr_words=many_words)
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(mcp.tempfile, "gettempdir", return_value=td):
+                obs_hs = eng_hs.tool_observe({"mode": "hybrid"})
+            self.assertEqual(len(obs_hs), 1)
+            self.assertIn("OCR_TEXT (5 words", obs_hs[0]["text"])
+            self.assertIn("SCREENSHOT_PATH:", obs_hs[0]["text"])
+
+        # 8. mode="hybrid" sparse AX + <5 OCR words -> automatic screenshot fallback (2 blocks)
+        eng_icon, *_ = _build_engine(elements=[], ocr_words=few_words)
+        obs_icon = eng_icon.tool_observe({"mode": "hybrid"})
+        self.assertEqual(len(obs_icon), 2)
+        self.assertEqual(obs_icon[1]["type"], "image")
+
+        # 9. screenshot="false" suppresses image fallback even when OCR unavailable
+        eng_no_ss, *_ = _build_engine(elements=[], ocr_available=False)
+        obs_no_ss = eng_no_ss.tool_observe({"mode": "hybrid", "screenshot": "false"})
+        self.assertEqual(len(obs_no_ss), 1)
+
+        # 10. Invalid mode / scope raise ValueError
+        with self.assertRaisesRegex(ValueError, "Unsupported observe mode"):
+            eng_hr.tool_observe({"mode": "invalid"})
+        with self.assertRaisesRegex(ValueError, "Unsupported observe scope"):
+            eng_hr.tool_observe({"scope": "window"})
+
+
+class TestDesktopActAndCoordResolution(unittest.TestCase):
+    def test_resolve_point_and_scope_rects(self):
+        elems = [_make_elem(3, "Run", [200, 100, 60, 24])]
+        eng, wm, _, _, _, _, _, bg, _ = _build_engine(bounds=(-1920, -200, 3840, 1280), elements=elems)
+        active = wm._active
+
+        # ref + offset_x / offset_y
+        self.assertEqual(eng.resolve_point({"op": "click", "ref": 3, "offset_x": 10, "offset_y": -2}), (240, 110))
+        with self.assertRaisesRegex(ValueError, "Unknown or stale ref"):
+            eng.resolve_point({"op": "click", "ref": 99})
+
+        # Out-of-bounds x/y clamped to virtual bounds on foreground, unclamped on background
+        self.assertEqual(eng.resolve_point({"op": "click", "x": -9999, "y": 9999}), (-1920, 1079))
+        self.assertEqual(eng.resolve_point({"op": "click", "x": -50, "y": 2000}, background=True), (-50, 2000))
+
+        # nx/ny across screen, active, last_image, and background scopes
+        self.assertEqual(
+            eng.resolve_point({"op": "click", "nx": 0, "ny": 0, "coord_scope": "screen"}, active_win=active),
+            (-1920, -200),
+        )
+        self.assertEqual(
+            eng.resolve_point({"op": "click", "nx": 500, "ny": 500, "coord_scope": "active"}, active_win=active),
+            (600, 450),
+        )
+        eng.last_image_rect = (300, 400, 201, 101)
+        self.assertEqual(
+            eng.resolve_point({"op": "click", "nx": 500, "ny": 500, "coord_scope": "last_image"}),
+            (400, 450),
+        )
+        eng.last_bg_image_rect = (10, 20, 201, 101)
+        self.assertEqual(eng.resolve_point({"op": "click", "nx": 500, "ny": 500}, background=True), (110, 70))
+        eng.last_bg_image_rect = None
+        eng._is_windows = False
+        eng._is_macos = False
+        bg.size = (1001, 501)
+        self.assertEqual(eng.resolve_point({"op": "click", "nx": 500, "ny": 500}, background=True), (500, 250))
+        eng._is_windows = True
+        bg.window_rect = lambda: (20, 40, 201, 101)
+        self.assertEqual(eng.resolve_point({"op": "click", "nx": 500, "ny": 500}, background=True), (120, 90))
+
+        # Missing target raises when required=True, returns None when required=False
+        self.assertIsNone(eng.resolve_point({"op": "scroll"}, required=False))
+        with self.assertRaisesRegex(ValueError, "Missing target"):
+            eng.resolve_point({"op": "move"}, required=True)
+
+    def test_tool_act_validation_shorthand_continue_on_error_and_ops(self):
+        elems = [_make_elem(4, "Apply", [100, 100, 60, 24])]
+        f_before = _make_frame(400, 300, (20, 20, 20, 255))
+        f_after = _make_frame(400, 300, (20, 20, 20, 255))
+        f_after.rgba[80:160, 120:220, :3] = (230, 230, 230)
+        eng, wm, cap, ax, _, inp, _, bg, _ = _build_engine(elements=elems, frames=[f_before, f_after])
+
+        # Missing steps / empty steps / invalid observe
+        with self.assertRaisesRegex(ValueError, "Provide 'steps'"):
+            eng.tool_act({})
+        with self.assertRaisesRegex(ValueError, "non-empty list"):
+            eng.tool_act({"steps": []})
+        with self.assertRaisesRegex(ValueError, "non-empty list"):
+            eng.tool_act({"steps": "click"})
+        with self.assertRaisesRegex(ValueError, "Unsupported observe mode"):
+            eng.tool_act({"op": "wait", "ms": 0, "observe": "bad"})
+
+        # Single-step shorthand with op and action
+        b_short = eng.tool_act({"op": "wait", "ms": 0, "observe": "none", "settle": "none"})
+        self.assertIn("1/1 ok", b_short[0]["text"])
+        b_alias = eng.tool_act({"action": "key", "keys": "enter", "observe": "none", "settle": "none"})
+        self.assertIn("1/1 ok", b_alias[0]["text"])
+        self.assertIn(("hotkey", ("enter", 1)), inp.events)
+
+        # Non-dict step and non-string op fail gracefully without crashing
+        b_nondict = eng.tool_act({"steps": ["not-an-object"], "observe": "none", "settle": "none"})
+        self.assertIn("0/1 ok", b_nondict[0]["text"])
+        self.assertIn("Step must be an object", b_nondict[0]["text"])
+
+        b_badop = eng.tool_act({"steps": [{"op": 123}], "observe": "none", "settle": "none"})
+        self.assertIn("0/1 ok", b_badop[0]["text"])
+        self.assertIn("Unknown desktop_act op", b_badop[0]["text"])
+
+        # continue_on_error=True runs subsequent steps after error; default stops early
+        b_stop = eng.tool_act({
+            "observe": "none",
+            "settle": "none",
+            "steps": [{"op": "ax_action"}, {"op": "wait", "ms": 0}],
+        })
+        self.assertIn("0/2 ok", b_stop[0]["text"])
+        b_cont = eng.tool_act({
+            "observe": "none",
+            "settle": "none",
+            "steps": [{"op": "ax_action", "continue_on_error": True}, {"op": "wait", "ms": 0}],
+        })
+        self.assertIn("1/2 ok", b_cont[0]["text"])
+
+        # Foreground ops: move, drag, scroll, ax_action, focus, window, launch, wait(app), screenshot, crop_changed
+        b_ops = eng.tool_act({
+            "observe": "none",
+            "settle": "none",
+            "steps": [
+                {"op": "hover", "x": 120, "y": 130, "smooth": False},
+                {"op": "drag", "from_x": 10, "from_y": 20, "to_x": 80, "to_y": 90, "smooth": False},
+                {"op": "scroll", "direction": "up", "amount": 3, "x": 150, "y": 160, "smooth": False},
+                {"op": "ax_action", "ref": 4, "action_name": "press"},
+                {"op": "focus", "app": "kate"},
+                {"op": "window", "window_action": "maximize", "app": "kate"},
+                {"op": "launch", "command": "kate"},
+                {"op": "wait", "app": "kate", "timeout_ms": 0},
+                {"op": "screenshot", "diff_from_last": False},
+            ],
+        })
+        self.assertIn("9/9 ok", b_ops[0]["text"])
+        self.assertEqual(len(b_ops), 2)
+        self.assertEqual(b_ops[1]["type"], "image")
+        self.assertEqual(ax.actions[-1], (4, "press"))
+        self.assertEqual(wm.controls[-1][0], "maximize")
+
+        # open_url falls back to launch when focus fails
+        wm.fail_focus = True
+        b_url = eng.tool_act({
+            "observe": "none",
+            "settle": "none",
+            "steps": [{"op": "open_url", "app": "brave", "url": "https://example.com"}],
+        })
+        self.assertIn("1/1 ok", b_url[0]["text"])
+        self.assertEqual(wm.launches[-1][0], "brave")
+        wm.fail_focus = False
+
+        # observe="crop_changed" diffs before/after frames and crops screenshot to changed region
+        eng_crop, _, cap_crop, *_ = _build_engine(frames=[f_before, f_after])
+        b_crop = eng_crop.tool_act({
+            "observe": "crop_changed",
+            "settle": "none",
+            "steps": [{"op": "key", "keys": "enter"}],
+        })
+        self.assertEqual(len(b_crop), 2)
+        self.assertIn("PIXEL_DIFF: changed=", b_crop[0]["text"])
+        _, _, cw, ch = cap_crop.encode_calls[-1]["frame_rect"]
+        self.assertLess(cw, 400)
+        self.assertLess(ch, 300)
+
+        # Invalid op parameters report clean step errors
+        bad_steps = [
+            ({"op": "window", "window_action": "bogus"}, "Unsupported window action"),
+            ({"op": "key"}, "Missing 'keys'"),
+            ({"op": "keys", "sequence": []}, "non-empty 'sequence'"),
+            ({"op": "launch"}, "Missing 'command'"),
+            ({"op": "open_url"}, "requires 'url'"),
+            ({"op": "wait_and_click"}, "requires 'text'"),
+            ({"op": "wait", "change": True, "area": [1, 2]}, "4-element list"),
+        ]
+        for step, expected_msg in bad_steps:
+            res = eng.tool_act({"observe": "none", "settle": "none", "steps": [step]})
+            self.assertIn("0/1 ok", res[0]["text"], msg=f"step={step!r}")
+            self.assertIn(expected_msg, res[0]["text"], msg=f"step={step!r}")
+
+        # Background ops validation & extra screenshot block
+        b_bg_ops = eng.tool_act({
+            "background": True,
+            "observe": "none",
+            "settle": "none",
+            "steps": [
+                {"op": "move", "x": 40, "y": 50},
+                {"op": "drag", "from_x": 10, "from_y": 10, "to_x": 90, "to_y": 90},
+                {"op": "scroll", "direction": "down", "clicks": 2, "x": 50, "y": 50},
+                {"op": "keys", "sequence": ["ctrl+a", "ctrl+c"], "delay_ms": 0},
+                {"op": "screenshot", "diff_from_last": False},
+            ],
+        })
+        self.assertIn("5/5 ok", b_bg_ops[0]["text"])
+        self.assertEqual(len(b_bg_ops), 2)
+        self.assertEqual(b_bg_ops[1]["type"], "image")
+
+        for bg_step, expected_msg in (
+            ({"op": "key"}, "Missing 'keys'"),
+            ({"op": "keys", "sequence": []}, "non-empty 'sequence'"),
+            ({"op": "launch"}, "Missing 'command'"),
+            ({"op": "wait_and_click"}, "requires 'text'"),
+            ({"op": "unsupported_bg"}, "Unsupported background op"),
+        ):
+            res_bg = eng.tool_act({"background": True, "observe": "none", "settle": "none", "steps": [bg_step]})
+            self.assertIn("0/1 ok", res_bg[0]["text"], msg=f"bg_step={bg_step!r}")
+            self.assertIn(expected_msg, res_bg[0]["text"], msg=f"bg_step={bg_step!r}")
+
+
+if __name__ == "__main__":
+    unittest.main()

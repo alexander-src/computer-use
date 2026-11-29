@@ -321,6 +321,20 @@ class DesktopEngine:
         )
 
     _AUDIT_REDACT_KEYS = frozenset({"text", "value", "type_text"})
+    _WINDOW_CONTROL_ACTIONS = frozenset({"focus", "minimize", "maximize", "unmaximize", "close", "move_resize"})
+
+    @staticmethod
+    def _parse_area(raw_area: Any, *, required: bool = False) -> tuple[int, int, int, int] | None:
+        if raw_area is None:
+            if required:
+                raise ValueError("scope='area' requires area=[x, y, w, h]")
+            return None
+        if not isinstance(raw_area, (list, tuple)) or len(raw_area) != 4:
+            raise ValueError("area must be a 4-element list [x, y, w, h]")
+        x, y, w, h = int(raw_area[0]), int(raw_area[1]), int(raw_area[2]), int(raw_area[3])
+        if w <= 0 or h <= 0:
+            raise ValueError("area width and height must be positive")
+        return (x, y, w, h)
 
     @classmethod
     def _sanitize_audit_args(cls, obj: Any, _depth: int = 0) -> Any:
@@ -496,8 +510,7 @@ class DesktopEngine:
             px, py = normalized_to_screen(float(step[nx_k]), float(step[ny_k]), rect)
             return (px + ox, py + oy) if background else self._clamp_screen(px + ox, py + oy)
 
-        raw_area = step.get("area")
-        step_area = tuple(int(v) for v in raw_area) if (isinstance(raw_area, (list, tuple)) and len(raw_area) == 4) else None
+        step_area = self._parse_area(step.get("area"), required=False)
         allow_ocr = bool(step.get("ocr", True))
         ox = int(step.get("offset_x", 0)) if prefix == "" else 0
         oy = int(step.get("offset_y", 0)) if prefix == "" else 0
@@ -771,7 +784,7 @@ class DesktopEngine:
         return [{"type": "text", "text": json.dumps(info, indent=2)}]
 
     def tool_background(self, args: dict[str, Any]) -> list[dict[str, Any]]:
-        action = (args.get("action") or "status").lower()
+        action = str(args.get("action") or "status").lower()
         if action == "status":
             return [{"type": "text", "text": json.dumps(self.background.status(), indent=2)}]
         if action == "stop":
@@ -806,6 +819,7 @@ class DesktopEngine:
             raise ValueError(f"Unsupported {os_name} background action: {action!r}")
         else:
             if action == "start":
+                self.last_bg_image_rect = None
                 res = self.background.start(width=int(args.get("width", 1920)), height=int(args.get("height", 1080)))
                 if args.get("command"):
                     res["launched"] = self.background.launch(args["command"], wait_ms=int(args.get("wait_ms", 500)))
@@ -819,7 +833,7 @@ class DesktopEngine:
             raise ValueError(f"Unsupported Linux background action: {action!r} (use start, launch, status, stop)")
 
     def tool_windows(self, args: dict[str, Any]) -> list[dict[str, Any]]:
-        action = (args.get("action") or "list").lower()
+        action = str(args.get("action") or "list").lower()
         t0 = time.perf_counter()
         if action == "list":
             st = self.windows.state()
@@ -848,6 +862,8 @@ class DesktopEngine:
                 self.last_bg_image_rect = None
                 self.background.attach(window_id=res["window"]["id"])
             return [{"type": "text", "text": json.dumps(res, indent=2)}]
+        if action not in self._WINDOW_CONTROL_ACTIONS:
+            raise ValueError(f"Unsupported window action: {action!r}")
         res = self.windows.control(
             action,
             window_id=args.get("window_id"),
@@ -858,7 +874,7 @@ class DesktopEngine:
         return [{"type": "text", "text": json.dumps(res, indent=2)}]
 
     def tool_clipboard(self, args: dict[str, Any]) -> list[dict[str, Any]]:
-        action = (args.get("action") or "get").lower()
+        action = str(args.get("action") or "get").lower()
         if action == "get":
             return [{"type": "text", "text": self.clipboard.get_text()}]
         if action == "set":
@@ -874,18 +890,19 @@ class DesktopEngine:
 
     def tool_screenshot(self, args: dict[str, Any]) -> list[dict[str, Any]]:
         bg = bool(args.get("background", False))
-        scope = (args.get("scope") or "screen").lower()
+        scope = str(args.get("scope") or "screen").lower()
         annotate = bool(args.get("annotate", False))
         grid = bool(args.get("grid", False))
         include_cursor = bool(args.get("cursor", True))
         do_diff = bool(args.get("diff_from_last", True))
         max_width = int(args.get("max_width", 1280))
         quality = int(args.get("quality", 75))
-        fmt = str(args.get("format", "jpeg"))
+        fmt = str(args.get("format", "jpeg")).lower()
+        if fmt not in ("jpeg", "png"):
+            raise ValueError(f"Unsupported screenshot format: {fmt!r}")
 
         if bg:
-            raw_area = args.get("area")
-            area = (int(raw_area[0]), int(raw_area[1]), int(raw_area[2]), int(raw_area[3])) if (raw_area and len(raw_area) == 4) else None
+            area = self._parse_area(args.get("area"), required=False)
             frame = self.background.capture(area=area)
             diff_info = self.capture.diff_from_last(frame) if do_diff else None
             img_block, meta = self._encode_frame_block(
@@ -902,6 +919,9 @@ class DesktopEngine:
                 header += f" | DIFF: changed={diff_info['changed_pct']}% bbox={diff_info['changed_bbox']}"
             return [{"type": "text", "text": header}, img_block]
 
+        if scope not in ("screen", "active", "window", "area", "ref"):
+            raise ValueError(f"Unsupported screenshot scope: {scope!r}")
+
         st = self.windows.state()
         active = st.get("active")
         cursor_pos = (int(st["cursor"]["x"]), int(st["cursor"]["y"])) if include_cursor else None
@@ -910,10 +930,7 @@ class DesktopEngine:
         wid = None
 
         if scope == "area":
-            raw_area = args.get("area")
-            if not raw_area or len(raw_area) != 4:
-                raise ValueError("scope='area' requires area=[x, y, w, h]")
-            area = (int(raw_area[0]), int(raw_area[1]), int(raw_area[2]), int(raw_area[3]))
+            area = self._parse_area(args.get("area"), required=True)
         elif scope == "ref":
             rid = args.get("ref")
             if rid is None:
@@ -980,11 +997,15 @@ class DesktopEngine:
             })
 
         t0 = time.perf_counter()
-        mode = (args.get("mode") or "hybrid").lower()
+        mode = str(args.get("mode") or "hybrid").lower()
+        if mode not in ("hybrid", "ax", "ocr", "vision", "windows"):
+            raise ValueError(f"Unsupported observe mode: {mode!r}")
         find_q = args.get("find")
         diff_opt = args.get("diff", "auto")
         ss_opt = args.get("screenshot", "auto")
-        scope = (args.get("scope") or "screen").lower()
+        scope = str(args.get("scope") or "screen").lower()
+        if scope not in ("screen", "active"):
+            raise ValueError(f"Unsupported observe scope: {scope!r}")
         max_elements = int(args.get("max_elements", 100))
         max_width = int(args.get("max_width", 896))
         quality = int(args.get("quality", 62))
@@ -1331,6 +1352,8 @@ class DesktopEngine:
         bg = bool(args.get("background", False))
         fast = bool(args.get("fast", False))
         observe_opt = str(args.get("observe", "auto")).lower()
+        if observe_opt not in ("auto", "ax", "ocr", "vision", "crop_changed", "none"):
+            raise ValueError(f"Unsupported observe mode: {observe_opt!r}")
         if "verify_change" in args:
             verify_change = bool(args["verify_change"])
         else:
@@ -1393,7 +1416,7 @@ class DesktopEngine:
                     })
                     break
 
-            op = (raw_step.get("op") or raw_step.get("action") or "").lower()
+            op = str(raw_step.get("op") or raw_step.get("action") or "").lower()
             if op not in ("wait", "screenshot"):
                 had_mutation = True
             # If next step is wait_and_click / wait(text=...), snapshot baseline before this click/key (~2 ms)
@@ -1653,8 +1676,7 @@ class DesktopEngine:
                 raise ValueError("wait_and_click requires 'text'")
             timeout_ms = max(50, min(15000, int(step.get("timeout_ms", 2500))))
             poll_s = max(0.02, min(0.5, float(step.get("poll_ms", 50)) / 1000.0))
-            raw_area = step.get("area")
-            area = tuple(int(v) for v in raw_area) if (isinstance(raw_area, (list, tuple)) and len(raw_area) == 4) else None
+            area = self._parse_area(step.get("area"), required=False)
             ox = int(step.get("offset_x", 0))
             oy = int(step.get("offset_y", 0))
             t_start = time.monotonic()
@@ -1774,8 +1796,7 @@ class DesktopEngine:
             return self.background.launch(cmd, wait_ms=int(step.get("wait_ms", 500))), extra_images
         if op == "wait":
             timeout_ms = max(0, min(15000, int(step.get("timeout_ms", 4000))))
-            raw_area = step.get("area")
-            area = tuple(int(v) for v in raw_area) if (isinstance(raw_area, (list, tuple)) and len(raw_area) == 4) else None
+            area = self._parse_area(step.get("area"), required=False)
             poll_s = max(0.018, min(0.5, float(step.get("poll_ms", 25)) / 1000.0))
             if step.get("change"):
                 threshold_pct = float(step.get("threshold_pct", 0.15))
@@ -1876,8 +1897,7 @@ class DesktopEngine:
                 raise ValueError("wait_and_click requires 'text'")
             timeout_ms = max(50, min(15000, int(step.get("timeout_ms", 2500))))
             poll_s = max(0.018, min(0.5, float(step.get("poll_ms", 20)) / 1000.0))
-            raw_area = step.get("area")
-            area = tuple(int(v) for v in raw_area) if (isinstance(raw_area, (list, tuple)) and len(raw_area) == 4) else None
+            area = self._parse_area(step.get("area"), required=False)
             allow_ocr = bool(step.get("ocr", True))
             ox = int(step.get("offset_x", 0))
             oy = int(step.get("offset_y", 0))
@@ -2196,7 +2216,9 @@ class DesktopEngine:
             return {"focused": res.get("app"), "title": res.get("title")}, extra_images, active_win
 
         if op == "window":
-            wact = str(step.get("window_action") or step.get("subaction") or "focus")
+            wact = str(step.get("window_action") or step.get("subaction") or "focus").lower()
+            if wact not in self._WINDOW_CONTROL_ACTIONS:
+                raise ValueError(f"Unsupported window action: {wact!r}")
             res = self.windows.control(
                 wact,
                 window_id=step.get("window_id"), app=step.get("app"), title=step.get("title"),
@@ -2217,8 +2239,7 @@ class DesktopEngine:
         if op == "wait":
             timeout_ms = int(step.get("timeout_ms", 4000))
             if step.get("change"):
-                raw_area = step.get("area")
-                area = tuple(int(v) for v in raw_area) if raw_area and len(raw_area) == 4 else None
+                area = self._parse_area(step.get("area"), required=False)
                 res = self.capture.wait_for_change(
                     area=area,
                     timeout_ms=timeout_ms,
@@ -2229,16 +2250,17 @@ class DesktopEngine:
             if step.get("app"):
                 q = str(step["app"]).lower()
                 deadline = time.monotonic() + timeout_ms / 1000.0
-                while time.monotonic() < deadline:
+                while True:
                     w = self.windows.find_window(app=q) or self.windows.find_window(title=q)
                     if w is not None:
                         return {"found": True, "window": w}, extra_images, active_win
+                    if time.monotonic() >= deadline:
+                        break
                     time.sleep(0.05)
                 return {"found": False, "app": q}, extra_images, active_win
             if step.get("gone"):
                 q = str(step["gone"])
-                raw_area = step.get("area")
-                area = tuple(int(v) for v in raw_area) if (isinstance(raw_area, (list, tuple)) and len(raw_area) == 4) else None
+                area = self._parse_area(step.get("area"), required=False)
                 self._last_wait_frame = None
                 res_gone = self._wait_until_text_gone_fast(
                     q,
@@ -2250,8 +2272,7 @@ class DesktopEngine:
                 return res_gone, extra_images, active_win
             if step.get("text"):
                 q = str(step["text"])
-                raw_area = step.get("area")
-                area = tuple(int(v) for v in raw_area) if (isinstance(raw_area, (list, tuple)) and len(raw_area) == 4) else None
+                area = self._parse_area(step.get("area"), required=False)
                 t_start = time.monotonic()
                 poll_s = max(0.018, min(0.5, float(step.get("poll_ms", 20)) / 1000.0))
                 found, last_cur_frame = self._wait_for_text_fast(
