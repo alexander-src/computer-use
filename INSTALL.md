@@ -59,25 +59,25 @@ On first run, grant permissions to your terminal or Antigravity app in:
 ### Windows 10 / 11 (PowerShell)
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Standalone
 ```
 
-No native C compiler or third-party screen-capture libraries are required on Windows (`install.ps1` only installs `numpy` if missing; capture, GDI+ JPEG/PNG encoding, `SendInput`, clipboard, UI Automation COM, and the layered cursor overlay use built-in Win32 DLLs).
+Pass `-Prefix <DIR>` or `-BinDir <DIR>` to customize where the server files and standalone launchers (`computer-use-mcp.cmd` and `computer-use-mcp.ps1`, default `%USERPROFILE%\.local\bin`) are written. No native C compiler or third-party screen-capture libraries are required on Windows (`install.ps1` only installs `numpy` if missing; capture, GDI+ JPEG/PNG encoding, `SendInput`, clipboard, UI Automation COM, and the layered cursor overlay use built-in Win32 DLLs).
 
 ## 3. Configure other MCP clients (optional)
 
-`install.sh` and `install.ps1` automatically install the full Antigravity plugin bundle into `~/.gemini/config/plugins/computer-use/` (restart Antigravity once to load a newly installed or updated MCP server).
+`install.sh` (pass `--prefix <DIR>` or `--bin-dir <DIR>` to customize paths) and `install.ps1` automatically install the Antigravity plugin bundle when `~/.gemini/config/plugins/` exists, and write a standalone `computer-use-mcp` launcher into `~/.local/bin` (`.cmd` and `.ps1` on Windows). Restart Antigravity once to load a newly installed or updated MCP server.
 
 For Claude Code:
 
 ```bash
-claude mcp add computer-use -- python3 ~/.gemini/config/plugins/computer-use/scripts/computer_use_mcp.py
+claude mcp add computer-use -- ~/.local/bin/computer-use-mcp
 ```
 
 For Codex CLI:
 
 ```bash
-codex mcp add computer-use -- python3 ~/.gemini/config/plugins/computer-use/scripts/computer_use_mcp.py
+codex mcp add computer-use -- ~/.local/bin/computer-use-mcp
 ```
 
 For Cursor, Gemini CLI, or any stdio MCP host, add to your MCP config JSON:
@@ -87,7 +87,10 @@ For Cursor, Gemini CLI, or any stdio MCP host, add to your MCP config JSON:
   "mcpServers": {
     "computer-use": {
       "command": "python3",
-      "args": ["/ABSOLUTE/PATH/TO/computer-use/scripts/computer_use_mcp.py"]
+      "args": ["/ABSOLUTE/PATH/TO/computer-use/scripts/computer_use_mcp.py"],
+      "env": {
+        "OMP_THREAD_LIMIT": "1"
+      }
     }
   }
 }

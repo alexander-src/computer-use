@@ -1,8 +1,43 @@
+[CmdletBinding()]
+param(
+    [switch]$Standalone,
+    [ValidateSet("auto", "standalone", "claude", "codex", "cursor", "gemini", "antigravity", "all")]
+    [string]$Client = "auto",
+    [string]$Prefix = "",
+    [string]$BinDir = "",
+    [switch]$SkipSelftest
+)
+
 $ErrorActionPreference = "Stop"
+
+if ($Standalone) {
+    $Client = "standalone"
+}
 
 $RepoDir = $PSScriptRoot
 $PluginName = "computer-use"
-$TargetDir = if ($env:ANTIGRAVITY_PLUGIN_DIR) { $env:ANTIGRAVITY_PLUGIN_DIR } else { Join-Path $env:USERPROFILE ".gemini\config\plugins\$PluginName" }
+$AntigravityPluginsRoot = Join-Path $env:USERPROFILE ".gemini\config\plugins"
+
+if ($Prefix) {
+    $TargetDir = $Prefix
+} elseif ($env:ANTIGRAVITY_PLUGIN_DIR) {
+    $TargetDir = $env:ANTIGRAVITY_PLUGIN_DIR
+} elseif ($Client -eq "antigravity" -or ($Client -eq "auto" -and (Test-Path $AntigravityPluginsRoot))) {
+    $TargetDir = Join-Path $AntigravityPluginsRoot $PluginName
+} elseif ($env:COMPUTER_USE_HOME) {
+    $TargetDir = $env:COMPUTER_USE_HOME
+} else {
+    $LocalAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE "AppData\Local" }
+    $TargetDir = Join-Path $LocalAppData $PluginName
+}
+
+if (-not $BinDir) {
+    if ($env:COMPUTER_USE_BIN_DIR) {
+        $BinDir = $env:COMPUTER_USE_BIN_DIR
+    } else {
+        $BinDir = Join-Path $env:USERPROFILE ".local\bin"
+    }
+}
 
 # Probe real Python 3.10+ executables (skips the 0-byte Windows Store python.exe alias)
 $PythonExe = $null
@@ -30,7 +65,7 @@ if (-not $PythonExe) {
 }
 
 Write-Host "Using Python: $PythonExe"
-Write-Host "Installing Antigravity plugin '$PluginName' -> $TargetDir"
+Write-Host "Installing '$PluginName' ($Client) -> $TargetDir"
 
 # Ensure numpy is available (omit --user when inside a virtualenv/conda env)
 $HasNumpy = $false
@@ -59,7 +94,8 @@ $Dirs = @(
     (Join-Path $TargetDir "agents"),
     (Join-Path $TargetDir "rules"),
     (Join-Path $TargetDir "scripts"),
-    (Join-Path $TargetDir "skills\computer-use")
+    (Join-Path $TargetDir "skills\computer-use"),
+    $BinDir
 )
 foreach ($d in $Dirs) {
     New-Item -ItemType Directory -Force -Path $d | Out-Null
@@ -77,6 +113,7 @@ if ($RepoFull -ine $TargetFull) {
     Copy-Item (Join-Path $RepoDir "scripts\*.py") (Join-Path $TargetDir "scripts\") -Force
 }
 
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $ServerScript = Join-Path $TargetDir "scripts\computer_use_mcp.py"
 $McpConfig = @{
     mcpServers = @{
@@ -88,15 +125,33 @@ $McpConfig = @{
     }
 }
 $McpJson = ConvertTo-Json -InputObject $McpConfig -Depth 5
-[System.IO.File]::WriteAllText((Join-Path $TargetDir "mcp_config.json"), $McpJson + "`n", (New-Object System.Text.UTF8Encoding($false)))
+[System.IO.File]::WriteAllText((Join-Path $TargetDir "mcp_config.json"), $McpJson + "`n", $Utf8NoBom)
+
+# Create standalone CLI launchers in $BinDir (both .cmd for CMD/MCP hosts and .ps1 for PowerShell)
+$CmdLauncherPath = Join-Path $BinDir "computer-use-mcp.cmd"
+$CmdLauncher = "@echo off`r`nsetlocal`r`nset `"OMP_THREAD_LIMIT=1`"`r`n`"$PythonExe`" `"$ServerScript`" %*`r`nexit /b %ERRORLEVEL%`r`n"
+[System.IO.File]::WriteAllText($CmdLauncherPath, $CmdLauncher, $Utf8NoBom)
+
+$PsLauncherPath = Join-Path $BinDir "computer-use-mcp.ps1"
+$PyEsc = $PythonExe.Replace("'", "''")
+$SrvEsc = $ServerScript.Replace("'", "''")
+$PsLauncher = "`$env:OMP_THREAD_LIMIT = '1'`r`n& '$PyEsc' '$SrvEsc' @args`r`nexit `$LASTEXITCODE`r`n"
+[System.IO.File]::WriteAllText($PsLauncherPath, $PsLauncher, $Utf8NoBom)
 
 Write-Host ""
-Write-Host "Running non-destructive Windows selftest..."
-& $PythonExe $ServerScript --selftest
-if ($LASTEXITCODE -ne 0) {
-    Write-Error "Selftest failed with exit code $LASTEXITCODE."
-    exit $LASTEXITCODE
+if ($SkipSelftest) {
+    Write-Host "Skipping selftest (-SkipSelftest)."
+} else {
+    Write-Host "Running non-destructive Windows selftest..."
+    & $PythonExe $ServerScript --selftest
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "Selftest failed with exit code $LASTEXITCODE."
+        exit $LASTEXITCODE
+    }
 }
 
 Write-Host ""
-Write-Host "Done. Restart Antigravity to load the newly installed '$PluginName' plugin."
+Write-Host "Installed standalone MCP launcher: $CmdLauncherPath"
+Write-Host "  Claude Code : claude mcp add computer-use -- $CmdLauncherPath"
+Write-Host "  Codex CLI   : codex mcp add computer-use -- $CmdLauncherPath"
+Write-Host "  Antigravity : restart Antigravity if installed under ~/.gemini/config/plugins/"

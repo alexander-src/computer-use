@@ -5,30 +5,108 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OS_NAME="$(uname -s)"
 PLUGIN_NAME="computer-use"
 CLIENT_MODE="auto"
+PREFIX_DIR=""
 BIN_DIR="${COMPUTER_USE_BIN_DIR:-$HOME/.local/bin}"
+SKIP_SELFTEST=0
+NO_DOWNLOAD=0
+
+usage() {
+  cat <<'USAGE'
+Usage: ./install.sh [OPTIONS]
+
+Options:
+  --standalone              Install standalone MCP server and CLI launcher
+  --client <MODE>           Target client: auto|standalone|claude|codex|cursor|gemini|antigravity|all
+  --prefix <DIR>            Installation directory for server files and mcp_config.json
+  --bin-dir <DIR>           Directory for the computer-use-mcp launcher (default: ~/.local/bin)
+  --skip-selftest           Skip running --selftest after installation
+  --no-download             Skip downloading optional tessdata_fast eng.traineddata
+  -h, --help                Show this help message
+USAGE
+}
+
+require_value() {
+  local opt="$1"
+  local val="${2:-}"
+  if [[ -z "$val" || "$val" == -* ]]; then
+    echo "Error: $opt requires a value." >&2
+    usage >&2
+    exit 1
+  fi
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --client)
-      CLIENT_MODE="${2:-auto}"
+      require_value "$1" "${2:-}"
+      CLIENT_MODE="$2"
       shift 2
+      ;;
+    --client=*)
+      val="${1#*=}"
+      require_value "--client" "$val"
+      CLIENT_MODE="$val"
+      shift
       ;;
     --standalone)
       CLIENT_MODE="standalone"
       shift
       ;;
+    --prefix)
+      require_value "$1" "${2:-}"
+      PREFIX_DIR="$2"
+      shift 2
+      ;;
+    --prefix=*)
+      val="${1#*=}"
+      require_value "--prefix" "$val"
+      PREFIX_DIR="$val"
+      shift
+      ;;
+    --bin-dir)
+      require_value "$1" "${2:-}"
+      BIN_DIR="$2"
+      shift 2
+      ;;
+    --bin-dir=*)
+      val="${1#*=}"
+      require_value "--bin-dir" "$val"
+      BIN_DIR="$val"
+      shift
+      ;;
+    --skip-selftest)
+      SKIP_SELFTEST=1
+      shift
+      ;;
+    --no-download)
+      NO_DOWNLOAD=1
+      shift
+      ;;
     --help|-h)
-      echo "Usage: ./install.sh [--standalone | --client auto|standalone|claude|codex|cursor|gemini|antigravity|all]"
+      usage
       exit 0
       ;;
     *)
-      echo "Unknown option: $1" >&2
+      echo "Error: Unknown option: $1" >&2
+      usage >&2
       exit 1
       ;;
   esac
 done
 
-if [[ -n "${ANTIGRAVITY_PLUGIN_DIR:-}" ]]; then
+case "$CLIENT_MODE" in
+  auto|standalone|claude|codex|cursor|gemini|antigravity|all)
+    ;;
+  *)
+    echo "Error: Invalid --client mode: $CLIENT_MODE" >&2
+    usage >&2
+    exit 1
+    ;;
+esac
+
+if [[ -n "$PREFIX_DIR" ]]; then
+  TARGET_DIR="$PREFIX_DIR"
+elif [[ -n "${ANTIGRAVITY_PLUGIN_DIR:-}" ]]; then
   TARGET_DIR="$ANTIGRAVITY_PLUGIN_DIR"
 elif [[ "$CLIENT_MODE" == "antigravity" ]] || [[ "$CLIENT_MODE" == "auto" && -d "$HOME/.gemini/config/plugins" ]]; then
   TARGET_DIR="$HOME/.gemini/config/plugins/$PLUGIN_NAME"
@@ -100,20 +178,26 @@ if [[ ! -f "$TESS_DST" ]]; then
   mkdir -p "$TARGET_DIR/assets/tessdata"
   if [[ -f "$REPO_DIR/assets/tessdata/eng.traineddata" ]]; then
     cp -f "$REPO_DIR/assets/tessdata/eng.traineddata" "$TESS_DST"
-  elif command -v curl >/dev/null 2>&1; then
-    curl -fsSL --max-time 8 "https://github.com/tesseract-ocr/tessdata_fast/raw/main/eng.traineddata" -o "$TESS_DST.tmp" 2>/dev/null \
-      && mv -f "$TESS_DST.tmp" "$TESS_DST" || rm -f "$TESS_DST.tmp"
+  elif [[ "$NO_DOWNLOAD" -eq 0 ]] && command -v curl >/dev/null 2>&1; then
+    if curl -fsSL --max-time 8 "https://github.com/tesseract-ocr/tessdata_fast/raw/main/eng.traineddata" -o "$TESS_DST.tmp" 2>/dev/null; then
+      mv -f "$TESS_DST.tmp" "$TESS_DST"
+    else
+      rm -f "$TESS_DST.tmp"
+    fi
   fi
 fi
 
-"$PYTHON_BIN" - "$PYTHON_BIN" "$TARGET_DIR" <<'PY'
-import json, os, sys
-py_bin, target = sys.argv[1], sys.argv[2]
+mkdir -p "$BIN_DIR"
+"$PYTHON_BIN" - "$PYTHON_BIN" "$TARGET_DIR" "$BIN_DIR" <<'PY'
+import json, os, shlex, sys
+
+py_bin, target, bin_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+server_py = os.path.join(target, "scripts", "computer_use_mcp.py")
 cfg = {
     "mcpServers": {
         "computer-use": {
             "command": py_bin,
-            "args": [os.path.join(target, "scripts", "computer_use_mcp.py")],
+            "args": [server_py],
             "env": {"OMP_THREAD_LIMIT": "1"},
         }
     }
@@ -121,7 +205,17 @@ cfg = {
 with open(os.path.join(target, "mcp_config.json"), "w", encoding="utf-8") as f:
     json.dump(cfg, f, indent=2)
     f.write("\n")
+
+launcher_path = os.path.join(bin_dir, "computer-use-mcp")
+launcher_src = (
+    "#!/usr/bin/env sh\n"
+    "export OMP_THREAD_LIMIT=1\n"
+    f"exec {shlex.quote(py_bin)} {shlex.quote(server_py)} \"$@\"\n"
+)
+with open(launcher_path, "w", encoding="utf-8", newline="\n") as f:
+    f.write(launcher_src)
 PY
+chmod +x "$BIN_DIR/computer-use-mcp"
 
 echo
 if [[ "$OS_NAME" == "Darwin" ]]; then
@@ -169,7 +263,7 @@ for bin_name in ("Xvfb", "xdotool"):
 
   echo
   echo "Checking /dev/uinput access..."
-  ME="$(whoami)"
+  ME="$(id -un)"
   if [[ -w /dev/uinput ]]; then
     echo "  [OK] /dev/uinput is writable by $ME (direct kernel input enabled)"
   else
@@ -182,17 +276,14 @@ for bin_name in ("Xvfb", "xdotool"):
 fi
 
 echo
-echo "Running non-destructive selftest..."
-"$PYTHON_BIN" "$TARGET_DIR/scripts/computer_use_mcp.py" --selftest
-
-# Create standalone CLI launcher in ~/.local/bin/computer-use-mcp so any MCP client can invoke it directly
-mkdir -p "$BIN_DIR"
-cat > "$BIN_DIR/computer-use-mcp" <<EOF
-#!/usr/bin/env sh
-export OMP_THREAD_LIMIT=1
-exec "$PYTHON_BIN" "$TARGET_DIR/scripts/computer_use_mcp.py" "\$@"
-EOF
-chmod +x "$BIN_DIR/computer-use-mcp"
+if [[ "$SKIP_SELFTEST" -eq 1 ]]; then
+  echo "Skipping selftest (--skip-selftest)."
+elif [[ "$OS_NAME" == "Linux" && -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
+  echo "Skipping live selftest (headless Linux session: no DISPLAY or WAYLAND_DISPLAY)."
+else
+  echo "Running non-destructive selftest..."
+  "$PYTHON_BIN" "$TARGET_DIR/scripts/computer_use_mcp.py" --selftest
+fi
 
 echo
 echo "Installed standalone MCP launcher: $BIN_DIR/computer-use-mcp"
