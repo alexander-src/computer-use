@@ -637,28 +637,26 @@ class InputDriver:
         x: int | None = None,
         y: int | None = None,
     ) -> None:
+        d = direction.lower()
+        if d not in ("up", "down", "left", "right"):
+            raise ValueError(f"Invalid scroll direction: {direction!r}")
+        n = max(1, min(100, int(clicks)))
         if x is not None and y is not None:
             self.move(x, y)
             time.sleep(0.008)
-        d = direction.lower()
-        n = max(1, min(100, int(clicks)))
         if self._ensure_uinput():
             if d in ("up", "down"):
                 val = 1 if d == "up" else -1
                 axis = REL_WHEEL
-            elif d in ("left", "right"):
+            else:
                 val = -1 if d == "left" else 1
                 axis = REL_HWHEEL
-            else:
-                raise ValueError(f"Invalid scroll direction: {direction!r}")
             for _ in range(n):
                 self._emit_ptr([(EV_REL, axis, val)])
                 time.sleep(0.005)
             return
         if os.environ.get("DISPLAY") and shutil.which("xdotool"):
             bmap = {"up": "4", "down": "5", "left": "6", "right": "7"}
-            if d not in bmap:
-                raise ValueError(f"Invalid scroll direction: {direction!r}")
             subprocess.run(["xdotool", "click", "--repeat", str(n), bmap[d]], check=True, capture_output=True, timeout=2)
             return
         raise RuntimeError(f"No scroll backend available (uinput: {self._uinput_error})")
