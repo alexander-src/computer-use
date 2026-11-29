@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 370" width="880" height="370" role="img" aria-label="Animated computer-use architecture showing independent user mouse, 120Hz cyan AI cursor, 4.5 ms capture, and background automation across Linux, Windows, and macOS">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#090c10"/>
+    </linearGradient>
+    <style>
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 13px; }
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .title { font-size: 12.5px; fill: #8b949e; font-weight: 600; }
+      .hdr { font-size: 12px; fill: #c9d1d9; font-weight: 700; }
+      .sub { font-size: 11.5px; fill: #8b949e; }
+      .cyan { fill: #39d0d8; font-weight: 700; }
+      .ok { fill: #3fb950; font-weight: 700; }
+      .blue { fill: #58a6ff; font-weight: 700; }
+      .text { fill: #c9d1d9; }
+      .dim { fill: #7d8590; }
+
+      .ai-ptr { animation: aiMove 12s ease-in-out infinite; }
+      .user-ptr { animation: userMove 12s ease-in-out infinite; }
+      .ripple1 { opacity: 0; animation: rip1 12s ease-out infinite; transform-origin: 642px 168px; }
+      .ripple2 { opacity: 0; animation: rip2 12s ease-out infinite; transform-origin: 720px 218px; }
+      .log1 { opacity: 0; animation: l1 12s infinite; }
+      .log2 { opacity: 0; animation: l2 12s infinite; }
+      .log3 { opacity: 0; animation: l3 12s infinite; }
+
+      @keyframes aiMove {
+        0%, 10% { transform: translate(520px, 120px); }
+        28%, 42% { transform: translate(642px, 168px); }
+        60%, 82% { transform: translate(720px, 218px); }
+        100% { transform: translate(520px, 120px); }
+      }
+      @keyframes userMove {
+        0%, 100% { transform: translate(110px, 130px); }
+        35% { transform: translate(230px, 185px); }
+        70% { transform: translate(160px, 220px); }
+      }
+      @keyframes rip1 {
+        0%, 28% { opacity: 0; transform: scale(0.4); }
+        32% { opacity: 0.9; transform: scale(1.0); }
+        42%, 100% { opacity: 0; transform: scale(2.1); }
+      }
+      @keyframes rip2 {
+        0%, 60% { opacity: 0; transform: scale(0.4); }
+        64% { opacity: 0.9; transform: scale(1.0); }
+        74%, 100% { opacity: 0; transform: scale(2.1); }
+      }
+      @keyframes l1 { 0%, 18% { opacity: 0; } 22%, 94% { opacity: 1; } 98%, 100% { opacity: 0; } }
+      @keyframes l2 { 0%, 44% { opacity: 0; } 48%, 94% { opacity: 1; } 98%, 100% { opacity: 0; } }
+      @keyframes l3 { 0%, 68% { opacity: 0; } 72%, 94% { opacity: 1; } 98%, 100% { opacity: 0; } }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="878" height="368" rx="12" fill="url(#bg)" stroke="#30363d" stroke-width="1.5"/>
+  <rect x="1" y="1" width="878" height="34" rx="12" fill="#161b22"/>
+  <rect x="1" y="22" width="878" height="13" fill="#161b22"/>
+  <line x1="1" y1="35" x2="879" y2="35" stroke="#30363d" stroke-width="1"/>
+  <circle cx="22" cy="18" r="5.5" fill="#ff5f56"/>
+  <circle cx="40" cy="18" r="5.5" fill="#ffbd2e"/>
+  <circle cx="58" cy="18" r="5.5" fill="#27c93f"/>
+  <text x="440" y="22" text-anchor="middle" class="sans title">computer-use v2.7.0  |  Linux (Wayland/X11), Windows, and macOS  |  independent user mouse + background mode</text>
+
+  <!-- Left Pane: User Active Window -->
+  <rect x="20" y="52" width="408" height="196" rx="8" fill="#121821" stroke="#30363d"/>
+  <rect x="20" y="52" width="408" height="28" rx="8" fill="#1c2330"/>
+  <text x="34" y="70" class="sans hdr">Your Active Window (mouse stays free)</text>
+  <rect x="34" y="92" width="380" height="18" rx="4" fill="#1b2432"/>
+  <rect x="34" y="118" width="310" height="14" rx="4" fill="#1b2432"/>
+  <rect x="34" y="140" width="350" height="14" rx="4" fill="#1b2432"/>
+  <rect x="34" y="162" width="270" height="14" rx="4" fill="#1b2432"/>
+  <rect x="34" y="188" width="160" height="28" rx="5" fill="#1f2d3d" stroke="#388bfd" stroke-opacity="0.5"/>
+  <text x="48" y="206" class="mono text">User cursor uninterrupted</text>
+
+  <!-- Right Pane: Background / AI Target App -->
+  <rect x="452" y="52" width="408" height="196" rx="8" fill="#111a1d" stroke="#39d0d8" stroke-opacity="0.55"/>
+  <rect x="452" y="52" width="408" height="28" rx="8" fill="#13262b"/>
+  <text x="466" y="70" class="sans hdr" fill="#7ee8ee">Native App / Background Display (AI driven)</text>
+  <text x="468" y="104" class="mono dim">Linux: Xvfb  |  Windows: PrintWindow  |  macOS: CGEventPostToPid</text>
+  <rect x="468" y="122" width="142" height="30" rx="5" fill="#172429" stroke="#30363d"/>
+  <text x="482" y="142" class="mono text">[1] File</text>
+  <rect x="572" y="152" width="140" height="32" rx="5" fill="#18353b" stroke="#39d0d8" stroke-opacity="0.7"/>
+  <text x="586" y="172" class="mono cyan">Export PNG</text>
+  <rect x="652" y="202" width="136" height="32" rx="5" fill="#132d22" stroke="#3fb950" stroke-opacity="0.8"/>
+  <text x="676" y="222" class="mono ok">Save [OK]</text>
+
+  <!-- Click ripples -->
+  <circle cx="642" cy="168" r="14" fill="none" stroke="#39d0d8" stroke-width="2" class="ripple1"/>
+  <circle cx="720" cy="218" r="14" fill="none" stroke="#3fb950" stroke-width="2" class="ripple2"/>
+
+  <!-- User Physical Cursor (white) -->
+  <g class="user-ptr">
+    <polygon points="0,0 0,18 5,14 9,21 12,19 8,12 14,12" fill="#f0f6fc" stroke="#0d1117" stroke-width="1.2"/>
+  </g>
+
+  <!-- Independent 120Hz Cyan AI Cursor -->
+  <g class="ai-ptr">
+    <polygon points="0,0 0,18 5,14 9,21 12,19 8,12 14,12" fill="#39d0d8" stroke="#042b2e" stroke-width="1.2"/>
+  </g>
+
+  <!-- Live MCP Telemetry Footer -->
+  <rect x="20" y="262" width="840" height="90" rx="8" fill="#0d131a" stroke="#21262d"/>
+  <text x="34" y="284" class="mono log1">
+    <tspan class="blue">[capture]</tspan>
+    <tspan class="text"> 1920x1080 KWin/BitBlt/CG + 896px TurboJPEG in </tspan>
+    <tspan class="ok">4.54 ms</tspan>
+    <tspan class="dim"> (background Xvfb: 1.91 ms)</tspan>
+  </text>
+  <text x="34" y="308" class="mono log2">
+    <tspan class="cyan">[act    ]</tspan>
+    <tspan class="text"> wait_and_click("Export PNG") diff-crop 8-thread OCR in </tspan>
+    <tspan class="ok">18.2 ms</tspan>
+    <tspan class="dim"> | /dev/uinput 0.05 ms</tspan>
+  </text>
+  <text x="34" y="332" class="mono log3">
+    <tspan class="ok">[done   ]</tspan>
+    <tspan class="text"> wait(gone="Export") bbox pixel-diff gate </tspan>
+    <tspan class="ok">4.5 ms</tspan>
+    <tspan class="dim"> | user mouse untouched | 1 batched MCP call</tspan>
+  </text>
+</svg>
