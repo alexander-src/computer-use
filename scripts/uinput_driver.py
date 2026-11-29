@@ -416,7 +416,8 @@ class InputDriver:
         ptr_fd = -1
         kbd_fd = -1
         try:
-            ptr_fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+            open_flags = os.O_WRONLY | getattr(os, "O_NONBLOCK", 0)
+            ptr_fd = os.open("/dev/uinput", open_flags)
             for b in (EV_KEY, EV_ABS, EV_REL):
                 fcntl.ioctl(ptr_fd, UI_SET_EVBIT, b)
             for btn in (BTN_LEFT, BTN_RIGHT, BTN_MIDDLE):
@@ -433,7 +434,7 @@ class InputDriver:
             )
             fcntl.ioctl(ptr_fd, UI_DEV_CREATE)
 
-            kbd_fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+            kbd_fd = os.open("/dev/uinput", open_flags)
             fcntl.ioctl(kbd_fd, UI_SET_EVBIT, EV_KEY)
             for code in range(1, 249):
                 fcntl.ioctl(kbd_fd, UI_SET_KEYBIT, code)

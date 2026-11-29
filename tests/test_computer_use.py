@@ -1154,7 +1154,10 @@ class TestEngineAndProtocol(unittest.TestCase):
                 mock.patch.object(uinput_driver.time, "sleep", side_effect=fake_sleep),
             ):
                 drv.prewarm()
-                self.assertTrue(in_open.wait(timeout=1.0), "prewarm did not reach device open")
+                self.assertTrue(
+                    in_open.wait(timeout=1.0),
+                    f"prewarm did not reach device open (error={drv._uinput_error!r})",
+                )
 
                 close_thread = threading.Thread(
                     target=lambda: (drv.close(), close_done.set()),
