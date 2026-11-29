@@ -14,19 +14,43 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y python3-numpy python3-gi python3-cairo gir1.2-gdkpixbuf-2.0 gir1.2-atspi-2.0 libturbojpeg0 xvfb xdotool
+      - name: Check Python syntax and shell scripts
+        run: |
+          /usr/bin/python3 -m py_compile scripts/*.py tests/*.py
+          bash -n install.sh
       - name: Run unit, TurboJPEG, Cairo, Xvfb background, and stdio protocol tests
         run: /usr/bin/python3 -m unittest discover -s tests -v
       - name: Validate manifests
         run: |
           /usr/bin/python3 -c '
           import json
-          p = json.load(open("plugin.json"))
+          p = json.load(open("plugin.json", encoding="utf-8"))
           assert p["name"] == "computer-use"
           assert len(p["suggestedPrompts"]) == 3
-          m = json.load(open("mcp_config.json"))
-          assert "computer-use" in m["mcpServers"]
+          m = json.load(open("mcp_config.json", encoding="utf-8"))
+          srv = m["mcpServers"]["computer-use"]
+          assert srv["env"]["OMP_THREAD_LIMIT"] == "1"
           print("Linux manifest validation passed")
           '
+      - name: Smoke test standalone install.sh into temporary directories
+        run: |
+          TMP_PREFIX="${RUNNER_TEMP}/agcu-linux-prefix"
+          TMP_BIN="${RUNNER_TEMP}/agcu-linux-bin"
+          PYTHON_BIN=/usr/bin/python3 ./install.sh --standalone --prefix "${TMP_PREFIX}" --bin-dir "${TMP_BIN}" --no-download --skip-selftest
+          sh -n "${TMP_BIN}/computer-use-mcp"
+          "${TMP_BIN}/computer-use-mcp" --help >/dev/null
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}' \
+            | "${TMP_BIN}/computer-use-mcp" \
+            | /usr/bin/python3 -c '
+          import json, os, sys
+          resp = json.loads(sys.stdin.readline())
+          assert resp["id"] == 1 and resp["result"]["serverInfo"]["name"] == "computer-use", resp
+          cfg = json.load(open(os.path.join(sys.argv[1], "mcp_config.json"), encoding="utf-8"))
+          srv = cfg["mcpServers"]["computer-use"]
+          assert srv["env"]["OMP_THREAD_LIMIT"] == "1"
+          assert isinstance(srv["args"], list) and len(srv["args"]) == 1 and os.path.isfile(srv["args"][0])
+          print("Linux standalone install.sh verified OK")
+          ' "${TMP_PREFIX}"
 
   windows:
     runs-on: windows-latest
@@ -42,13 +66,22 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: Run non-destructive Windows selftest
         run: python scripts/computer_use_mcp.py --selftest
-      - name: Test install.ps1 installer into temporary directory
+      - name: Test install.ps1 installer into temporary directories
         shell: pwsh
         run: |
           $tmp = Join-Path $env:RUNNER_TEMP "agcu-plugin-test"
-          $env:ANTIGRAVITY_PLUGIN_DIR = $tmp
-          ./install.ps1
-          python -c "import json, os; d = json.load(open(os.path.join(r'$tmp', 'mcp_config.json'), encoding='utf-8')); srv = d['mcpServers']['computer-use']; assert isinstance(srv['args'], list) and len(srv['args']) == 1 and os.path.isfile(srv['args'][0]); print('install.ps1 verified OK')"
+          $binTmp = Join-Path $env:RUNNER_TEMP "agcu-bin-test"
+          ./install.ps1 -Standalone -Prefix $tmp -BinDir $binTmp
+          $cmdLauncher = Join-Path $binTmp "computer-use-mcp.cmd"
+          $psLauncher = Join-Path $binTmp "computer-use-mcp.ps1"
+          if (-not (Test-Path $cmdLauncher)) { throw "Missing $cmdLauncher" }
+          if (-not (Test-Path $psLauncher)) { throw "Missing $psLauncher" }
+          & $cmdLauncher --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Launcher --help failed with $LASTEXITCODE" }
+          $initReq = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}'
+          $initResp = $initReq | & $cmdLauncher
+          if ($LASTEXITCODE -ne 0) { throw "Launcher initialize failed with $LASTEXITCODE" }
+          $initResp | python -c "import json, os, sys; resp = json.loads(sys.stdin.readline()); assert resp['id'] == 1 and resp['result']['serverInfo']['name'] == 'computer-use', resp; d = json.load(open(os.path.join(r'$tmp', 'mcp_config.json'), encoding='utf-8')); srv = d['mcpServers']['computer-use']; assert srv['env']['OMP_THREAD_LIMIT'] == '1'; assert isinstance(srv['args'], list) and len(srv['args']) == 1 and os.path.isfile(srv['args'][0]); print('install.ps1 verified OK')"
 
   macos:
     runs-on: macos-latest
@@ -64,8 +97,13 @@ jobs:
         run: python3 -m unittest discover -s tests -v
       - name: Run non-destructive macOS selftest
         run: python3 scripts/computer_use_mcp.py --selftest
-      - name: Test install.sh installer on macOS into temporary directory
+      - name: Test install.sh installer on macOS into temporary directories
         run: |
           TMPDIR_PLUGIN="${RUNNER_TEMP}/agcu-macos-plugin-test"
-          ANTIGRAVITY_PLUGIN_DIR="${TMPDIR_PLUGIN}" ./install.sh
-          python3 -c 'import json, os, sys; d = json.load(open(os.path.join(sys.argv[1], "mcp_config.json"), encoding="utf-8")); srv = d["mcpServers"]["computer-use"]; assert isinstance(srv["args"], list) and len(srv["args"]) == 1 and os.path.isfile(srv["args"][0]); print("macOS install.sh verified OK")' "${TMPDIR_PLUGIN}"
+          TMPDIR_BIN="${RUNNER_TEMP}/agcu-macos-bin-test"
+          ./install.sh --standalone --prefix "${TMPDIR_PLUGIN}" --bin-dir "${TMPDIR_BIN}" --no-download
+          sh -n "${TMPDIR_BIN}/computer-use-mcp"
+          "${TMPDIR_BIN}/computer-use-mcp" --help >/dev/null
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}' \
+            | "${TMPDIR_BIN}/computer-use-mcp" \
+            | python3 -c 'import json, os, sys; resp = json.loads(sys.stdin.readline()); assert resp["id"] == 1 and resp["result"]["serverInfo"]["name"] == "computer-use", resp; d = json.load(open(os.path.join(sys.argv[1], "mcp_config.json"), encoding="utf-8")); srv = d["mcpServers"]["computer-use"]; assert srv["env"]["OMP_THREAD_LIMIT"] == "1"; assert isinstance(srv["args"], list) and len(srv["args"]) == 1 and os.path.isfile(srv["args"][0]); print("macOS install.sh verified OK")' "${TMPDIR_PLUGIN}"

@@ -4,7 +4,10 @@
       "command": "/usr/bin/python3",
       "args": [
         "scripts/computer_use_mcp.py"
-      ]
+      ],
+      "env": {
+        "OMP_THREAD_LIMIT": "1"
+      }
     }
   }
 }

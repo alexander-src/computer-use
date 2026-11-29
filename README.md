@@ -22,7 +22,7 @@ cd computer-use
 ./install.sh --standalone
 ```
 
-This installs `~/.local/bin/computer-use-mcp` and runs `--selftest`. Connect it to any MCP client in one line:
+This installs `~/.local/bin/computer-use-mcp` (pass `--prefix <DIR>` or `--bin-dir <DIR>` to customize install paths) and runs `--selftest`. Connect it to any MCP client in one line:
 
 ```bash
 # Claude Code
@@ -37,8 +37,10 @@ codex mcp add computer-use -- ~/.local/bin/computer-use-mcp
 ```powershell
 git clone https://github.com/alexander-src/computer-use.git
 cd computer-use
-powershell -ExecutionPolicy Bypass -File .\install.ps1
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Standalone
 ```
+
+This installs `%USERPROFILE%\.local\bin\computer-use-mcp.cmd` (plus `.ps1`; pass `-Prefix <DIR>` or `-BinDir <DIR>` to customize install paths) and runs `--selftest`.
 
 Or paste this into Claude Code, Codex, Cursor, or Antigravity to install and verify automatically:
 
