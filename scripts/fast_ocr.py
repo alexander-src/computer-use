@@ -399,7 +399,7 @@ class FastOCR:
         self._available = False
         self._tessdata_fast = False
         self._cache_fp: bytes | None = None
-        self._cache_rect: tuple[int, int, int, int, float] | None = None
+        self._cache_rect: tuple[int, int, int, int, float, float] | None = None
         self._cache_words: list[dict[str, Any]] = []
         atexit.register(self.close)
 
@@ -458,6 +458,8 @@ class FastOCR:
     def _ensure_init(self) -> bool:
         if self._init_done:
             return self._available
+        teardown: tuple[_IsolatedOCRClient | None, ThreadPoolExecutor | None, Any, list[int]] | None = None
+        result = False
         with self._lock:
             if self._init_done:
                 return self._available
@@ -472,6 +474,8 @@ class FastOCR:
                     self._init_done = True
                     return True
             os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+            lib = None
+            apis: list[int] = []
             try:
                 _silence_leptonica()
                 path = self._find_lib()
@@ -500,15 +504,17 @@ class FastOCR:
                 lib.TessBaseAPIDelete.restype = None
 
                 tessdata_dir = self._find_tessdata_dir()
-                apis: list[int] = []
                 for _ in range(self._workers):
                     a = lib.TessBaseAPICreate()
                     if not a:
                         continue
+                    a_int = int(a)
+                    apis.append(a_int)
                     rc = int(lib.TessBaseAPIInit3(a, tessdata_dir, b"eng"))
                     if rc != 0 and tessdata_dir is not None:
                         rc = int(lib.TessBaseAPIInit3(a, None, b"eng"))
                     if rc != 0:
+                        apis.pop()
                         lib.TessBaseAPIDelete(a)
                         continue
                     lib.TessBaseAPISetPageSegMode(a, 11)  # PSM_SPARSE_TEXT (ideal for UI labels & buttons)
@@ -519,20 +525,23 @@ class FastOCR:
                     lib.TessBaseAPISetVariable(a, b"tessedit_enable_dict_correction", b"0")
                     lib.TessBaseAPISetVariable(a, b"textord_heavy_nr", b"1")
                     lib.TessBaseAPISetVariable(a, b"debug_file", b"NUL" if sys.platform == "win32" else b"/dev/null")
-                    apis.append(int(a))
                 if not apis:
                     return False
+                pool = ThreadPoolExecutor(max_workers=len(apis), thread_name_prefix="agcu-ocr")
                 self._lib = lib
                 self._apis = apis
                 self._tessdata_fast = tessdata_dir is not None
-                self._pool = ThreadPoolExecutor(max_workers=len(apis), thread_name_prefix="agcu-ocr")
+                self._pool = pool
                 self._available = True
-                return True
+                result = True
             except Exception:
-                self.close()
-                return False
+                teardown = self._close_locked(extra_lib=lib, extra_apis=apis)
+                result = False
             finally:
                 self._init_done = True
+        if teardown is not None:
+            self._teardown_resources(*teardown)
+        return result
 
     @property
     def available(self) -> bool:
@@ -548,17 +557,39 @@ class FastOCR:
             return "libtesseract-parallel-isolated"
         return "libtesseract-parallel"
 
-    def close(self) -> None:
-        with self._lock:
-            iso = self._isolated
-            self._isolated = None
-            pool = self._pool
-            self._pool = None
-            apis = self._apis
-            self._apis = []
-            lib = self._lib
-            self._lib = None
-            self._available = False
+    def _close_locked(
+        self,
+        *,
+        extra_lib: Any = None,
+        extra_apis: list[int] | None = None,
+    ) -> tuple[_IsolatedOCRClient | None, ThreadPoolExecutor | None, Any, list[int]]:
+        """Detach OCR handles while holding self._lock; caller releases lock before teardown."""
+        iso = self._isolated
+        self._isolated = None
+        pool = self._pool
+        self._pool = None
+        apis = list(self._apis)
+        self._apis = []
+        lib = self._lib
+        self._lib = None
+        self._available = False
+        if extra_apis:
+            seen = set(apis)
+            for a in extra_apis:
+                if a not in seen:
+                    apis.append(a)
+                    seen.add(a)
+        if lib is None:
+            lib = extra_lib
+        return iso, pool, lib, apis
+
+    @staticmethod
+    def _teardown_resources(
+        iso: _IsolatedOCRClient | None,
+        pool: ThreadPoolExecutor | None,
+        lib: Any,
+        apis: list[int],
+    ) -> None:
         if iso is not None:
             try:
                 iso.close()
@@ -575,6 +606,11 @@ class FastOCR:
                     lib.TessBaseAPIDelete(a)
                 except Exception:
                     pass
+
+    def close(self) -> None:
+        with self._lock:
+            teardown = self._close_locked()
+        self._teardown_resources(*teardown)
 
     @staticmethod
     def _normalize_dark_light_gray(gray: np.ndarray) -> np.ndarray:
@@ -690,7 +726,7 @@ class FastOCR:
         step_x = max(1, w // 48)
         step_y = max(1, h // 27)
         fp = rgba[::step_y, ::step_x, 1].tobytes()
-        rect_sig = (frame.origin_x, frame.origin_y, w, h, round(frame.scale, 3))
+        rect_sig = (frame.origin_x, frame.origin_y, w, h, round(frame.scale, 3), round(float(min_conf), 2))
         if fp == self._cache_fp and rect_sig == self._cache_rect:
             return self._cache_words
 

@@ -208,6 +208,7 @@ class DesktopEngine:
         self._audit_path = os.environ.get("COMPUTER_USE_AUDIT_LOG", "").strip() or None
 
     def shutdown(self) -> None:
+        self._flush_clip_restore()
         for fn in (
             self.overlay.close,
             self.ocr.close,
@@ -517,6 +518,24 @@ class DesktopEngine:
                 self._clip_restore_timer.cancel()
                 self._clip_restore_timer = None
             self._clip_saved_orig = None
+
+    def _flush_clip_restore(self) -> None:
+        with self._clip_restore_lock:
+            self._clip_restore_gen += 1
+            timer = self._clip_restore_timer
+            self._clip_restore_timer = None
+            saved = self._clip_saved_orig
+            self._clip_saved_orig = None
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+        if saved is not None:
+            try:
+                self.clipboard.set_text(saved)
+            except Exception:
+                pass
 
     def _restore_user_cursor(self, x: int, y: int) -> None:
         if hasattr(self.input, "restore_cursor"):

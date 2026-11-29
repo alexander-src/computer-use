@@ -10,10 +10,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import numpy as np
 
@@ -987,6 +989,237 @@ class TestEngineAndProtocol(unittest.TestCase):
                 self.assertIsNotNone(hit_iso)
             finally:
                 iso.close()
+
+    def test_fast_ocr_ensure_init_exception_no_deadlock_or_handle_leak(self):
+        class _Fn:
+            def __init__(self, fn):
+                self._fn = fn
+                self.argtypes = None
+                self.restype = None
+
+            def __call__(self, *args):
+                return self._fn(*args)
+
+        ocr = fast_ocr.FastOCR(workers=3)
+        created: list[int] = []
+        deleted: list[tuple[int, bool]] = []
+        init_calls = 0
+
+        def fake_create():
+            handle = 1001 + len(created)
+            created.append(handle)
+            return handle
+
+        def fake_init3(handle, data_dir, lang):
+            nonlocal init_calls
+            init_calls += 1
+            if init_calls == 2:
+                raise RuntimeError("simulated Tesseract init failure")
+            return 0
+
+        def fake_delete(handle):
+            deleted.append((int(handle), ocr._lock.locked()))
+
+        class _FakeLib:
+            def __init__(self):
+                self.TessBaseAPICreate = _Fn(fake_create)
+                self.TessBaseAPIInit3 = _Fn(fake_init3)
+                self.TessBaseAPISetVariable = _Fn(lambda *a: True)
+                self.TessBaseAPISetPageSegMode = _Fn(lambda *a: None)
+                self.TessBaseAPISetImage = _Fn(lambda *a: None)
+                self.TessBaseAPISetSourceResolution = _Fn(lambda *a: None)
+                self.TessBaseAPIGetTsvText = _Fn(lambda *a: 0)
+                self.TessDeleteText = _Fn(lambda *a: None)
+                self.TessBaseAPIDelete = _Fn(fake_delete)
+
+        result: list[bool] = []
+        try:
+            with (
+                mock.patch.object(fast_ocr, "_omp_is_clean", return_value=True),
+                mock.patch.object(fast_ocr, "_silence_leptonica", return_value=None),
+                mock.patch.object(ocr, "_find_lib", return_value="fake-tesseract"),
+                mock.patch.object(ocr, "_find_tessdata_dir", return_value=None),
+                mock.patch.object(fast_ocr.ctypes, "CDLL", return_value=_FakeLib()),
+            ):
+                t = threading.Thread(target=lambda: result.append(ocr._ensure_init()), daemon=True)
+                t.start()
+                t.join(timeout=1.0)
+                self.assertFalse(t.is_alive(), "FastOCR._ensure_init() deadlocked on exception cleanup")
+
+            self.assertEqual(result, [False])
+            self.assertTrue(ocr._init_done)
+            self.assertFalse(ocr._available)
+            self.assertEqual(ocr._apis, [])
+            self.assertIsNone(ocr._lib)
+            self.assertIsNone(ocr._pool)
+            self.assertFalse(ocr._lock.locked())
+            self.assertEqual(created, [1001, 1002])
+            self.assertEqual(deleted, [(1001, False), (1002, False)])
+            # Follow-up close() must not double-delete any handle
+            ocr.close()
+            self.assertEqual(deleted, [(1001, False), (1002, False)])
+        finally:
+            ocr.close()
+
+    def test_fast_ocr_scan_frame_cache_respects_min_conf(self):
+        ocr = fast_ocr.FastOCR(workers=2)
+        raw_words = [
+            {"text": "Confirm", "x": 20, "y": 20, "w": 60, "h": 18, "conf": 92.0},
+            {"text": "Hint", "x": 100, "y": 20, "w": 40, "h": 18, "conf": 42.0},
+        ]
+        scan_confs: list[float] = []
+
+        def fake_scan(green_u8, ox, oy, sc, min_conf):
+            scan_confs.append(min_conf)
+            return [w for w in raw_words if w["conf"] >= min_conf]
+
+        frame = SyntheticCapture._make_frame(160, 100, (30, 40, 50, 255))
+        try:
+            ocr._init_done = True
+            ocr._available = True
+            ocr._lib = object()
+            ocr._apis = [1]
+            with mock.patch.object(ocr, "_scan_green_inprocess", side_effect=fake_scan):
+                hi_1 = ocr.scan_frame(frame, min_conf=80.0)
+                hi_2 = ocr.scan_frame(frame, min_conf=80.0)
+                lo_1 = ocr.scan_frame(frame, min_conf=35.0)
+                lo_2 = ocr.scan_frame(frame, min_conf=35.0)
+
+            self.assertEqual([w["text"] for w in hi_1], ["Confirm"])
+            self.assertEqual([w["text"] for w in hi_2], ["Confirm"])
+            self.assertEqual([w["text"] for w in lo_1], ["Confirm", "Hint"])
+            self.assertEqual([w["text"] for w in lo_2], ["Confirm", "Hint"])
+            self.assertEqual(scan_confs, [80.0, 35.0])
+        finally:
+            ocr._lib = None
+            ocr._apis = []
+            ocr.close()
+
+    def test_uinput_driver_close_serializes_with_prewarm_and_prevents_leak(self):
+        drv = uinput_driver.InputDriver(screen_size_fn=lambda: (1920, 1080))
+        drv2 = uinput_driver.InputDriver(screen_size_fn=lambda: (1920, 1080))
+        in_open = threading.Event()
+        allow_finish = threading.Event()
+        close_done = threading.Event()
+
+        next_fd = 700
+        opened_fds: list[int] = []
+        destroyed_fds: list[int] = []
+        closed_fds: list[int] = []
+
+        real_access = os.access
+        real_open = os.open
+        real_close = os.close
+        real_sleep = time.sleep
+
+        class _FakeFcntl:
+            @staticmethod
+            def ioctl(fd, req, *args):
+                if req == uinput_driver.UI_DEV_DESTROY:
+                    destroyed_fds.append(fd)
+                return 0
+
+        def fake_access(path, mode):
+            if path == "/dev/uinput":
+                return True
+            return real_access(path, mode)
+
+        def fake_open(path, flags, *args, **kwargs):
+            nonlocal next_fd
+            if path == "/dev/uinput":
+                next_fd += 1
+                opened_fds.append(next_fd)
+                return next_fd
+            return real_open(path, flags, *args, **kwargs)
+
+        def fake_sleep(secs):
+            if threading.current_thread().name == "agcu-uinput-prewarm":
+                in_open.set()
+                allow_finish.wait(timeout=2.0)
+                return
+            real_sleep(secs)
+
+        def fake_close(fd):
+            if fd in opened_fds:
+                closed_fds.append(fd)
+                return
+            real_close(fd)
+
+        try:
+            with (
+                mock.patch.object(uinput_driver, "fcntl", _FakeFcntl),
+                mock.patch.object(uinput_driver.os, "access", side_effect=fake_access),
+                mock.patch.object(uinput_driver.os, "open", side_effect=fake_open),
+                mock.patch.object(uinput_driver.os, "close", side_effect=fake_close),
+                mock.patch.object(uinput_driver.time, "sleep", side_effect=fake_sleep),
+            ):
+                drv.prewarm()
+                self.assertTrue(in_open.wait(timeout=1.0), "prewarm did not reach device open")
+
+                close_thread = threading.Thread(
+                    target=lambda: (drv.close(), close_done.set()),
+                    daemon=True,
+                )
+                close_thread.start()
+                self.assertFalse(close_done.wait(timeout=0.05), "close() returned before in-flight prewarm finished")
+
+                allow_finish.set()
+                close_thread.join(timeout=1.0)
+                self.assertTrue(close_done.is_set(), "close() did not finish after prewarm released lock")
+
+                self.assertTrue(drv._closed)
+                self.assertIsNone(drv._ptr_fd)
+                self.assertIsNone(drv._kbd_fd)
+                self.assertEqual(opened_fds, [701, 702])
+                self.assertEqual(destroyed_fds, [701, 702])
+                self.assertEqual(closed_fds, [701, 702])
+                # Closed driver must never reopen /dev/uinput
+                self.assertFalse(drv._ensure_uinput())
+                self.assertEqual(opened_fds, [701, 702])
+
+                # Calling close() before prewarm() prevents any /dev/uinput open
+                drv2.close()
+                drv2.prewarm()
+                self.assertFalse(drv2._ensure_uinput())
+                self.assertEqual(opened_fds, [701, 702])
+        finally:
+            allow_finish.set()
+            drv._ptr_fd = None
+            drv._kbd_fd = None
+            drv._closed = True
+            drv2._ptr_fd = None
+            drv2._kbd_fd = None
+            drv2._closed = True
+
+    def test_shutdown_flushes_pending_clipboard_restore(self):
+        eng, wm, clip, inp, ax, ov, bg = self._make_engine(active_app="kate")
+        clip.backend = "wl-copy"
+        real_timer = threading.Timer
+
+        with mock.patch.object(
+            mcp.threading,
+            "Timer",
+            side_effect=lambda interval, fn, *a, **kw: real_timer(5.0, fn, *a, **kw),
+        ):
+            eng._type_with_atomic_paste("temporary-paste-payload", wm._active)
+
+        pending_timer = eng._clip_restore_timer
+        self.assertIsNotNone(pending_timer)
+        self.assertEqual(clip.value, "temporary-paste-payload")
+        self.assertEqual(eng._clip_saved_orig, "saved-user-clip")
+
+        eng.shutdown()
+
+        self.assertEqual(clip.value, "saved-user-clip")
+        self.assertIsNone(eng._clip_saved_orig)
+        self.assertIsNone(eng._clip_restore_timer)
+        self.assertTrue(pending_timer.finished.is_set())
+        self.assertEqual(clip.history, ["temporary-paste-payload", "saved-user-clip"])
+
+        # Repeated shutdown must not clobber clipboard written later
+        clip.set_text("user-new-clip")
+        eng.shutdown()
+        self.assertEqual(clip.value, "user-new-clip")
 
 
 @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("Xvfb"), "Requires Linux with Xvfb")
