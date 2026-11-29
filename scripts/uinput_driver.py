@@ -360,11 +360,12 @@ class InputDriver:
         self._last_abs: tuple[int, int] = (0, 0)
         self._layout: str = detect_keyboard_layout()
         self._uinput_lock = threading.Lock()
+        self._closed = False
         atexit.register(self.close)
 
     def prewarm(self) -> None:
         """Open /dev/uinput virtual devices asynchronously at server startup to skip the 200 ms first-call settle."""
-        if fcntl is None or not os.access("/dev/uinput", os.W_OK):
+        if self._closed or fcntl is None or not os.access("/dev/uinput", os.W_OK):
             return
         threading.Thread(target=self._ensure_uinput, daemon=True, name="agcu-uinput-prewarm").start()
 
@@ -396,9 +397,13 @@ class InputDriver:
         if fcntl is None:
             self._uinput_error = "uinput is Linux-only"
             return False
+        if self._closed:
+            return False
         if self._ptr_fd is not None and self._kbd_fd is not None:
             return True
         with self._uinput_lock:
+            if self._closed:
+                return False
             if self._ptr_fd is not None and self._kbd_fd is not None:
                 return True
             if self._uinput_error is not None:
@@ -406,10 +411,13 @@ class InputDriver:
             return self._open_uinput_locked()
 
     def _open_uinput_locked(self) -> bool:
+        if self._closed:
+            return False
         ptr_fd = -1
         kbd_fd = -1
         try:
-            ptr_fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+            open_flags = os.O_WRONLY | getattr(os, "O_NONBLOCK", 0)
+            ptr_fd = os.open("/dev/uinput", open_flags)
             for b in (EV_KEY, EV_ABS, EV_REL):
                 fcntl.ioctl(ptr_fd, UI_SET_EVBIT, b)
             for btn in (BTN_LEFT, BTN_RIGHT, BTN_MIDDLE):
@@ -426,7 +434,7 @@ class InputDriver:
             )
             fcntl.ioctl(ptr_fd, UI_DEV_CREATE)
 
-            kbd_fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+            kbd_fd = os.open("/dev/uinput", open_flags)
             fcntl.ioctl(kbd_fd, UI_SET_EVBIT, EV_KEY)
             for code in range(1, 249):
                 fcntl.ioctl(kbd_fd, UI_SET_KEYBIT, code)
@@ -458,18 +466,21 @@ class InputDriver:
             return False
 
     def close(self) -> None:
-        for attr in ("_ptr_fd", "_kbd_fd"):
-            fd = getattr(self, attr, None)
-            if fd is not None:
+        with self._uinput_lock:
+            self._closed = True
+            fds = [fd for fd in (self._ptr_fd, self._kbd_fd) if fd is not None]
+            self._ptr_fd = None
+            self._kbd_fd = None
+        for fd in fds:
+            if fcntl is not None:
                 try:
                     fcntl.ioctl(fd, UI_DEV_DESTROY)
                 except Exception:
                     pass
-                try:
-                    os.close(fd)
-                except Exception:
-                    pass
-                setattr(self, attr, None)
+            try:
+                os.close(fd)
+            except Exception:
+                pass
 
     def _screen_to_abs(self, x: int, y: int) -> tuple[int, int, int, int]:
         vx, vy, vw, vh = self._bounds()
