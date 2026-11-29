@@ -1229,6 +1229,193 @@ class TestEngineAndProtocol(unittest.TestCase):
         eng.shutdown()
         self.assertEqual(clip.value, "user-new-clip")
 
+    def test_resolve_point_action_type_and_drag_prefix_guard(self):
+        ocr = FakeOCR(responses=[[{"text": "Search", "x": 400, "y": 100, "w": 60, "h": 20, "conf": 95.0}]])
+        eng, wm, clip, inp, ax, ov, bg = self._make_engine(elements=[], ocr=ocr)
+
+        # action="type" without op must type directly instead of searching AX/OCR for the text value
+        blocks = eng.tool_act({
+            "observe": "none",
+            "settle": "none",
+            "steps": [{"action": "type", "text": "hello-alias"}],
+        })
+        self.assertIn("1/1 ok", blocks[0]["text"])
+        self.assertIn(("type_keys", "hello-alias"), inp.events)
+        self.assertEqual([ev for ev in inp.events if ev[0] == "click"], [])
+        self.assertIsNone(eng.resolve_point({"action": "type", "text": "never-on-screen"}, required=False))
+
+        # Explicit text_target with action="type" still resolves the target box
+        self.assertEqual(
+            eng.resolve_point({"action": "type", "text_target": "Search", "text": "query"}, required=False),
+            (430, 110),
+        )
+
+        # Drag prefix ("to_") must never fall through to unprefixed text_target
+        with self.assertRaisesRegex(ValueError, "Missing target"):
+            eng.resolve_point(
+                {"op": "drag", "from_x": 10, "from_y": 20, "text_target": "Search"},
+                prefix="to_",
+                required=True,
+            )
+
+    def test_scroll_invalid_direction_before_move_and_cursor_restore_on_errors(self):
+        # InputDriver.scroll() validates direction before moving the cursor
+        drv = uinput_driver.InputDriver(screen_size_fn=lambda: (1920, 1080))
+        moves: list[tuple[int, int]] = []
+        try:
+            with mock.patch.object(drv, "move", side_effect=lambda x, y: moves.append((x, y)) or (x, y)):
+                with self.assertRaises(ValueError):
+                    drv.scroll(direction="diagonal", clicks=3, x=250, y=350)
+            self.assertEqual(moves, [])
+        finally:
+            drv.close()
+
+        # click, drag, and scroll must all restore the user's physical cursor when input raises
+        cases = (
+            ("click", {"op": "click", "x": 300, "y": 200, "smooth": False}),
+            ("drag", {"op": "drag", "from_x": 100, "from_y": 100, "to_x": 300, "to_y": 200, "smooth": False}),
+            ("scroll", {"op": "scroll", "x": 300, "y": 200, "direction": "down", "clicks": 3, "smooth": False}),
+        )
+        for method_name, step in cases:
+            eng, wm, clip, inp, ax, ov, bg = self._make_engine()
+            wm._cursor = (1500, 900)
+            with mock.patch.object(inp, method_name, side_effect=RuntimeError(f"{method_name}-failed")):
+                blocks = eng.tool_act({
+                    "observe": "none",
+                    "settle": "none",
+                    "steps": [step],
+                })
+            self.assertIn("0/1 ok", blocks[0]["text"], msg=f"case={method_name}")
+            self.assertIn(f"{method_name}-failed", blocks[0]["text"], msg=f"case={method_name}")
+            self.assertEqual(inp.events[-1], ("move", (1500, 900)), msg=f"cursor stranded after {method_name} error")
+
+    def test_background_wait_and_click_offsets_and_bg_wait_ops(self):
+        base_frame = SyntheticCapture._make_frame(320, 200, (20, 20, 20, 255))
+        changed_frame = SyntheticCapture._make_frame(320, 200, (20, 20, 20, 255))
+        changed_frame.rgba[40:120, 60:200, :3] = (240, 240, 240)
+
+        class SeqBackground(FakeBackground):
+            def __init__(self, frames: list[capture.Frame]):
+                super().__init__()
+                self._frames = list(frames)
+                self._cap_idx = 0
+
+            def capture(self, area=None):
+                f = self._frames[min(self._cap_idx, len(self._frames) - 1)]
+                self._cap_idx += 1
+                return f
+
+        # 1. Background wait_and_click applies offset_x / offset_y before background.click()
+        ocr_click = FakeOCR(responses=[[{"text": "Email", "x": 100, "y": 80, "w": 50, "h": 20, "conf": 95.0}]])
+        eng, _, _, _, _, _, bg = self._make_engine(elements=[], ocr=ocr_click)
+        res_click = eng.tool_act({
+            "background": True,
+            "observe": "none",
+            "settle": "none",
+            "steps": [{"op": "wait_and_click", "text": "Email", "offset_x": 15, "offset_y": 28, "poll_ms": 20, "timeout_ms": 500}],
+        })
+        self.assertIn("1/1 ok", res_click[0]["text"])
+        self.assertIn("[140,118]", res_click[0]["text"])
+        self.assertIn(("click", (140, 118, "left", 1)), bg.events)
+
+        # 2. Background wait(text=...) polls until OCR text appears
+        ocr_text = FakeOCR(responses=[[], [{"text": "Ready", "x": 200, "y": 100, "w": 60, "h": 20, "conf": 96.0}]])
+        eng_t, *_ = self._make_engine(elements=[], ocr=ocr_text)
+        res_text = eng_t.tool_act({
+            "background": True,
+            "observe": "none",
+            "settle": "none",
+            "steps": [{"op": "wait", "text": "Ready", "poll_ms": 18, "timeout_ms": 1000}],
+        })
+        self.assertIn("1/1 ok", res_text[0]["text"])
+        self.assertIn('"found":true', res_text[0]["text"])
+        self.assertIn("[230,110]", res_text[0]["text"])
+
+        # 3. Background wait(gone=...) polls until OCR text disappears
+        ocr_gone = FakeOCR(responses=[[{"text": "Spinner", "x": 100, "y": 100, "w": 60, "h": 20, "conf": 94.0}], []])
+        eng_g, *_ = self._make_engine(elements=[], ocr=ocr_gone)
+        res_gone = eng_g.tool_act({
+            "background": True,
+            "observe": "none",
+            "settle": "none",
+            "steps": [{"op": "wait", "gone": "Spinner", "poll_ms": 18, "timeout_ms": 1000}],
+        })
+        self.assertIn("1/1 ok", res_gone[0]["text"])
+        self.assertIn('"gone":true', res_gone[0]["text"])
+
+        # 4. Background wait(change=True) diffs background.capture() frames until pixels change
+        eng_c, *_ = self._make_engine(elements=[])
+        eng_c.background = SeqBackground([base_frame, base_frame, changed_frame])
+        res_change = eng_c.tool_act({
+            "background": True,
+            "observe": "none",
+            "settle": "none",
+            "steps": [{"op": "wait", "change": True, "poll_ms": 18, "timeout_ms": 1000, "threshold_pct": 1.0}],
+        })
+        self.assertIn("1/1 ok", res_change[0]["text"])
+        self.assertIn('"changed":true', res_change[0]["text"])
+
+    def test_repeat_guards_and_keys_prestep_snapshot(self):
+        ocr = FakeOCR(responses=[[{"text": "Search", "x": 400, "y": 100, "w": 60, "h": 20, "conf": 95.0}]])
+        eng, *_ = self._make_engine(elements=[], ocr=ocr)
+
+        # Non-dict sub-steps in repeat fail with ValueError (foreground and background)
+        fg_bad = eng.tool_act({
+            "observe": "none",
+            "settle": "none",
+            "steps": [{"op": "repeat", "count": 2, "steps": ["not-a-dict"]}],
+        })
+        self.assertIn("0/1 ok", fg_bad[0]["text"])
+        self.assertIn("must be an object", fg_bad[0]["text"])
+
+        bg_bad = eng.tool_act({
+            "background": True,
+            "observe": "none",
+            "settle": "none",
+            "steps": [{"op": "repeat", "count": 2, "steps": [123]}],
+        })
+        self.assertIn("0/1 ok", bg_bad[0]["text"])
+        self.assertIn("must be an object", bg_bad[0]["text"])
+
+        # Deeply nested repeat hits nesting depth limit cleanly (foreground and background)
+        deep_repeat = {
+            "op": "repeat",
+            "count": 1,
+            "delay_ms": 0,
+            "steps": [{
+                "op": "repeat",
+                "count": 1,
+                "delay_ms": 0,
+                "steps": [{
+                    "op": "repeat",
+                    "count": 1,
+                    "delay_ms": 0,
+                    "steps": [{"op": "key", "keys": "down"}],
+                }],
+            }],
+        }
+        fg_deep = eng.tool_act({"observe": "none", "settle": "none", "steps": [deep_repeat]})
+        self.assertIn("0/1 ok", fg_deep[0]["text"])
+        self.assertIn("repeat nesting limit exceeded", fg_deep[0]["text"])
+
+        bg_deep = eng.tool_act({"background": True, "observe": "none", "settle": "none", "steps": [deep_repeat]})
+        self.assertIn("0/1 ok", bg_deep[0]["text"])
+        self.assertIn("repeat nesting limit exceeded", bg_deep[0]["text"])
+
+        # op='keys' snapshots pre-step frame before a follow-up wait(text=...)
+        snap_calls: list[Any] = []
+        with mock.patch.object(eng, "_snapshot_pre_step", side_effect=lambda aw: snap_calls.append(aw)):
+            res_keys = eng.tool_act({
+                "observe": "none",
+                "settle": "none",
+                "steps": [
+                    {"op": "keys", "sequence": ["ctrl+k"], "delay_ms": 0},
+                    {"op": "wait", "text": "Search", "poll_ms": 18, "timeout_ms": 500},
+                ],
+            })
+        self.assertIn("2/2 ok", res_keys[0]["text"])
+        self.assertEqual(len(snap_calls), 1)
+
 
 @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("Xvfb"), "Requires Linux with Xvfb")
 class TestLinuxXvfbBackground(unittest.TestCase):

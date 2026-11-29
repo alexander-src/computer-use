@@ -501,15 +501,16 @@ class DesktopEngine:
         allow_ocr = bool(step.get("ocr", True))
         ox = int(step.get("offset_x", 0)) if prefix == "" else 0
         oy = int(step.get("offset_y", 0)) if prefix == "" else 0
+        step_op = str(step.get("op") or step.get("action") or "").lower()
 
-        if step.get(text_k) and step.get("op") not in ("type", "click_and_type"):
+        if step.get(text_k) and step_op not in ("type", "click_and_type"):
             q = str(step[text_k])
             found = self._find_text_point(q, active_win, area=step_area, allow_ocr=allow_ocr, background=background)
             if found is None:
                 raise ValueError(f"No AX or OCR element matched text {q!r}. Use desktop_observe or coordinates.")
             px, py = found[0] + ox, found[1] + oy
             return (px, py) if background else self._clamp_screen(px, py)
-        if step.get("text_target"):
+        if prefix == "" and step.get("text_target"):
             q = str(step["text_target"])
             found = self._find_text_point(q, active_win, area=step_area, allow_ocr=allow_ocr, background=background)
             if found is None:
@@ -1399,7 +1400,7 @@ class DesktopEngine:
             # so follow-up waits diff-crop ONLY the newly opened popup/pane (~15-45 ms) and never match stale text!
             if (
                 not bg
-                and op in ("click", "key", "hotkey", "press", "type", "click_and_type", "ax_action")
+                and op in ("click", "key", "hotkey", "press", "keys", "type", "click_and_type", "ax_action")
             ):
                 if idx + 1 < len(raw_steps) and isinstance(raw_steps[idx + 1], dict):
                     nxt_op = str(raw_steps[idx + 1].get("op") or raw_steps[idx + 1].get("action") or "").lower()
@@ -1654,6 +1655,8 @@ class DesktopEngine:
             poll_s = max(0.02, min(0.5, float(step.get("poll_ms", 50)) / 1000.0))
             raw_area = step.get("area")
             area = tuple(int(v) for v in raw_area) if (isinstance(raw_area, (list, tuple)) and len(raw_area) == 4) else None
+            ox = int(step.get("offset_x", 0))
+            oy = int(step.get("offset_y", 0))
             t_start = time.monotonic()
             deadline = t_start + timeout_ms / 1000.0
             found: tuple[int, int, str] | None = None
@@ -1664,7 +1667,7 @@ class DesktopEngine:
                 time.sleep(poll_s)
             if found is None:
                 raise TimeoutError(f"wait_and_click timed out after {timeout_ms}ms waiting for {q!r}")
-            px, py, src = found
+            px, py, src = found[0] + ox, found[1] + oy, found[2]
             button = str(step.get("button", "left"))
             count = 2 if step.get("double") else int(step.get("count", 1))
             self.background.click(px, py, button=button, count=count)
@@ -1742,6 +1745,9 @@ class DesktopEngine:
             inner = step.get("steps")
             if not isinstance(inner, list) or not inner:
                 raise ValueError("op='repeat' requires non-empty 'steps'")
+            for s_idx, sub in enumerate(inner):
+                if not isinstance(sub, dict):
+                    raise ValueError(f"repeat step {s_idx} must be an object")
             count = max(1, min(200, int(step.get("count", 1))))
             delay_s = max(0.0, min(1.0, float(step.get("delay_ms", 8)) / 1000.0))
             for r_i in range(count):
@@ -1767,6 +1773,70 @@ class DesktopEngine:
                 return launched, extra_images
             return self.background.launch(cmd, wait_ms=int(step.get("wait_ms", 500))), extra_images
         if op == "wait":
+            timeout_ms = max(0, min(15000, int(step.get("timeout_ms", 4000))))
+            raw_area = step.get("area")
+            area = tuple(int(v) for v in raw_area) if (isinstance(raw_area, (list, tuple)) and len(raw_area) == 4) else None
+            poll_s = max(0.018, min(0.5, float(step.get("poll_ms", 25)) / 1000.0))
+            if step.get("change"):
+                threshold_pct = float(step.get("threshold_pct", 0.15))
+                t_start = time.monotonic()
+                deadline = t_start + timeout_ms / 1000.0
+                base = self.background.capture(area=area)
+                while time.monotonic() < deadline:
+                    time.sleep(poll_s)
+                    cur = self.background.capture(area=area)
+                    d = self.capture.diff_frames(base, cur)
+                    if d["changed_pct"] >= threshold_pct:
+                        return {
+                            "changed": True,
+                            "elapsed_ms": round((time.monotonic() - t_start) * 1000.0, 1),
+                            **d,
+                        }, extra_images
+                return {
+                    "changed": False,
+                    "elapsed_ms": round((time.monotonic() - t_start) * 1000.0, 1),
+                    "changed_pct": 0.0,
+                }, extra_images
+            if step.get("gone"):
+                q = str(step["gone"])
+                t_start = time.monotonic()
+                deadline = t_start + timeout_ms / 1000.0
+                allow_ocr = bool(step.get("ocr", True))
+                if not (allow_ocr and self.ocr.available):
+                    return {"gone": True, "text": q, "waited_ms": round((time.monotonic() - t_start) * 1000.0, 1)}, extra_images
+                while True:
+                    frame = self.background.capture(area=area)
+                    if self.ocr.find_text(frame, q) is None:
+                        return {
+                            "gone": True,
+                            "text": q,
+                            "waited_ms": round((time.monotonic() - t_start) * 1000.0, 1),
+                        }, extra_images
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(poll_s)
+                return {"gone": False, "text": q}, extra_images
+            if step.get("text"):
+                q = str(step["text"])
+                t_start = time.monotonic()
+                deadline = t_start + timeout_ms / 1000.0
+                allow_ocr = bool(step.get("ocr", True))
+                if not (allow_ocr and self.ocr.available):
+                    return {"found": False, "text": q}, extra_images
+                while True:
+                    frame = self.background.capture(area=area)
+                    hit = self.ocr.find_text(frame, q)
+                    if hit is not None:
+                        return {
+                            "found": True,
+                            "pos": [int(hit["center"][0]), int(hit["center"][1])],
+                            "source": f"ocr({hit['match_type']})",
+                            "waited_ms": round((time.monotonic() - t_start) * 1000.0, 1),
+                        }, extra_images
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(poll_s)
+                return {"found": False, "text": q}, extra_images
             ms = max(0, min(10000, int(step.get("ms", 150))))
             time.sleep(ms / 1000.0)
             return {"slept_ms": ms}, extra_images
@@ -1920,13 +1990,16 @@ class DesktopEngine:
             inner = step.get("steps")
             if not isinstance(inner, list) or not inner:
                 raise ValueError("op='repeat' requires non-empty 'steps'")
+            for s_idx, sub in enumerate(inner):
+                if not isinstance(sub, dict):
+                    raise ValueError(f"repeat step {s_idx} must be an object")
             count = max(1, min(200, int(step.get("count", 1))))
             delay_s = max(0.0, min(1.0, float(step.get("delay_ms", 8)) / 1000.0))
             for r_i in range(count):
                 for s_idx, sub in enumerate(inner):
                     sub_op = str(sub.get("op") or sub.get("action") or "").lower()
                     if (
-                        sub_op in ("click", "key", "hotkey", "press", "type", "click_and_type", "ax_action")
+                        sub_op in ("click", "key", "hotkey", "press", "keys", "type", "click_and_type", "ax_action")
                         and s_idx + 1 < len(inner)
                         and isinstance(inner[s_idx + 1], dict)
                     ):
@@ -1970,21 +2043,26 @@ class DesktopEngine:
 
             click_pt_x = pt[0] if (pt is not None and (not already_moved or self._is_macos)) else None
             click_pt_y = pt[1] if (pt is not None and (not already_moved or self._is_macos)) else None
-            pos = self.input.click(
-                click_pt_x,
-                click_pt_y,
-                button=button,
-                count=count,
-                modifiers=mods,
-            )
-            if already_moved and pt is not None:
-                pos = pt
-            if pt is not None:
-                self.overlay.show_click(pt[0], pt[1], button=button, double=(count >= 2))
-            if saved_user_pos is not None:
-                # Brief compositor settle before restoring user's physical cursor
-                time.sleep(0.006)
-                self._restore_user_cursor(saved_user_pos[0], saved_user_pos[1])
+            try:
+                pos = self.input.click(
+                    click_pt_x,
+                    click_pt_y,
+                    button=button,
+                    count=count,
+                    modifiers=mods,
+                )
+                if already_moved and pt is not None:
+                    pos = pt
+                if pt is not None:
+                    self.overlay.show_click(pt[0], pt[1], button=button, double=(count >= 2))
+            finally:
+                if saved_user_pos is not None:
+                    # Brief compositor settle before restoring user's physical cursor
+                    time.sleep(0.006)
+                    try:
+                        self._restore_user_cursor(saved_user_pos[0], saved_user_pos[1])
+                    except Exception:
+                        pass
             return {"pos": list(pos) if pos else None, "button": button, "count": count}, extra_images, active_win
 
         if op in ("move", "hover"):
@@ -1999,17 +2077,22 @@ class DesktopEngine:
             assert p1 is not None and p2 is not None
             self._glide_ai_cursor(p1[0], p1[1], label="Drag", smooth=smooth, move_os_cursor=False)
             saved_user_pos = self._safe_user_cursor() if (independent_cursor and not ffm) else None
-            start, end = self.input.drag(
-                p1[0], p1[1], p2[0], p2[1],
-                button=str(step.get("button", "left")),
-                duration_ms=int(step.get("duration_ms", 140)),
-                steps=int(step.get("steps", 14)),
-                on_step=lambda x, y: self.overlay.show_move(x, y, label="Drag"),
-            )
-            self._ai_cursor_pos = (float(end[0]), float(end[1]))
-            if saved_user_pos is not None:
-                time.sleep(0.010)
-                self._restore_user_cursor(saved_user_pos[0], saved_user_pos[1])
+            try:
+                start, end = self.input.drag(
+                    p1[0], p1[1], p2[0], p2[1],
+                    button=str(step.get("button", "left")),
+                    duration_ms=int(step.get("duration_ms", 140)),
+                    steps=int(step.get("steps", 14)),
+                    on_step=lambda x, y: self.overlay.show_move(x, y, label="Drag"),
+                )
+                self._ai_cursor_pos = (float(end[0]), float(end[1]))
+            finally:
+                if saved_user_pos is not None:
+                    time.sleep(0.010)
+                    try:
+                        self._restore_user_cursor(saved_user_pos[0], saved_user_pos[1])
+                    except Exception:
+                        pass
             return {"from": list(start), "to": list(end)}, extra_images, active_win
 
         if op == "scroll":
@@ -2021,10 +2104,15 @@ class DesktopEngine:
                 self._glide_ai_cursor(pt[0], pt[1], label="Scroll", smooth=smooth, move_os_cursor=False)
                 if independent_cursor and not ffm:
                     saved_user_pos = self._safe_user_cursor()
-            self.input.scroll(direction=direction, clicks=clicks, x=pt[0] if pt else None, y=pt[1] if pt else None)
-            if saved_user_pos is not None:
-                time.sleep(0.005)
-                self._restore_user_cursor(saved_user_pos[0], saved_user_pos[1])
+            try:
+                self.input.scroll(direction=direction, clicks=clicks, x=pt[0] if pt else None, y=pt[1] if pt else None)
+            finally:
+                if saved_user_pos is not None:
+                    time.sleep(0.005)
+                    try:
+                        self._restore_user_cursor(saved_user_pos[0], saved_user_pos[1])
+                    except Exception:
+                        pass
             return {"direction": direction, "clicks": clicks, "pos": list(pt) if pt else None}, extra_images, active_win
 
         if op == "type":
@@ -2035,15 +2123,16 @@ class DesktopEngine:
                 self._glide_ai_cursor(pt[0], pt[1], label="Type", smooth=smooth, move_os_cursor=False)
                 if independent_cursor and not ffm:
                     saved_user_pos = self._safe_user_cursor()
-                self.input.click(pt[0], pt[1])
-                self.overlay.show_click(pt[0], pt[1], button="left")
-                time.sleep(0.010)
-                if active_win is None or not (
-                    active_win["x"] <= pt[0] < active_win["x"] + active_win["w"]
-                    and active_win["y"] <= pt[1] < active_win["y"] + active_win["h"]
-                ):
-                    active_win = self.windows.state().get("active")
             try:
+                if pt is not None:
+                    self.input.click(pt[0], pt[1])
+                    self.overlay.show_click(pt[0], pt[1], button="left")
+                    time.sleep(0.010)
+                    if active_win is None or not (
+                        active_win["x"] <= pt[0] < active_win["x"] + active_win["w"]
+                        and active_win["y"] <= pt[1] < active_win["y"] + active_win["h"]
+                    ):
+                        active_win = self.windows.state().get("active")
                 if step.get("clear"):
                     self.input.hotkey("cmd+a" if self._is_macos else "ctrl+a")
                     time.sleep(0.006)
@@ -2073,7 +2162,10 @@ class DesktopEngine:
             finally:
                 if saved_user_pos is not None:
                     time.sleep(0.006)
-                    self._restore_user_cursor(saved_user_pos[0], saved_user_pos[1])
+                    try:
+                        self._restore_user_cursor(saved_user_pos[0], saved_user_pos[1])
+                    except Exception:
+                        pass
             return {"chars": len(text), "method": method, "submitted": bool(step.get("submit"))}, extra_images, active_win
 
         if op in ("key", "hotkey", "press"):
