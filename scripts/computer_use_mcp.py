@@ -49,7 +49,7 @@ from cursor_overlay import CursorOverlay
 from fast_ocr import FastOCR, format_ocr_compact
 
 SERVER_NAME = "computer-use"
-SERVER_VERSION = "2.6.0"
+SERVER_VERSION = "2.7.0"
 PROTOCOL_VERSION = "2024-11-05"
 
 _LINUX_SHIFT_V_TERMINALS = (
