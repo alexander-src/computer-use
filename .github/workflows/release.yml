@@ -1,0 +1,38 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: Package and Publish Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Verify unit tests and manifests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-numpy python3-gi python3-cairo gir1.2-gdkpixbuf-2.0 gir1.2-atspi-2.0 libturbojpeg0 xvfb xdotool
+          /usr/bin/python3 -m unittest discover -s tests -v
+      - name: Build release archives and SHA256SUMS
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          mkdir -p dist/computer-use
+          cp -r scripts assets agents rules skills install.sh install.ps1 INSTALL.md README.md LICENSE mcp_config.json plugin.json glama.json dist/computer-use/
+          tar -czf "computer-use-${TAG}.tar.gz" -C dist computer-use
+          (cd dist && zip -qr "../computer-use-${TAG}.zip" computer-use)
+          sha256sum "computer-use-${TAG}.tar.gz" "computer-use-${TAG}.zip" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            computer-use-*.tar.gz
+            computer-use-*.zip
+            SHA256SUMS.txt
+          generate_release_notes: true

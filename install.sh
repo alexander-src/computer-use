@@ -4,7 +4,37 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OS_NAME="$(uname -s)"
 PLUGIN_NAME="computer-use"
-TARGET_DIR="${ANTIGRAVITY_PLUGIN_DIR:-$HOME/.gemini/config/plugins/$PLUGIN_NAME}"
+CLIENT_MODE="auto"
+BIN_DIR="${COMPUTER_USE_BIN_DIR:-$HOME/.local/bin}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --client)
+      CLIENT_MODE="${2:-auto}"
+      shift 2
+      ;;
+    --standalone)
+      CLIENT_MODE="standalone"
+      shift
+      ;;
+    --help|-h)
+      echo "Usage: ./install.sh [--standalone | --client auto|standalone|claude|codex|cursor|gemini|antigravity|all]"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ -n "${ANTIGRAVITY_PLUGIN_DIR:-}" ]]; then
+  TARGET_DIR="$ANTIGRAVITY_PLUGIN_DIR"
+elif [[ "$CLIENT_MODE" == "antigravity" ]] || [[ "$CLIENT_MODE" == "auto" && -d "$HOME/.gemini/config/plugins" ]]; then
+  TARGET_DIR="$HOME/.gemini/config/plugins/$PLUGIN_NAME"
+else
+  TARGET_DIR="${COMPUTER_USE_HOME:-$HOME/.local/share/$PLUGIN_NAME}"
+fi
 
 # Pick the best Python >= 3.10 interpreter
 if [[ -z "${PYTHON_BIN:-}" ]]; then
@@ -46,7 +76,7 @@ if ! "$PYTHON_BIN" -c "import sys; raise SystemExit(0 if sys.version_info >= (3,
 fi
 
 echo "Using Python: $PYTHON_BIN ($OS_NAME)"
-echo "Installing Antigravity plugin '$PLUGIN_NAME' -> $TARGET_DIR"
+echo "Installing '$PLUGIN_NAME' ($CLIENT_MODE) -> $TARGET_DIR"
 mkdir -p "$TARGET_DIR"/{assets,agents,rules,scripts,skills/computer-use}
 
 # Portable realpath via Python (works on macOS 12+ and Linux)
@@ -155,5 +185,17 @@ echo
 echo "Running non-destructive selftest..."
 "$PYTHON_BIN" "$TARGET_DIR/scripts/computer_use_mcp.py" --selftest
 
+# Create standalone CLI launcher in ~/.local/bin/computer-use-mcp so any MCP client can invoke it directly
+mkdir -p "$BIN_DIR"
+cat > "$BIN_DIR/computer-use-mcp" <<EOF
+#!/usr/bin/env sh
+export OMP_THREAD_LIMIT=1
+exec "$PYTHON_BIN" "$TARGET_DIR/scripts/computer_use_mcp.py" "\$@"
+EOF
+chmod +x "$BIN_DIR/computer-use-mcp"
+
 echo
-echo "Done. Restart Antigravity to load the newly installed '$PLUGIN_NAME' plugin."
+echo "Installed standalone MCP launcher: $BIN_DIR/computer-use-mcp"
+echo "  Claude Code : claude mcp add computer-use -- $BIN_DIR/computer-use-mcp"
+echo "  Codex CLI   : codex mcp add computer-use -- $BIN_DIR/computer-use-mcp"
+echo "  Antigravity : restart Antigravity if installed under ~/.gemini/config/plugins/"

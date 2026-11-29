@@ -1,28 +1,38 @@
+<div align="center">
+
 # computer-use
 
-Fast native desktop automation MCP server and Antigravity plugin for Linux (Wayland and X11), Windows 10/11, and macOS (Apple Silicon and Intel): 4.5 ms full-screen capture + JPEG, non-blocking 120Hz cyan AI cursor with click ripples, independent user mouse, 8-thread parallel local OCR with inline `[x,y]` labels, closed-loop compound ops, background mode, and semantic AT-SPI2 / Windows UIA / macOS `AXUIElement` `[ref]` trees.
+**Drive native Linux (Wayland/X11), Windows, and macOS desktop apps in the background without stealing your mouse.**
 
-Works with Antigravity, Claude Code, Codex CLI, Cursor, Gemini CLI, and any stdio MCP client.
+[Quick start](#quick-start) · [How it compares](#how-it-compares) · [Benchmarks](#reducing-both-local-overhead-and-llm-round-trips) · [Background mode](#independent-ai-cursor-and-background-mode) · [Architecture](#cross-platform-architecture) · [MCP tools](#mcp-tools-7) · [Limitations](#limitations)
 
-## Paste This Into Your Agent
+<img alt="Animated computer-use demo showing independent user mouse, 120Hz cyan AI cursor, 4.5 ms capture, and background automation across Linux, Windows, and macOS" src="assets/demo-animated.svg" width="880">
 
-Copy and paste this into Antigravity, Claude Code, Codex, or Cursor to install and verify automatically:
+</div>
 
-```text
-Install https://github.com/alexander-src/computer-use by following https://raw.githubusercontent.com/alexander-src/computer-use/main/INSTALL.md and verify with --selftest.
-```
+`computer-use` is a standalone stdio MCP server for Claude Code, Codex CLI, Cursor, Gemini CLI, Antigravity, and any MCP client. It delivers 4.5 ms full-screen capture + JPEG, a non-blocking 120Hz cyan AI cursor that leaves your physical mouse free, off-screen background automation (`Xvfb` on Linux, `PrintWindow` + `PostMessageW` on Windows, `CGWindowList` + `CGEventPostToPid` on macOS), 8-thread parallel local OCR returning inline `[x,y]` labels in 14 to 45 ms, closed-loop compound ops, and semantic AT-SPI2 / Windows UIA / macOS `AXUIElement` `[ref]` diffs.
 
-## Manual Quick Start
+## Quick start
 
-Linux (Arch, CachyOS, Ubuntu, Fedora) and macOS (Apple Silicon / Intel):
+### Linux (Arch, CachyOS, Ubuntu, Fedora) and macOS (Apple Silicon / Intel)
 
 ```bash
 git clone https://github.com/alexander-src/computer-use.git
 cd computer-use
-./install.sh
+./install.sh --standalone
 ```
 
-Windows 10 / 11 (PowerShell, zero external binaries required):
+This installs `~/.local/bin/computer-use-mcp` and runs `--selftest`. Connect it to any MCP client in one line:
+
+```bash
+# Claude Code
+claude mcp add computer-use -- ~/.local/bin/computer-use-mcp
+
+# Codex CLI
+codex mcp add computer-use -- ~/.local/bin/computer-use-mcp
+```
+
+### Windows 10 / 11 (PowerShell, zero external binaries required)
 
 ```powershell
 git clone https://github.com/alexander-src/computer-use.git
@@ -30,7 +40,25 @@ cd computer-use
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-Both installers set up the Antigravity plugin bundle (`~/.gemini/config/plugins/computer-use/`) and run `--selftest`. Restart Antigravity once after initial install so it launches the new MCP server (from v2.3.0 onward, the server also hot-reloads `scripts/*.py` in-process whenever updated on disk). See [INSTALL.md](INSTALL.md) for macOS permission setup and Claude Code, Codex CLI, Cursor, and Gemini CLI one-liners.
+Or paste this into Claude Code, Codex, Cursor, or Antigravity to install and verify automatically:
+
+```text
+Install https://github.com/alexander-src/computer-use by following https://raw.githubusercontent.com/alexander-src/computer-use/main/INSTALL.md and verify with --selftest.
+```
+
+See [INSTALL.md](INSTALL.md) for distro packages, macOS Accessibility / Screen Recording permissions, and Cursor / Gemini CLI / Antigravity config snippets.
+
+## How it compares
+
+| Capability | `computer-use` | macOS-only background tools | Full-screen screenshot MCP loops |
+| --- | :---: | :---: | :---: |
+| Linux (Wayland + X11), Windows 10/11, and macOS | Yes (all 3) | macOS only | Varies |
+| Background mode without stealing focus or mouse | Yes (`Xvfb` / `PrintWindow` / `CGEventPostToPid`) | macOS only | No |
+| Non-blocking 120Hz AI cursor preserving physical mouse | Yes | No | No |
+| Native `1920x1080` capture + JPEG latency | 4.54 ms (1.91 ms background) | 20 to 80 ms | 150 to 600 ms |
+| Diff-cropped local OCR (`wait_and_click` / `wait`) | 14 to 45 ms (8-thread `tessdata_fast`) | Cloud vision turn | Cloud vision turn |
+| Native accessibility `[ref]` diffs (AT-SPI2 / UIA / AX) | Yes | AX only | Rarely |
+| Zero cloud dependencies or VM overhead | Yes (local Python + OS APIs) | Yes | Often requires Docker/VM |
 
 ## Reducing Both Local Overhead and LLM Round-Trips
 
