@@ -36,6 +36,7 @@ if "numpy" not in sys.modules and "fast_ocr" not in sys.modules:
     if os.environ.get("OMP_THREAD_LIMIT") == "1":
         os.environ["_AGCU_OMP_CLEAN"] = "1"
 import platform
+import re
 import shlex
 import stat
 import statistics
@@ -84,9 +85,13 @@ from policy import (
     run_check_policy as run_check_policy,
 )
 from trace_stats import (
+    DEFAULT_LATENCY_THRESHOLD_PCT as DEFAULT_LATENCY_THRESHOLD_PCT,
     analyze_trace_file as analyze_trace_file,
     compute_percentile as compute_percentile,
+    diff_trace_files as diff_trace_files,
+    format_trace_diff_text as format_trace_diff_text,
     format_trace_stats_text as format_trace_stats_text,
+    run_diff_traces as run_diff_traces,
     run_trace_stats as run_trace_stats,
 )
 from uinput_driver import _split_combo_tokens
@@ -193,15 +198,16 @@ _AUDIT_DEFAULT_MAX_BYTES = 5 * 1024 * 1024  # 5 MiB
 _AUDIT_DEFAULT_BACKUPS = 3
 
 _FOREGROUND_ACT_OPS = frozenset({
-    "click", "click_and_type", "wait_and_click", "wait_any", "assert_text", "open_url", "keys", "repeat",
+    "click", "click_and_type", "wait_and_click", "wait_any", "assert_text", "assert_gone", "open_url", "keys", "repeat",
     "move", "hover", "drag", "scroll", "type", "key", "hotkey", "press",
     "ax_action", "focus", "window", "launch", "wait", "screenshot",
 })
 _BACKGROUND_ACT_OPS = frozenset({
-    "click", "click_and_type", "wait_and_click", "wait_any", "assert_text", "keys", "repeat",
+    "click", "click_and_type", "wait_and_click", "wait_any", "assert_text", "assert_gone", "keys", "repeat",
     "move", "hover", "drag", "scroll", "type", "key", "hotkey", "press",
     "launch", "wait", "screenshot",
 })
+_VALID_ASSERT_MATCH_MODES = frozenset({"substring", "exact", "regex"})
 _VALID_MOUSE_BUTTONS = frozenset({"left", "right", "middle"})
 _VALID_SCROLL_DIRECTIONS = frozenset({"up", "down", "left", "right"})
 _VALID_TYPE_MODES = frozenset({"auto", "paste", "keys"})
@@ -241,6 +247,47 @@ def validate_optional_flag(raw: Any) -> bool:
     if isinstance(raw, bool):
         return raw
     raise ValueError(f"'optional' must be a boolean, got {type(raw).__name__}")
+
+
+def normalize_assert_match_mode(step: dict[str, Any], *, pattern: str, case_sensitive: bool = False) -> str:
+    """Validate and resolve match mode ('substring', 'exact', or 'regex') for assert_gone."""
+    raw_match = step.get("match")
+    raw_exact = step.get("exact")
+    raw_regex = step.get("regex")
+
+    if raw_exact is not None and not isinstance(raw_exact, bool):
+        raise ValueError(f"'exact' must be a boolean, got {type(raw_exact).__name__}")
+    if raw_regex is not None and not isinstance(raw_regex, bool):
+        raise ValueError(f"'regex' must be a boolean, got {type(raw_regex).__name__}")
+    if raw_exact is True and raw_regex is True:
+        raise ValueError("Cannot combine 'exact=true' and 'regex=true'")
+
+    match_str: str | None = None
+    if raw_match is not None:
+        if not isinstance(raw_match, str) or not raw_match.strip():
+            raise ValueError("'match' must be one of: substring, exact, regex")
+        match_str = raw_match.strip().lower()
+        if match_str not in _VALID_ASSERT_MATCH_MODES:
+            raise ValueError(f"Unsupported match mode: {raw_match!r} (expected substring, exact, or regex)")
+        if raw_exact is True and match_str != "exact":
+            raise ValueError(f"Cannot combine 'exact=true' with match={match_str!r}")
+        if raw_regex is True and match_str != "regex":
+            raise ValueError(f"Cannot combine 'regex=true' with match={match_str!r}")
+
+    if raw_regex is True or match_str == "regex":
+        mode = "regex"
+    elif raw_exact is True or match_str == "exact":
+        mode = "exact"
+    else:
+        mode = "substring"
+
+    if mode == "regex":
+        flags = 0 if case_sensitive else re.IGNORECASE
+        try:
+            re.compile(pattern, flags)
+        except re.error as exc:
+            raise ValueError(f"Invalid regex pattern {pattern!r}: {exc}") from exc
+    return mode
 
 
 def normalize_retry_spec(raw: Any) -> dict[str, Any] | None:
@@ -875,6 +922,25 @@ def validate_act_steps(
                     occ_v = validate_occurrence(raw_step.get("occurrence"))
                     near_v = normalize_near_spec(raw_step.get("near"))
                     entry.update({"text": q, "present": present_flag})
+                    if occ_v is not None:
+                        entry["occurrence"] = occ_v
+                    if near_v is not None:
+                        entry["near"] = near_v
+                elif op == "assert_gone":
+                    raw_q = raw_step.get("text")
+                    if not isinstance(raw_q, str) or not raw_q.strip():
+                        raise ValueError("assert_gone requires a non-empty 'text' string")
+                    q = raw_q.strip()
+                    if _opt_int(raw_step.get("timeout_ms"), 0) < 0:
+                        raise ValueError("timeout_ms must be >= 0")
+                    if _opt_float(raw_step.get("poll_ms"), 20.0) < 0:
+                        raise ValueError("poll_ms must be >= 0")
+                    DesktopEngine._parse_area(raw_step.get("area"), required=False)
+                    cs_flag = _opt_bool(raw_step.get("case_sensitive"), False)
+                    match_mode = normalize_assert_match_mode(raw_step, pattern=q, case_sensitive=cs_flag)
+                    occ_v = validate_occurrence(raw_step.get("occurrence"))
+                    near_v = normalize_near_spec(raw_step.get("near"))
+                    entry.update({"text": q, "match": match_mode})
                     if occ_v is not None:
                         entry["occurrence"] = occ_v
                     if near_v is not None:
@@ -1830,6 +1896,7 @@ class DesktopEngine:
         *,
         case_sensitive: bool = False,
         area: tuple[int, int, int, int] | None = None,
+        match_mode: str = "substring",
     ) -> list[dict[str, Any]]:
         def _in_area(el: dict[str, Any]) -> bool:
             if area is None:
@@ -1841,9 +1908,11 @@ class DesktopEngine:
             ax, ay, aw, ah = area
             return ax <= cx < ax + aw and ay <= cy < ay + ah
 
-        q = query.strip() if case_sensitive else query.strip().lower()
-        if not q:
+        raw_q = query.strip()
+        if not raw_q:
             return []
+        q = raw_q if case_sensitive else raw_q.lower()
+        rx = re.compile(raw_q, 0 if case_sensitive else re.IGNORECASE) if match_mode == "regex" else None
         ref_map = getattr(self.a11y, "_ref_map", None)
         exact: list[dict[str, Any]] = []
         sub: list[dict[str, Any]] = []
@@ -1854,13 +1923,23 @@ class DesktopEngine:
                 raw_label = str(el.get("name") or el.get("text") or "").strip()
                 if not raw_label:
                     continue
-                cmp_label = raw_label if case_sensitive else raw_label.lower()
-                if cmp_label == q:
-                    kind = "exact"
-                elif q in cmp_label:
-                    kind = "substring"
+                if match_mode == "regex":
+                    assert rx is not None
+                    m_rx = rx.search(raw_label)
+                    if not m_rx:
+                        continue
+                    kind = "regex"
+                    matched_txt = m_rx.group(0) or raw_label
                 else:
-                    continue
+                    cmp_label = raw_label if case_sensitive else raw_label.lower()
+                    if cmp_label == q:
+                        kind = "exact"
+                        matched_txt = raw_label
+                    elif match_mode == "substring" and q in cmp_label:
+                        kind = "substring"
+                        matched_txt = raw_label
+                    else:
+                        continue
                 center = el.get("center")
                 bbox = el.get("bbox")
                 if bbox and len(bbox) == 4:
@@ -1873,14 +1952,14 @@ class DesktopEngine:
                 else:
                     continue
                 entry = {
-                    "text": raw_label,
+                    "text": matched_txt,
                     "bbox": [bx, by, bw, bh],
                     "center": [cx, cy],
                     "conf": 100.0,
                     "match_type": kind,
                     "source": "ax-cache",
                 }
-                if kind == "exact":
+                if kind in ("exact", "regex"):
                     exact.append(entry)
                 else:
                     sub.append(entry)
@@ -1888,19 +1967,259 @@ class DesktopEngine:
             if chosen:
                 chosen.sort(key=lambda m: (m["center"][1] // 16, m["bbox"][0], m["bbox"][1]))
                 return chosen
+            if match_mode in ("exact", "regex"):
+                return []
+        if match_mode == "regex":
+            return []
         el = self._match_a11y_text(query, case_sensitive=case_sensitive, area=area)
         if el is None:
             return []
+        el_label = str(el.get("name") or el.get("text") or "").strip()
+        if match_mode == "exact":
+            cmp_el = el_label if case_sensitive else el_label.lower()
+            if cmp_el != q:
+                return []
         center = el.get("center") or [0, 0]
         bbox = el.get("bbox") or [int(center[0]), int(center[1]), 1, 1]
         return [{
-            "text": str(el.get("name") or el.get("text") or query),
+            "text": el_label or query,
             "bbox": [int(bbox[0]), int(bbox[1]), max(1, int(bbox[2])), max(1, int(bbox[3]))],
             "center": [int(center[0]), int(center[1])],
             "conf": 100.0,
-            "match_type": "ax",
+            "match_type": "exact" if match_mode == "exact" else "ax",
             "source": "ax-cache",
         }]
+
+    @staticmethod
+    def _filter_words_to_area(
+        words: list[dict[str, Any]],
+        area: tuple[int, int, int, int] | None,
+    ) -> list[dict[str, Any]]:
+        if area is None:
+            return words
+        ax, ay, aw, ah = area
+        out: list[dict[str, Any]] = []
+        for w in words:
+            if not isinstance(w, dict):
+                continue
+            if "cx" in w and "cy" in w:
+                cx, cy = float(w["cx"]), float(w["cy"])
+            elif "center" in w and isinstance(w["center"], (list, tuple)) and len(w["center"]) >= 2:
+                cx, cy = float(w["center"][0]), float(w["center"][1])
+            elif "x" in w and "y" in w:
+                cx = float(w["x"]) + float(w.get("w", 0)) * 0.5
+                cy = float(w["y"]) + float(w.get("h", 0)) * 0.5
+            else:
+                continue
+            if ax <= cx < ax + aw and ay <= cy < ay + ah:
+                out.append(w)
+        return out
+
+    @staticmethod
+    def _match_ocr_regex_candidates(
+        words: list[dict[str, Any]],
+        pattern: str,
+        *,
+        case_sensitive: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Find reading-order OCR candidates matching a regex across grouped lines and individual words."""
+        if not words:
+            return []
+        rx = re.compile(pattern, 0 if case_sensitive else re.IGNORECASE)
+        candidates: list[dict[str, Any]] = []
+        seen_boxes: set[tuple[int, int, int, int]] = set()
+
+        for ln in group_ocr_lines(words):
+            ltxt = str(ln.get("text") or "")
+            m = rx.search(ltxt)
+            if not m:
+                continue
+            bbox = ln.get("bbox") or [0, 0, 1, 1]
+            center = ln.get("center") or [int(bbox[0]) + int(bbox[2]) // 2, int(bbox[1]) + int(bbox[3]) // 2]
+            bkey = (int(bbox[0]), int(bbox[1]), int(bbox[2]), int(bbox[3]))
+            if bkey in seen_boxes:
+                continue
+            seen_boxes.add(bkey)
+            candidates.append({
+                "text": m.group(0) or ltxt,
+                "bbox": [bkey[0], bkey[1], max(1, bkey[2]), max(1, bkey[3])],
+                "center": [int(center[0]), int(center[1])],
+                "conf": float(ln.get("conf", 90.0)),
+                "match_type": "regex",
+            })
+
+        # Also check individual words in case line joining separated or altered punctuation
+        for w in words:
+            wtxt = str(w.get("text") or "")
+            m = rx.search(wtxt)
+            if not m:
+                continue
+            bx = int(w.get("x", 0))
+            by = int(w.get("y", 0))
+            bw = max(1, int(w.get("w", 1)))
+            bh = max(1, int(w.get("h", 1)))
+            cx = int(w.get("cx", bx + bw // 2))
+            cy = int(w.get("cy", by + bh // 2))
+            already_covered = any(
+                c["bbox"][0] <= cx <= c["bbox"][0] + c["bbox"][2]
+                and c["bbox"][1] <= cy <= c["bbox"][1] + c["bbox"][3]
+                for c in candidates
+            )
+            if already_covered:
+                continue
+            bkey = (bx, by, bw, bh)
+            if bkey in seen_boxes:
+                continue
+            seen_boxes.add(bkey)
+            candidates.append({
+                "text": m.group(0) or wtxt,
+                "bbox": [bx, by, bw, bh],
+                "center": [cx, cy],
+                "conf": float(w.get("conf", 90.0)),
+                "match_type": "regex",
+            })
+
+        candidates.sort(key=lambda c: (c["center"][1] // 16, c["bbox"][0], c["bbox"][1]))
+        return candidates
+
+    def _find_assert_gone_hit(
+        self,
+        query: str,
+        active_win: dict[str, Any] | None,
+        *,
+        match_mode: str,
+        case_sensitive: bool,
+        area: tuple[int, int, int, int] | None,
+        allow_ocr: bool,
+        background: bool,
+        occurrence: int | None,
+        near: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        """Check AX and OCR once for unwanted text; return hit dict if present, else None."""
+        ax_anchors: list[dict[str, Any]] | None = None
+        if not background and self.a11y.available:
+            if not getattr(self.a11y, "_ref_map", None):
+                try:
+                    self._a11y_snapshot(active_win, diff=False)
+                except Exception:
+                    pass
+            ax_cands = self._find_all_a11y_matches(
+                query, case_sensitive=case_sensitive, area=area, match_mode=match_mode,
+            )
+            if near is not None:
+                ax_anchors = self._find_all_a11y_matches(
+                    near["text"], case_sensitive=case_sensitive, area=area, match_mode="substring",
+                )
+            if ax_cands:
+                if occurrence is not None or near is not None:
+                    ax_hit, _ = select_spatial_match(
+                        ax_cands, query, occurrence=occurrence, near=near, anchor_candidates=ax_anchors,
+                    )
+                else:
+                    ax_hit = ax_cands[0]
+                if ax_hit is not None:
+                    return {
+                        "text": str(ax_hit.get("text") or query),
+                        "pos": [int(ax_hit["center"][0]), int(ax_hit["center"][1])],
+                        "source": f"ax({match_mode})",
+                    }
+
+        if allow_ocr and self.ocr.available:
+            frame: Frame | None = None
+            if background:
+                frame = self._capture_background(area=area)
+            elif self.capture.backend != "unavailable":
+                frame = self._capture_screen(
+                    scope="area" if area is not None else "screen",
+                    area=area,
+                    include_cursor=False,
+                )
+            if frame is not None:
+                raw_words = self.ocr.scan_frame(frame)
+                words = self._filter_words_to_area(raw_words, area)
+                anchors: list[dict[str, Any]] | None = None
+                if near is not None:
+                    anchors = match_all_ocr_phrases(words, near["text"], case_sensitive=case_sensitive)
+                    if not anchors and ax_anchors:
+                        anchors = ax_anchors
+                if match_mode == "regex":
+                    cands = self._match_ocr_regex_candidates(words, query, case_sensitive=case_sensitive)
+                elif match_mode == "exact":
+                    cands = [
+                        c for c in match_all_ocr_phrases(words, query, case_sensitive=case_sensitive)
+                        if c.get("match_type") == "exact"
+                    ]
+                else:
+                    cands = match_all_ocr_phrases(words, query, case_sensitive=case_sensitive)
+
+                if cands:
+                    if occurrence is not None or near is not None:
+                        ocr_hit, _ = select_spatial_match(
+                            cands, query, occurrence=occurrence, near=near, anchor_candidates=anchors,
+                        )
+                    else:
+                        ocr_hit = cands[0]
+                    if ocr_hit is not None:
+                        return {
+                            "text": str(ocr_hit.get("text") or query),
+                            "pos": [int(ocr_hit["center"][0]), int(ocr_hit["center"][1])],
+                            "source": f"ocr({ocr_hit.get('match_type') or match_mode})",
+                        }
+        return None
+
+    def _run_assert_gone(
+        self,
+        step: dict[str, Any],
+        active_win: dict[str, Any] | None,
+        *,
+        background: bool,
+    ) -> dict[str, Any]:
+        """Instant non-destructive check verifying target text is absent (AX + OCR); raises AssertionError if found."""
+        q = str(step.get("text") or "").strip()
+        if not q:
+            raise ValueError("assert_gone requires a non-empty 'text' string")
+        timeout_ms = max(0, min(15000, _opt_int(step.get("timeout_ms"), 0)))
+        poll_s = max(0.01, min(0.5, _opt_float(step.get("poll_ms"), 20.0) / 1000.0))
+        area = self._parse_area(step.get("area"), required=False)
+        allow_ocr = _opt_bool(step.get("ocr"), True)
+        case_sensitive = _opt_bool(step.get("case_sensitive"), False)
+        match_mode = normalize_assert_match_mode(step, pattern=q, case_sensitive=case_sensitive)
+        occ = validate_occurrence(step.get("occurrence"))
+        near_spec = normalize_near_spec(step.get("near"))
+
+        t_start = time.monotonic()
+        deadline = t_start + timeout_ms / 1000.0
+        last_hit: dict[str, Any] | None = None
+        while True:
+            last_hit = self._find_assert_gone_hit(
+                q,
+                active_win,
+                match_mode=match_mode,
+                case_sensitive=case_sensitive,
+                area=area,
+                allow_ocr=allow_ocr,
+                background=background,
+                occurrence=occ,
+                near=near_spec,
+            )
+            if last_hit is None:
+                return {
+                    "text": q,
+                    "absent": True,
+                    "match": match_mode,
+                    "elapsed_ms": round((time.monotonic() - t_start) * 1000.0, 1),
+                }
+            if timeout_ms <= 0 or time.monotonic() >= deadline:
+                break
+            time.sleep(poll_s)
+
+        matched_txt = last_hit.get("text") or q
+        pos = last_hit.get("pos")
+        src = last_hit.get("source") or "ocr"
+        raise AssertionError(
+            f"assert_gone failed: unwanted text {matched_txt!r} (query={q!r}, match={match_mode!r}) "
+            f"found at {pos} via {src} (area={list(area) if area else None}, case_sensitive={case_sensitive})"
+        )
 
     def _find_text_match(
         self,
@@ -2127,7 +2446,7 @@ class DesktopEngine:
             op = str(st.get("op") or st.get("action") or "").lower()
             if str(st.get("coord_scope") or "").lower() == "active":
                 return True
-            if op in ("type", "click_and_type", "wait_and_click", "wait_any", "assert_text", "screenshot"):
+            if op in ("type", "click_and_type", "wait_and_click", "wait_any", "assert_text", "assert_gone", "screenshot"):
                 return True
             if op == "wait" and (st.get("text") or st.get("gone")):
                 return True
@@ -3502,7 +3821,7 @@ class DesktopEngine:
                     break
 
             op = str(raw_step.get("op") or raw_step.get("action") or "").lower()
-            if op not in ("wait", "assert_text", "screenshot") and not (
+            if op not in ("wait", "assert_text", "assert_gone", "screenshot") and not (
                 op == "wait_any" and not _opt_bool(raw_step.get("click"), False)
             ):
                 had_mutation = True
@@ -4086,6 +4405,8 @@ class DesktopEngine:
                 "observed_present": False,
                 "waited_ms": round((time.monotonic() - t_start) * 1000.0, 1),
             }, extra_images
+        if op == "assert_gone":
+            return self._run_assert_gone(step, None, background=True), extra_images
         if op in ("move", "hover"):
             pt = self.resolve_point(step, required=True, background=True)
             match_meta = dict(self._last_match_meta or {})
@@ -4516,6 +4837,10 @@ class DesktopEngine:
                 "observed_present": False,
                 "waited_ms": res_gone.get("waited_ms", round((time.monotonic() - t_start) * 1000.0, 1)),
             }, extra_images, active_win
+
+        if op == "assert_gone":
+            self._last_wait_frame = None
+            return self._run_assert_gone(step, active_win, background=False), extra_images, active_win
 
         if op == "open_url":
             url = str(step.get("url") or "").strip()
@@ -4998,7 +5323,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Execute batched desktop actions with a non-blocking 120Hz cyan AI cursor + click ripples (preserving "
             "your physical mouse). Chain full workflows in ONE call using launch, focus, open_url, wait_and_click, "
-            "wait_any, assert_text, click_and_type, click(text=...), keys, repeat, and wait(change=true, timeout_ms=800). "
+            "wait_any, assert_text, assert_gone, click_and_type, click(text=...), keys, repeat, and wait(change=true, timeout_ms=800). "
             "Text targets resolve locally via AX + 8-thread parallel OCR; pass observe='none' on intermediate bursts."
         ),
         "inputSchema": {
@@ -5007,10 +5332,11 @@ TOOLS: list[dict[str, Any]] = [
                 "steps": {
                     "type": "array",
                     "description": (
-                        "Ordered steps. Ops: click, click_and_type, wait_and_click, wait_any, assert_text, open_url, "
+                        "Ordered steps. Ops: click, click_and_type, wait_and_click, wait_any, assert_text, assert_gone, open_url, "
                         "keys, repeat, move/hover, drag, scroll, type, key/hotkey, ax_action, focus, window, launch, "
                         "wait, screenshot. Text targets support optional 'occurrence' (non-zero 1-based or negative index) "
                         "and 'near' (anchor string or {text, direction?: 'any'|'right'|'left'|'below'|'above', max_dist?}). "
+                        "assert_gone verifies target text is absent (supports match: 'substring'|'exact'|'regex', exact, regex, case_sensitive, area, near, occurrence). "
                         "Any step also supports 'optional': true (skip target-not-found/timeout without bypassing policy) "
                         "and 'retry': 1..5 or {attempts: 1..5, delay_ms?: 0..2000}."
                     ),
@@ -5638,16 +5964,26 @@ def main() -> None:
     parser.add_argument("--schema", action="store_true", help="Export MCP server and tool JSON Schema matching tools/list")
     parser.add_argument("--check-policy", metavar="TARGET", default=None, help="Evaluate active COMPUTER_USE_ALLOW_APPS/DENY_APPS policy against an app, command, or URL without launching anything (exit 0=allowed, 2=denied)")
     parser.add_argument("--kind", choices=VALID_POLICY_KINDS, default=None, help="Target kind for --check-policy (app, command, or url; auto-detected if omitted)")
-    parser.add_argument("--json", action="store_true", help="Emit structured JSON output for --selftest, --bench, --doctor, --check-policy, --replay-dry-run, or --trace-stats")
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON output for --selftest, --bench, --doctor, --check-policy, --replay-dry-run, --trace-stats, or --diff-traces")
     parser.add_argument("--bench", action="store_true", help="Run non-destructive latency benchmarks")
     parser.add_argument("--replay-dry-run", metavar="TRACE_JSONL", default=None, help="Validate a recorded JSONL action trace file without executing actions")
     parser.add_argument("--trace-stats", metavar="TRACE_JSONL", default=None, help="Analyze a JSONL trace file for per-op counts, error rate, p50/p95/max duration_ms, malformed lines, and redaction integrity")
+    parser.add_argument("--diff-traces", nargs=2, metavar=("BEFORE_JSONL", "AFTER_JSONL"), default=None, help="Compare two JSONL trace files for failure, latency, and redaction regressions")
+    parser.add_argument("--fail-on-regression", action="store_true", help="Exit with code 2 when --diff-traces detects a failure, latency, or redaction regression")
+    parser.add_argument("--latency-threshold-pct", type=float, default=None, metavar="PCT", help=f"p95 latency regression threshold percent for --diff-traces (default: {DEFAULT_LATENCY_THRESHOLD_PCT})")
     parser.add_argument("--demo-cursor", action="store_true", help="Preview the smooth custom AI cursor and click ripples (no real clicks)")
     parser.add_argument("--runs", type=int, default=5, help="Iterations per benchmark")
     args = parser.parse_args()
 
     if args.kind is not None and args.check_policy is None:
         parser.error("--kind requires --check-policy")
+    if args.fail_on_regression and args.diff_traces is None:
+        parser.error("--fail-on-regression requires --diff-traces")
+    if args.latency_threshold_pct is not None:
+        if args.diff_traces is None:
+            parser.error("--latency-threshold-pct requires --diff-traces")
+        if not math.isfinite(args.latency_threshold_pct) or args.latency_threshold_pct < 0.0:
+            parser.error("--latency-threshold-pct must be a finite number >= 0")
 
     json_modes = sum(
         bool(x)
@@ -5658,12 +5994,15 @@ def main() -> None:
             args.check_policy is not None,
             args.replay_dry_run is not None,
             args.trace_stats is not None,
+            args.diff_traces is not None,
         )
     )
     if args.json and json_modes == 0 and not args.schema:
-        parser.error("--json requires --selftest, --bench, --doctor, --check-policy, --replay-dry-run, or --trace-stats")
+        parser.error("--json requires --selftest, --bench, --doctor, --check-policy, --replay-dry-run, --trace-stats, or --diff-traces")
     if args.json and (json_modes + (1 if args.schema else 0)) > 1:
-        parser.error("--json cannot combine --selftest, --bench, --doctor, --check-policy, --replay-dry-run, and --trace-stats")
+        parser.error("--json cannot combine --selftest, --bench, --doctor, --check-policy, --replay-dry-run, --trace-stats, and --diff-traces")
+
+    diff_threshold = DEFAULT_LATENCY_THRESHOLD_PCT if args.latency_threshold_pct is None else args.latency_threshold_pct
 
     has_fast_cli = (
         args.schema
@@ -5671,6 +6010,7 @@ def main() -> None:
         or args.check_policy is not None
         or args.replay_dry_run is not None
         or args.trace_stats is not None
+        or args.diff_traces is not None
     )
     if has_fast_cli and not (args.selftest or args.bench or args.demo_cursor):
         try:
@@ -5689,6 +6029,14 @@ def main() -> None:
             rc |= run_replay_dry_run(args.replay_dry_run, as_json=args.json)
         if args.trace_stats is not None:
             rc |= run_trace_stats(args.trace_stats, as_json=args.json)
+        if args.diff_traces is not None:
+            rc |= run_diff_traces(
+                args.diff_traces[0],
+                args.diff_traces[1],
+                fail_on_regression=args.fail_on_regression,
+                latency_threshold_pct=diff_threshold,
+                as_json=args.json,
+            )
         sys.exit(rc)
 
     if args.selftest or args.bench or args.demo_cursor or has_fast_cli:
@@ -5709,6 +6057,14 @@ def main() -> None:
             rc |= run_replay_dry_run(args.replay_dry_run, as_json=args.json)
         if args.trace_stats is not None:
             rc |= run_trace_stats(args.trace_stats, as_json=args.json)
+        if args.diff_traces is not None:
+            rc |= run_diff_traces(
+                args.diff_traces[0],
+                args.diff_traces[1],
+                fail_on_regression=args.fail_on_regression,
+                latency_threshold_pct=diff_threshold,
+                as_json=args.json,
+            )
         if args.selftest or args.bench or args.demo_cursor:
             server = MCPServer()
             try:
