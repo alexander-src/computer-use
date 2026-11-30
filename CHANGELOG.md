@@ -2,6 +2,19 @@
 
 All notable changes to `computer-use` are documented here.
 
+## [2.14.0] - 2026-11-30
+
+### Instant `assert_window` step op and `--export-steps` trace CLI (#33)
+
+- Added `assert_window` to `desktop_act` across foreground and background modes via `normalize_assert_window_spec()` and `_run_assert_window()`. Supports `app` and/or `title` filters (intersection when both are given), `absent`, `case_sensitive`, `match` (`substring`, `exact`, `regex` with upfront regex compilation), `optional: true`, bounded `retry`, `repeat`, `dry_run`, `--replay-dry-run`, `--validate-steps`, and `--schema`, returning `{matched: True, count, match, window}` or `{absent: True, count: 0, match}` with zero sleep, or raising `AssertionError` with matched/expected details.
+- Added fast non-destructive CLI `--export-steps <trace.jsonl> [--out <steps.json>] [--json]` via `extract_steps_from_trace()`, `write_json_atomic()`, `export_steps_from_trace()`, and `run_export_steps()` without booting `MCPServer`. Reads bounded (16 MiB) JSONL traces, strips runtime/telemetry fields while preserving or re-redacting sensitive fields safely, validates the exported workflow via `validate_act_steps()`, and writes atomically to `--out` or emits JSON to stdout.
+
+### Privacy-safe `assert_clipboard` step op and `--filter-trace` CLI (#34)
+
+- Added `assert_clipboard` to `desktop_act` across foreground and background modes via `normalize_assert_clipboard_spec()` and `_run_assert_clipboard()`. Supports `match` (`substring`, `exact`, `regex`, plus `exact`/`regex` boolean flags), `case_sensitive`, `absent`, `optional: true`, bounded `retry`, `repeat`, `dry_run` (exposes `chars` only), `--replay-dry-run`, `--validate-steps`, `--export-steps`, and `--schema`. Returns `{matched: True, match, length}` or `{absent: True, match, length}` with zero sleep, redacts `text` in traces and audit logs, and never echoes clipboard content or expected secrets in error messages.
+- Added fast non-destructive CLI `--filter-trace <trace.jsonl> [--op NAME] [--errors-only] [--min-ms N] [--out PATH] [--json]` via `parse_op_filter()`, `filter_trace_file()`, `write_jsonl_atomic()`, and `run_filter_trace()` without booting `MCPServer`. Enforces a 16 MiB size cap and redaction integrity across every emitted record, supports composable AND filtering and atomic `--out` writes, and exits with code 2 on negative/NaN `--min-ms`, empty `--op`, or dangling filter flags.
+- Expanded the cross-platform test suite to 233 tests passing with zero warnings under `python3 -W error`.
+
 ## [2.13.0] - 2026-11-30
 
 ### Instant `assert_gone` step op and `--diff-traces` regression CLI (#30)
