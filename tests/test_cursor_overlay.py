@@ -458,6 +458,103 @@ class TestCursorOverlayConcurrencyAndState(unittest.TestCase):
         finally:
             ov.close()
 
+    def test_unavailable_headless_and_capture_excluded_overlays_never_blind_diff_frames(self):
+        import capture
+        import numpy as np
+
+        # 1. Headless Linux (no DISPLAY / WAYLAND_DISPLAY): never reports a dirty rect
+        ov_headless = cursor_overlay.CursorOverlay()
+        ov_headless._enabled = True
+        try:
+            with (
+                mock.patch.object(cursor_overlay.sys, "platform", "linux"),
+                mock.patch.dict(os.environ, {}, clear=True),
+            ):
+                ov_headless.show_move(200, 150)
+                ov_headless.glide_to(300, 250, duration_ms=80, from_pos=(200, 150))
+                ov_headless.show_click(300, 250)
+                self.assertEqual(ov_headless.backend, "headless")
+                self.assertIsNone(ov_headless.active_dirty_rect())
+        finally:
+            ov_headless.close()
+
+        # 2. Unavailable backend (e.g., X11 or GNOME Wayland without layer-shell) clears rect
+        #    and does not blind ScreenCapture.diff_frames() at clicked coordinates
+        create_calls = 0
+
+        def _no_backend():
+            nonlocal create_calls
+            create_calls += 1
+            return None
+
+        ov_unavail = cursor_overlay.CursorOverlay()
+        ov_unavail._enabled = True
+        ov_unavail._create_backend = _no_backend
+        try:
+            with mock.patch.dict(os.environ, {"DISPLAY": ":0"}):
+                ov_unavail.show_click(200, 150)
+                t = ov_unavail._thread
+                if t is not None:
+                    t.join(timeout=1.0)
+                self.assertEqual(ov_unavail.backend, "unavailable")
+                self.assertIsNone(ov_unavail.active_dirty_rect())
+
+                # Subsequent moves/clicks stay unavailable and do not respawn the thread
+                ov_unavail.show_move(200, 150)
+                ov_unavail.glide_to(240, 180, duration_ms=60, from_pos=(200, 150))
+                ov_unavail.show_click(200, 150)
+                self.assertEqual(create_calls, 1)
+                self.assertIsNone(ov_unavail.active_dirty_rect())
+
+            before_arr = np.full((300, 400, 4), 25, dtype=np.uint8)
+            after_arr = before_arr.copy()
+            after_arr[135:175, 180:240, :3] = 240  # real button highlight right under click (200, 150)
+            f_before = capture.Frame(before_arr, 0, 0, 400, 300, 1.0, "synthetic", 0.2)
+            f_after = capture.Frame(after_arr, 0, 0, 400, 300, 1.0, "synthetic", 0.2)
+            r = ov_unavail.active_dirty_rect()
+            cap_inst = capture.ScreenCapture.__new__(capture.ScreenCapture)
+            diff = cap_inst.diff_frames(f_before, f_after, ignore_rects=[r] if r else None)
+            self.assertGreater(diff["changed_pct"], 1.0)
+            self.assertIsNotNone(diff["changed_bbox"])
+            self.assertAlmostEqual(diff["changed_bbox"][0], 180, delta=3)
+            self.assertAlmostEqual(diff["changed_bbox"][1], 135, delta=3)
+        finally:
+            ov_unavail.close()
+
+        # 3. Capture-excluded backend (Windows WDA_EXCLUDEFROMCAPTURE) never masks diffs
+        rendered = threading.Event()
+
+        class _ExcludedBackend:
+            capture_excluded = True
+
+            def render(self, cx, cy, alpha, label, ripples, now):
+                rendered.set()
+                return (int(cx) - 40, int(cy) - 40, 160, 90)
+
+            def close(self):
+                pass
+
+        ov_excl = cursor_overlay.CursorOverlay()
+        ov_excl._enabled = True
+        ov_excl._create_backend = lambda: _ExcludedBackend()
+        try:
+            with mock.patch.dict(os.environ, {"DISPLAY": ":0"}):
+                ov_excl.show_click(200, 150)
+                self.assertTrue(rendered.wait(timeout=1.0))
+                ov_excl.show_move(220, 160)
+                ov_excl.glide_to(260, 200, duration_ms=50, from_pos=(220, 160))
+                self.assertIsNone(ov_excl.active_dirty_rect())
+        finally:
+            ov_excl.close()
+
+        # 4. Dead non-lazy backend thread returns None even if _active_rect was stale
+        ov_dead = cursor_overlay.CursorOverlay()
+        ov_dead._enabled = True
+        ov_dead._backend_name = "wayland-layer-shell"
+        ov_dead._thread = None
+        ov_dead._active_rect = (10, 10, 80, 50)
+        self.assertIsNone(ov_dead.active_dirty_rect())
+
 
 if __name__ == "__main__":
     unittest.main()

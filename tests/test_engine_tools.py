@@ -972,6 +972,117 @@ class TestDesktopActAndCoordResolution(unittest.TestCase):
             self.assertIn("0/1 ok", res_bg[0]["text"], msg=f"bg_step={bg_step!r}")
             self.assertIn(expected_msg, res_bg[0]["text"], msg=f"bg_step={bg_step!r}")
 
+    def test_tool_act_ocr_recaptures_disjoint_active_window_and_hidpi_crop_floor_ceil(self):
+        # 1. When obs_frame covers window A (0, 0, 800, 600) and focus moves to window B
+        #    (1000, 100, 500, 400) outside obs_frame, tool_act must recapture window B
+        #    instead of cropping obs_frame to a 1px sliver.
+        win_a = {
+            "id": "win-a", "title": "App A", "app": "appa", "pid": 100,
+            "x": 0, "y": 0, "w": 800, "h": 600,
+            "active": True, "minimized": False, "fullscreen": False,
+        }
+        win_b = {
+            "id": "win-b", "title": "App B", "app": "appb", "pid": 200,
+            "x": 1000, "y": 100, "w": 500, "h": 400,
+            "active": True, "minimized": False, "fullscreen": False,
+        }
+        f_before = _make_frame(800, 600, (10, 10, 10, 255), ox=0, oy=0)
+        f_after_stale = _make_frame(800, 600, (20, 20, 20, 255), ox=0, oy=0)
+        f_recap_b = _make_frame(500, 400, (30, 30, 30, 255), ox=1000, oy=100)
+
+        ocr_words = [{"text": "DialogOK", "x": 1120, "y": 240, "w": 80, "h": 20, "conf": 96.0}]
+        eng, wm, cap, _, _, _, _, _, ocr = _build_engine(
+            active=win_a,
+            windows=[win_a, win_b],
+            frames=[f_before, f_after_stale, f_recap_b],
+            elements=[],
+            ocr_words=ocr_words,
+        )
+        scanned_frames: list[capture.Frame] = []
+        orig_scan = ocr.scan_frame
+
+        def _capture_scan(frame, *, min_conf: float = 35.0):
+            scanned_frames.append(frame)
+            return orig_scan(frame, min_conf=min_conf)
+
+        ocr.scan_frame = _capture_scan
+
+        orig_control = wm.control
+
+        def _focus_switches_to_b(action, **kwargs):
+            wm._active = win_b
+            return orig_control(action, **kwargs)
+
+        wm.control = _focus_switches_to_b
+
+        res = eng.tool_act({
+            "observe": "ocr",
+            "verify_change": True,
+            "settle": "none",
+            "steps": [{"op": "focus", "app": "appb"}],
+        })
+        self.assertIn("DialogOK", res[0]["text"])
+        self.assertEqual(cap.capture_calls[-1]["scope"], "area")
+        self.assertEqual(cap.capture_calls[-1]["area"], (1000, 100, 500, 400))
+        self.assertEqual(len(scanned_frames), 1)
+        self.assertEqual(
+            (scanned_frames[0].origin_x, scanned_frames[0].origin_y, scanned_frames[0].width, scanned_frames[0].height),
+            (1000, 100, 500, 400),
+        )
+
+        # 2. When active_after IS contained inside a larger obs_frame, it crops in-memory without recapturing
+        f_full_before = _make_frame(1920, 1080, (10, 10, 10, 255), ox=0, oy=0)
+        f_full_after = _make_frame(1920, 1080, (20, 20, 20, 255), ox=0, oy=0)
+        eng2, _, cap2, _, _, _, _, _, ocr2 = _build_engine(
+            active=win_b,
+            windows=[win_b],
+            frames=[f_full_before, f_full_after],
+            elements=[],
+            ocr_words=ocr_words,
+        )
+        scanned2: list[capture.Frame] = []
+        orig_scan2 = ocr2.scan_frame
+        ocr2.scan_frame = lambda fr, **kw: (scanned2.append(fr) or orig_scan2(fr, **kw))
+        eng2.tool_act({
+            "observe": "ocr",
+            "verify_change": True,
+            "settle": "none",
+            "steps": [{"op": "key", "keys": "enter"}],
+        })
+        self.assertEqual(len(cap2.capture_calls), 2)
+        self.assertEqual(
+            (scanned2[0].origin_x, scanned2[0].origin_y, scanned2[0].width, scanned2[0].height),
+            (1000, 100, 500, 400),
+        )
+
+        # 3. _crop_frame_logical uses floor/ceil at fractional HiDPI scale (1.5x) without clipping edges
+        hi_frame = _make_frame(600, 450, (40, 50, 60, 255), ox=0, oy=0, scale=1.5)
+        # Mark exact physical boundaries: floor(11*1.5)=16 .. ceil(32*1.5)=48, floor(13*1.5)=19 .. ceil(32*1.5)=48
+        hi_frame.rgba[19, 16, :3] = (201, 102, 53)
+        hi_frame.rgba[47, 47, :3] = (77, 88, 99)
+        cropped = mcp.DesktopEngine._crop_frame_logical(hi_frame, (11, 13, 21, 19), pad=0)
+        self.assertEqual((cropped.width, cropped.height, cropped.scale), (32, 29, 1.5))
+        self.assertEqual((cropped.origin_x, cropped.origin_y), (11, 13))
+        self.assertEqual(tuple(int(v) for v in cropped.rgba[0, 0, :3]), (201, 102, 53))
+        self.assertEqual(tuple(int(v) for v in cropped.rgba[-1, -1, :3]), (77, 88, 99))
+
+        # 4. observe="crop_changed" delegates to _crop_frame_logical on HiDPI frames cleanly
+        hi_before = _make_frame(600, 450, (20, 20, 20, 255), ox=0, oy=0, scale=1.5)
+        hi_after = _make_frame(600, 450, (20, 20, 20, 255), ox=0, oy=0, scale=1.5)
+        hi_after.rgba[150:210, 180:270, :3] = (240, 240, 240)
+        eng_hi, _, cap_hi, *_ = _build_engine(frames=[hi_before, hi_after])
+        res_hi = eng_hi.tool_act({
+            "observe": "crop_changed",
+            "settle": "none",
+            "steps": [{"op": "key", "keys": "enter"}],
+        })
+        self.assertEqual(len(res_hi), 2)
+        ox, oy, cw, ch = cap_hi.encode_calls[-1]["frame_rect"]
+        self.assertGreater(ox, 0)
+        self.assertGreater(oy, 0)
+        self.assertLess(cw, 600)
+        self.assertLess(ch, 450)
+
 
 if __name__ == "__main__":
     unittest.main()

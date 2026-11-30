@@ -277,6 +277,33 @@ class TestWinBackgroundSession(unittest.TestCase):
             ],
         )
 
+    def test_capture_area_clamping_and_hidpi_scale(self):
+        bg, _ = _make_stub_bg_session()
+        # 1. 1x window at (100, 50, 400x300): area starting before window origin must NOT shift right/bottom edge
+        arr_1x = np.full((300, 400, 4), 20, dtype=np.uint8)
+        arr_1x[0, 0, :3] = (11, 22, 33)
+        arr_1x[49, 79, :3] = (99, 88, 77)
+        win_frame_1x = capture.Frame(arr_1x, origin_x=100, origin_y=50, width=400, height=300, scale=1.0, backend="win-printwindow", capture_ms=0.5)
+        bg._cap = mock.MagicMock()
+        bg._cap.capture_window_bg.return_value = win_frame_1x
+
+        cropped = bg.capture(area=(60, 20, 120, 80))
+        self.assertEqual((cropped.origin_x, cropped.origin_y, cropped.width, cropped.height, cropped.scale), (100, 50, 80, 50, 1.0))
+        self.assertEqual(tuple(int(v) for v in cropped.rgba[0, 0, :3]), (11, 22, 33))
+        self.assertEqual(tuple(int(v) for v in cropped.rgba[-1, -1, :3]), (99, 88, 77))
+
+        # 2. 2x HiDPI window at (100, 50, physical 800x600 / logical 400x300) preserves scale=2.0
+        arr_2x = np.full((600, 800, 4), 30, dtype=np.uint8)
+        arr_2x[99, 159, :3] = (123, 45, 67)
+        win_frame_2x = capture.Frame(arr_2x, origin_x=100, origin_y=50, width=800, height=600, scale=2.0, backend="win-printwindow", capture_ms=0.5)
+        bg._cap.capture_window_bg.return_value = win_frame_2x
+
+        cropped_2x = bg.capture(area=(60, 20, 120, 80))
+        self.assertEqual((cropped_2x.origin_x, cropped_2x.origin_y), (100, 50))
+        self.assertEqual((cropped_2x.width, cropped_2x.height, cropped_2x.scale), (160, 100, 2.0))
+        self.assertEqual((cropped_2x.logical_width, cropped_2x.logical_height), (80, 50))
+        self.assertEqual(tuple(int(v) for v in cropped_2x.rgba[-1, -1, :3]), (123, 45, 67))
+
 
 class TestWinScreenCapture(unittest.TestCase):
     def _make_stub_capture(self, *, fail_at: str | None = None):
@@ -420,9 +447,13 @@ class TestWinScreenCapture(unittest.TestCase):
         # Identical frames
         self.assertEqual(cap.diff_frames(f1, f1), {"changed_pct": 0.0, "changed_bbox": None})
 
-        # Mismatched size returns logical dimensions
+        # Mismatched size, origin, and scale all return 100% covering logical destination
         d_mis = cap.diff_frames(f1, f_small)
         self.assertEqual(d_mis, {"changed_pct": 100.0, "changed_bbox": [5, 6, 100, 50]})
+        f_shifted = capture.Frame(arr1.copy(), origin_x=90, origin_y=20, width=400, height=200, scale=2.0, backend="synthetic", capture_ms=0.2)
+        f_1x = capture.Frame(arr1.copy(), origin_x=10, origin_y=20, width=400, height=200, scale=1.0, backend="synthetic", capture_ms=0.2)
+        self.assertEqual(cap.diff_frames(f1, f_shifted), {"changed_pct": 100.0, "changed_bbox": [90, 20, 200, 100]})
+        self.assertEqual(cap.diff_frames(f1, f_1x), {"changed_pct": 100.0, "changed_bbox": [10, 20, 400, 200]})
 
         # Scaled diff converts bbox to logical coordinates and respects ignore_rects
         d_scaled = cap.diff_frames(f1, f2)
@@ -436,12 +467,93 @@ class TestWinScreenCapture(unittest.TestCase):
         d_masked = cap.diff_frames(f1, f2, ignore_rects=[(105, 65, 70, 40)])
         self.assertEqual(d_masked, {"changed_pct": 0.0, "changed_bbox": None})
 
-        # diff_from_last tracks scaled frame changes cleanly
+        # diff_from_last tracks scaled frame changes cleanly and resets on scale change
         self.assertIsNone(cap.diff_from_last(f1))
         d_last = cap.diff_from_last(f2)
         self.assertIsNotNone(d_last)
         self.assertAlmostEqual(d_last["changed_bbox"][0], 110, delta=2)
         self.assertAlmostEqual(d_last["changed_bbox"][1], 70, delta=2)
+        self.assertIsNone(cap.diff_from_last(f_1x))
+
+    def test_encode_uses_logical_dimensions_for_hidpi_scaling_and_overlays(self):
+        cap, _ = self._make_stub_capture()
+        drawn_rects: list[tuple[int, int, int, int]] = []
+        drawn_ellipses: list[tuple[int, int, int, int]] = []
+
+        class _FakeGdip:
+            @staticmethod
+            def _set_ptr(ptr_arg, val: int) -> int:
+                ctypes.cast(ptr_arg, ctypes.POINTER(ctypes.c_void_p))[0] = val
+                return 0
+
+            def GdipCreateBitmapFromScan0(self, w, h, stride, fmt, data, out_ptr):
+                return self._set_ptr(out_ptr, 1001)
+
+            def GdipGetImageGraphicsContext(self, img, out_ptr):
+                return self._set_ptr(out_ptr, 2002)
+
+            def GdipSetCompositingMode(self, gfx, mode):
+                return 0
+
+            def GdipSetInterpolationMode(self, gfx, mode):
+                return 0
+
+            def GdipDrawImageRectI(self, gfx, img, x, y, w, h):
+                return 0
+
+            def GdipCreatePen1(self, color, width, unit, out_ptr):
+                return self._set_ptr(out_ptr, 3003)
+
+            def GdipDrawRectangleI(self, gfx, pen, x, y, w, h):
+                drawn_rects.append((int(x), int(y), int(w), int(h)))
+                return 0
+
+            def GdipDrawEllipseI(self, gfx, pen, x, y, w, h):
+                drawn_ellipses.append((int(x), int(y), int(w), int(h)))
+                return 0
+
+            def GdipDeletePen(self, pen):
+                return 0
+
+            def GdipDeleteGraphics(self, gfx):
+                return 0
+
+            def GdipDisposeImage(self, img):
+                return 0
+
+        class _FakeTJ:
+            available = True
+
+            @staticmethod
+            def compress(buf, *, pixel_format, quality):
+                return b"FAKEJPG"
+
+        cap._gdiplus = _FakeGdip()
+        cap._tj = _FakeTJ()
+
+        # 400x200 physical at scale=2.0 -> logical 200x100, origin (10, 20)
+        f_hi = capture.Frame(
+            np.full((200, 400, 4), 40, dtype=np.uint8),
+            origin_x=10, origin_y=20, width=400, height=200, scale=2.0, backend="synthetic", capture_ms=1.0,
+        )
+        anns = [{"ref": 1, "bbox": [60, 45, 50, 25]}]
+        meta_200 = cap.encode(f_hi, max_width=200, fmt="jpeg", quality=75, annotations=anns, cursor=(110, 70))
+        self.assertEqual(meta_200["image_w"], 200)
+        self.assertEqual(meta_200["image_h"], 100)
+        self.assertEqual(meta_200["screen_origin"], [10, 20])
+        self.assertEqual(meta_200["screen_size"], [200, 100])
+        self.assertEqual(meta_200["scale_to_screen"], 1.0)
+        # Annotation (60-10, 45-20, 50, 25) * (out_w=200 / log_w=200) = (50, 25, 50, 25)
+        self.assertEqual(drawn_rects, [(50, 25, 50, 25)])
+        # Cursor (110-10, 70-20) = (100, 50) -> ellipse at (92, 42, 16, 16)
+        self.assertEqual(drawn_ellipses, [(92, 42, 16, 16)])
+
+        # Unscaled output (max_width=400 -> out_w=400): scale_to_screen = log_w / out_w = 0.5
+        drawn_rects.clear()
+        meta_400 = cap.encode(f_hi, max_width=400, fmt="jpeg", quality=75, annotations=anns)
+        self.assertEqual(meta_400["screen_size"], [200, 100])
+        self.assertEqual(meta_400["scale_to_screen"], 0.5)
+        self.assertEqual(drawn_rects, [(100, 50, 100, 50)])
 
 
 class TestWinA11yTreeLifecycle(unittest.TestCase):

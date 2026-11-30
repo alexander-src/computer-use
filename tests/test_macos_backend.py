@@ -430,9 +430,11 @@ class TestMacScreenCapture(unittest.TestCase):
         self.assertIn("encode_ms", meta)
         self.assertIn("total_ms", meta)
 
-        # diff_frames() handles identical, scale mismatch, and Retina logical bbox + ignore_rects
+        # diff_frames() handles identical, origin/scale mismatch, and Retina logical bbox + ignore_rects
         self.assertEqual(cap.diff_frames(f1, f1), {"changed_pct": 0.0, "changed_bbox": None})
         self.assertEqual(cap.diff_frames(f1, f_1x), {"changed_pct": 100.0, "changed_bbox": [10, 20, 400, 200]})
+        f_shifted = capture.Frame(arr1.copy(), origin_x=99, origin_y=20, width=400, height=200, scale=2.0, backend="synthetic", capture_ms=1.0)
+        self.assertEqual(cap.diff_frames(f1, f_shifted), {"changed_pct": 100.0, "changed_bbox": [99, 20, 200, 100]})
         d_sc = cap.diff_frames(f1, f2)
         self.assertGreater(d_sc["changed_pct"], 5.0)
         self.assertAlmostEqual(d_sc["changed_bbox"][0], 110, delta=2)

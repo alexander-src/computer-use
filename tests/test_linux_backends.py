@@ -177,6 +177,84 @@ class TestCaptureCLIAndStrides(unittest.TestCase):
         self.assertEqual(rgba_c.shape, (h, w, 4))
         self.assertEqual(tuple(int(v) for v in rgba_c[0, 0]), (240, 120, 30, 255))
 
+    def test_capture_cli_hidpi_scale_derivation_and_post_crop(self):
+        # 1. spectacle on 2x HiDPI screen (logical 1920x1080, physical 3840x2160)
+        cap_sp = capture.ScreenCapture.__new__(capture.ScreenCapture)
+        cap_sp._backend = "spectacle"
+        cap_sp._virtual_bounds_fn = lambda: (0, 0, 1920, 1080)
+        full_2x = np.full((2160, 3840, 4), 20, dtype=np.uint8)
+        # Logical (100, 50) + (5, 5) -> physical (210, 110)
+        full_2x[110, 210, :3] = (250, 125, 60)
+
+        with (
+            mock.patch.object(capture.subprocess, "run", return_value=subprocess.CompletedProcess(["spectacle"], 0, b"", b"")),
+            mock.patch.object(cap_sp, "_load_png_rgba", return_value=full_2x),
+        ):
+            f_sp = cap_sp._capture_cli(scope="area", area=(100, 50, 400, 300), active_rect=None, t0=0.0)
+
+        self.assertEqual(f_sp.scale, 2.0)
+        self.assertEqual((f_sp.origin_x, f_sp.origin_y), (100, 50))
+        self.assertEqual((f_sp.width, f_sp.height), (800, 600))
+        self.assertEqual((f_sp.logical_width, f_sp.logical_height), (400, 300))
+        self.assertEqual(tuple(int(v) for v in f_sp.rgba[10, 10, :3]), (250, 125, 60))
+
+        # 2. grim region capture at 2x HiDPI derives scale from physical vs requested logical size
+        cap_gr = capture.ScreenCapture.__new__(capture.ScreenCapture)
+        cap_gr._backend = "grim"
+        cap_gr._virtual_bounds_fn = lambda: (0, 0, 1920, 1080)
+        grim_2x = np.full((600, 800, 4), 40, dtype=np.uint8)
+        with (
+            mock.patch.object(capture.subprocess, "run", return_value=subprocess.CompletedProcess(["grim"], 0, b"", b"")),
+            mock.patch.object(cap_gr, "_load_png_rgba", return_value=grim_2x),
+        ):
+            f_gr = cap_gr._capture_cli(scope="area", area=(100, 50, 400, 300), active_rect=None, t0=0.0)
+        self.assertEqual(f_gr.scale, 2.0)
+        self.assertEqual((f_gr.origin_x, f_gr.origin_y, f_gr.logical_width, f_gr.logical_height), (100, 50, 400, 300))
+
+        # 3. scrot at fractional 1.5x scale with negative multi-monitor origin uses floor/ceil
+        cap_sc = capture.ScreenCapture.__new__(capture.ScreenCapture)
+        cap_sc._backend = "scrot"
+        cap_sc._virtual_bounds_fn = lambda: (-100, -50, 400, 300)
+        scrot_15x = np.full((450, 600, 4), 15, dtype=np.uint8)
+        scrot_15x[19, 16, :3] = (11, 22, 33)
+        scrot_15x[47, 47, :3] = (44, 55, 66)
+        with (
+            mock.patch.object(capture.subprocess, "run", return_value=subprocess.CompletedProcess(["scrot"], 0, b"", b"")),
+            mock.patch.object(cap_sc, "_load_png_rgba", return_value=scrot_15x),
+        ):
+            f_sc = cap_sc._capture_cli(scope="area", area=(-89, -37, 21, 19), active_rect=None, t0=0.0)
+        self.assertEqual(f_sc.scale, 1.5)
+        self.assertEqual((f_sc.origin_x, f_sc.origin_y, f_sc.width, f_sc.height), (-89, -37, 32, 29))
+        self.assertEqual(tuple(int(v) for v in f_sc.rgba[0, 0, :3]), (11, 22, 33))
+        self.assertEqual(tuple(int(v) for v in f_sc.rgba[-1, -1, :3]), (44, 55, 66))
+
+    def test_diff_frames_origin_and_scale_mismatch_and_diff_from_last(self):
+        cap = capture.ScreenCapture.__new__(capture.ScreenCapture)
+        cap._last_thumb = None
+        cap._last_frame_rect = None
+        pixels = np.full((200, 400, 4), 50, dtype=np.uint8)
+        f_a = capture.Frame(pixels.copy(), origin_x=10, origin_y=20, width=400, height=200, scale=2.0, backend="synthetic", capture_ms=0.1)
+        f_shifted = capture.Frame(pixels.copy(), origin_x=90, origin_y=20, width=400, height=200, scale=2.0, backend="synthetic", capture_ms=0.1)
+        f_1x = capture.Frame(pixels.copy(), origin_x=10, origin_y=20, width=400, height=200, scale=1.0, backend="synthetic", capture_ms=0.1)
+
+        # Identical origin + scale + pixels -> 0.0%
+        self.assertEqual(cap.diff_frames(f_a, f_a), {"changed_pct": 0.0, "changed_bbox": None})
+        # Origin mismatch with identical pixels -> 100.0% covering logical destination
+        self.assertEqual(
+            cap.diff_frames(f_a, f_shifted),
+            {"changed_pct": 100.0, "changed_bbox": [90, 20, 200, 100]},
+        )
+        # Scale mismatch with identical pixels -> 100.0% covering logical destination
+        self.assertEqual(
+            cap.diff_frames(f_a, f_1x),
+            {"changed_pct": 100.0, "changed_bbox": [10, 20, 400, 200]},
+        )
+        # diff_from_last resets cleanly when scale or origin changes
+        self.assertIsNone(cap.diff_from_last(f_a))
+        self.assertEqual(cap.diff_from_last(f_a), {"changed_pct": 0.0, "changed_bbox": None})
+        self.assertIsNone(cap.diff_from_last(f_1x))
+        self.assertIsNone(cap.diff_from_last(f_shifted))
+
 
 class TestLinuxWindowManager(unittest.TestCase):
     def _make_wm(self, wins: list[dict[str, Any]]) -> windows.WindowManager:

@@ -14,6 +14,7 @@ import atexit
 import base64
 import ctypes
 import ctypes.util
+import math
 import os
 import select
 import shutil
@@ -516,14 +517,23 @@ class ScreenCapture:
         t0: float,
     ) -> Frame:
         crop_rect = area if scope == "area" else (active_rect if scope == "active" else None)
-        vx, vy = self._workspace_origin()
+        vx, vy, vw, vh = 0, 0, 0, 0
+        if self._virtual_bounds_fn is not None:
+            try:
+                bvx, bvy, bvw, bvh = self._virtual_bounds_fn()
+                vx, vy, vw, vh = int(bvx), int(bvy), int(bvw), int(bvh)
+            except Exception:
+                vx, vy = self._workspace_origin()
         with tempfile.TemporaryDirectory(prefix="agcu_ss_") as td:
             out_path = os.path.join(td, "shot.png")
+            expected_logical_w = vw
+            expected_logical_h = vh
             if self._backend == "grim":
                 cmd = ["grim"]
                 if crop_rect:
                     cx, cy, cw, ch = int(crop_rect[0]), int(crop_rect[1]), max(1, int(crop_rect[2])), max(1, int(crop_rect[3]))
                     cmd += ["-g", f"{cx},{cy} {cw}x{ch}"]
+                    expected_logical_w, expected_logical_h = cw, ch
                 cmd.append(out_path)
                 subprocess.run(cmd, check=True, capture_output=True, timeout=5)
                 ox, oy = (int(crop_rect[0]), int(crop_rect[1])) if crop_rect else (vx, vy)
@@ -535,6 +545,7 @@ class ScreenCapture:
                 if crop_rect:
                     cx, cy, cw, ch = int(crop_rect[0]), int(crop_rect[1]), max(1, int(crop_rect[2])), max(1, int(crop_rect[3]))
                     cmd += ["-g", f"{cw}x{ch}{cx:+d}{cy:+d}"]
+                    expected_logical_w, expected_logical_h = cw, ch
                 cmd.append(out_path)
                 subprocess.run(cmd, check=True, capture_output=True, timeout=5)
                 ox, oy = (int(crop_rect[0]), int(crop_rect[1])) if crop_rect else (vx, vy)
@@ -546,15 +557,23 @@ class ScreenCapture:
 
             rgba = self._load_png_rgba(out_path)
             h, w = rgba.shape[:2]
+            scale = 1.0
+            if expected_logical_w > 0 and expected_logical_h > 0:
+                ratio_x = w / float(expected_logical_w)
+                ratio_y = h / float(expected_logical_h)
+                if 0.5 <= ratio_x <= 4.0 and abs(ratio_x - ratio_y) <= 0.15:
+                    scale = round(ratio_x, 4) if abs(ratio_x - 1.0) > 0.02 else 1.0
             if crop_rect and self._backend in ("spectacle", "scrot"):
-                x0 = max(0, min(w - 1, crop_rect[0] - vx))
-                y0 = max(0, min(h - 1, crop_rect[1] - vy))
-                x1 = max(x0 + 1, min(w, crop_rect[0] - vx + crop_rect[2]))
-                y1 = max(y0 + 1, min(h, crop_rect[1] - vy + crop_rect[3]))
+                cx, cy, cw, ch = int(crop_rect[0]), int(crop_rect[1]), max(1, int(crop_rect[2])), max(1, int(crop_rect[3]))
+                x0 = max(0, min(w - 1, math.floor((cx - vx) * scale)))
+                y0 = max(0, min(h - 1, math.floor((cy - vy) * scale)))
+                x1 = max(x0 + 1, min(w, math.ceil((cx - vx + cw) * scale)))
+                y1 = max(y0 + 1, min(h, math.ceil((cy - vy + ch) * scale)))
                 rgba = np.ascontiguousarray(rgba[y0:y1, x0:x1, :])
-                ox, oy = vx + x0, vy + y0
+                ox = vx + int(round(x0 / scale))
+                oy = vy + int(round(y0 / scale))
                 h, w = rgba.shape[:2]
-            return Frame(rgba=rgba, origin_x=ox, origin_y=oy, width=w, height=h, scale=1.0,
+            return Frame(rgba=rgba, origin_x=ox, origin_y=oy, width=w, height=h, scale=scale,
                          backend=self._backend, capture_ms=(time.perf_counter() - t0) * 1000.0)
 
     @staticmethod
@@ -601,7 +620,16 @@ class ScreenCapture:
         ignore_rects: list[tuple[int, int, int, int]] | None = None,
     ) -> dict[str, Any]:
         """Compute changed pixel percentage and logical screen-space bounding box in ~1.5 ms."""
-        if before.width != after.width or before.height != after.height or before.rgba.shape[:2] != after.rgba.shape[:2]:
+        sc_before = before.scale if before.scale > 0 else 1.0
+        sc_after = after.scale if after.scale > 0 else 1.0
+        if (
+            before.width != after.width
+            or before.height != after.height
+            or before.rgba.shape[:2] != after.rgba.shape[:2]
+            or before.origin_x != after.origin_x
+            or before.origin_y != after.origin_y
+            or abs(sc_before - sc_after) > 1e-3
+        ):
             return {
                 "changed_pct": 100.0,
                 "changed_bbox": [after.origin_x, after.origin_y, after.logical_width, after.logical_height],
@@ -616,11 +644,10 @@ class ScreenCapture:
         if changed == 0:
             return {"changed_pct": 0.0, "changed_bbox": None}
         ys, xs = np.nonzero(diff)
-        sc = after.scale if after.scale > 0 else 1.0
-        x0 = after.origin_x + int(round((int(xs.min()) * step) / sc))
-        y0 = after.origin_y + int(round((int(ys.min()) * step) / sc))
-        x1 = after.origin_x + int(round(min(after.width, int(xs.max() + 1) * step) / sc))
-        y1 = after.origin_y + int(round(min(after.height, int(ys.max() + 1) * step) / sc))
+        x0 = after.origin_x + int(round((int(xs.min()) * step) / sc_after))
+        y0 = after.origin_y + int(round((int(ys.min()) * step) / sc_after))
+        x1 = after.origin_x + int(round(min(after.width, int(xs.max() + 1) * step) / sc_after))
+        y1 = after.origin_y + int(round(min(after.height, int(ys.max() + 1) * step) / sc_after))
         return {
             "changed_pct": round(100.0 * changed / max(1, total), 2),
             "changed_bbox": [x0, y0, max(1, x1 - x0), max(1, y1 - y0)],
@@ -632,7 +659,8 @@ class ScreenCapture:
         *,
         ignore_rects: list[tuple[int, int, int, int]] | None = None,
     ) -> dict[str, Any] | None:
-        rect = (frame.origin_x, frame.origin_y, frame.width, frame.height)
+        sc = frame.scale if frame.scale > 0 else 1.0
+        rect = (frame.origin_x, frame.origin_y, frame.width, frame.height, round(sc, 4))
         thumb = self._thumbnail(frame)
         res = None
         if self._last_thumb is not None and self._last_frame_rect == rect and self._last_thumb.shape == thumb.shape:

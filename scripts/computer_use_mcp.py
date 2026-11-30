@@ -674,10 +674,10 @@ class DesktopEngine:
     def _crop_frame_logical(frame: Frame, bbox: tuple[int, int, int, int], pad: int = 32) -> Frame:
         bx, by, bw, bh = bbox
         sc = frame.scale if frame.scale > 0 else 1.0
-        x0 = _clamp(int((bx - frame.origin_x - pad) * sc), 0, frame.width - 1)
-        y0 = _clamp(int((by - frame.origin_y - pad) * sc), 0, frame.height - 1)
-        x1 = _clamp(int((bx - frame.origin_x + bw + pad) * sc), x0 + 1, frame.width)
-        y1 = _clamp(int((by - frame.origin_y + bh + pad) * sc), y0 + 1, frame.height)
+        x0 = _clamp(math.floor((bx - frame.origin_x - pad) * sc), 0, frame.width - 1)
+        y0 = _clamp(math.floor((by - frame.origin_y - pad) * sc), 0, frame.height - 1)
+        x1 = _clamp(math.ceil((bx - frame.origin_x + bw + pad) * sc), x0 + 1, frame.width)
+        y1 = _clamp(math.ceil((by - frame.origin_y + bh + pad) * sc), y0 + 1, frame.height)
         sub_rgba = frame.rgba[y0:y1, x0:x1, :].copy()
         return Frame(
             rgba=sub_rgba,
@@ -1590,11 +1590,24 @@ class DesktopEngine:
                     obs_frame = self.capture.capture(scope="screen", include_cursor=False)
             elif aw_valid and obs_frame.backend != "mock":
                 assert active_after is not None
+                aw_x, aw_y = int(active_after["x"]), int(active_after["y"])
                 aw_w, aw_h = int(active_after["w"]), int(active_after["h"])
-                if obs_frame.logical_width > aw_w + 40 or obs_frame.logical_height > aw_h + 40:
+                fx0, fy0 = obs_frame.origin_x, obs_frame.origin_y
+                fx1, fy1 = fx0 + obs_frame.logical_width, fy0 + obs_frame.logical_height
+                aw_contained = (
+                    aw_x >= fx0 - 4
+                    and aw_y >= fy0 - 4
+                    and (aw_x + aw_w) <= fx1 + 4
+                    and (aw_y + aw_h) <= fy1 + 4
+                )
+                if not aw_contained:
+                    obs_frame = self.capture.capture(
+                        scope="area", area=(aw_x, aw_y, aw_w, aw_h), include_cursor=False,
+                    )
+                elif obs_frame.logical_width > aw_w + 40 or obs_frame.logical_height > aw_h + 40:
                     obs_frame = self._crop_frame_logical(
                         obs_frame,
-                        (int(active_after["x"]), int(active_after["y"]), aw_w, aw_h),
+                        (aw_x, aw_y, aw_w, aw_h),
                         pad=0,
                     )
             t_ocr = time.perf_counter()
@@ -1620,23 +1633,7 @@ class DesktopEngine:
             frame = obs_frame or self.capture.capture(scope="screen", include_cursor=False)
             if crop_to_diff and diff_info and diff_info.get("changed_bbox"):
                 bx, by, bw, bh = diff_info["changed_bbox"]
-                sc = frame.scale if frame.scale > 0 else 1.0
-                pad = 64
-                x0 = _clamp(int((bx - frame.origin_x - pad) * sc), 0, frame.width - 1)
-                y0 = _clamp(int((by - frame.origin_y - pad) * sc), 0, frame.height - 1)
-                x1 = _clamp(int((bx - frame.origin_x + bw + pad) * sc), x0 + 1, frame.width)
-                y1 = _clamp(int((by - frame.origin_y + bh + pad) * sc), y0 + 1, frame.height)
-                sub_rgba = frame.rgba[y0:y1, x0:x1, :].copy()
-                frame = Frame(
-                    rgba=sub_rgba,
-                    origin_x=frame.origin_x + int(round(x0 / sc)),
-                    origin_y=frame.origin_y + int(round(y0 / sc)),
-                    width=x1 - x0,
-                    height=y1 - y0,
-                    scale=frame.scale,
-                    backend=frame.backend,
-                    capture_ms=frame.capture_ms,
-                )
+                frame = self._crop_frame_logical(frame, (int(bx), int(by), int(bw), int(bh)), pad=64)
             cursor_pos = (int(st_after["cursor"]["x"]), int(st_after["cursor"]["y"]))
             n_ax = len(ax_res["elements"]) if ax_res else 0
             anns = (ax_res["elements"] if ax_res else []) if (args.get("annotate", n_ax > 0)) else None

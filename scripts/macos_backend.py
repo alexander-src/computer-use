@@ -2030,6 +2030,8 @@ class MacScreenCapture:
             before.width != after.width
             or before.height != after.height
             or before.rgba.shape[:2] != after.rgba.shape[:2]
+            or before.origin_x != after.origin_x
+            or before.origin_y != after.origin_y
             or abs(sc_before - sc_after) > 1e-3
         ):
             return {"changed_pct": 100.0, "changed_bbox": [after.origin_x, after.origin_y, after.logical_width, after.logical_height]}

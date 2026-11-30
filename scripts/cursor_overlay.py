@@ -709,6 +709,7 @@ class _Win32LayeredOverlay:
         self._hwnd = None
         self._owner_tid = 0
         self._ready = False
+        self.capture_excluded = False
         self._hdc_scr = None
         self._hdc_mem = None
         self._hbmp = None
@@ -848,9 +849,9 @@ class _Win32LayeredOverlay:
 
             # Exclude our overlay from BitBlt(CAPTUREBLT) screenshots so ripples never pollute diffs!
             try:
-                user32.SetWindowDisplayAffinity(hwnd, 0x00000011)  # WDA_EXCLUDEFROMCAPTURE
+                self.capture_excluded = bool(user32.SetWindowDisplayAffinity(hwnd, 0x00000011))  # WDA_EXCLUDEFROMCAPTURE
             except Exception:
-                pass
+                self.capture_excluded = False
 
             # Allocate persistent 160x160 DIBSection once (zero 90Hz GDI churn)
             self._hdc_scr = user32.GetDC(None)
@@ -1343,6 +1344,7 @@ class CursorOverlay:
         self._closing = False
         self._thread: threading.Thread | None = None
         self._backend_name = "disabled" if not self._enabled else "lazy"
+        self._capture_excluded = False
         self._cx = 0.0
         self._cy = 0.0
         self._anim_sx = 0.0
@@ -1361,17 +1363,31 @@ class CursorOverlay:
     def backend(self) -> str:
         return self._backend_name
 
+    def _tracks_dirty_rect_locked(self) -> bool:
+        """Return True only when an overlay backend can actually appear in screen captures."""
+        if not self._enabled or self._capture_excluded:
+            return False
+        return self._backend_name not in ("disabled", "headless", "unavailable")
+
     def active_dirty_rect(self) -> tuple[int, int, int, int] | None:
         """Return the current on-screen bounding box of the AI cursor & ripples (for diff masking)."""
         with self._lock:
+            if not self._tracks_dirty_rect_locked():
+                return None
+            if self._backend_name != "lazy" and (self._thread is None or not self._thread.is_alive()):
+                return None
             return self._active_rect
 
     def _ensure_started(self) -> None:
         with self._lock:
             if not self._enabled or self._closing or self._thread is not None:
                 return
+            if self._backend_name in ("unavailable", "headless", "disabled"):
+                self._active_rect = None
+                return
             if sys.platform not in ("win32", "darwin") and not os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("DISPLAY"):
                 self._backend_name = "headless"
+                self._active_rect = None
                 return
             stop_ev = threading.Event()
             self._stop = stop_ev
@@ -1390,7 +1406,7 @@ class CursorOverlay:
             self._anim_dur = 0.0
             self._label = label
             self._last_active = time.monotonic()
-            self._active_rect = (int(x) - 28, int(y) - 28, 190, 90)
+            self._active_rect = (int(x) - 28, int(y) - 28, 190, 90) if self._tracks_dirty_rect_locked() else None
             self._wake.set()
 
     def glide_to(self, x: float, y: float, *, label: str = "AI", duration_ms: int = 50, from_pos: tuple[float, float] | None = None) -> None:
@@ -1412,14 +1428,15 @@ class CursorOverlay:
             if duration_ms <= 0 or dist < 6.0:
                 self._cx, self._cy = tx, ty
                 self._anim_dur = 0.0
-                self._active_rect = dest_rect
+                next_rect = dest_rect
             else:
                 self._anim_sx, self._anim_sy = sx, sy
                 self._anim_tx, self._anim_ty = tx, ty
                 self._anim_t0 = now
                 self._anim_dur = max(0.018, min(0.18, float(duration_ms) / 1000.0))
                 start_rect = (int(sx) - 36, int(sy) - 36, 200, 100)
-                self._active_rect = _rect_union(start_rect, dest_rect)
+                next_rect = _rect_union(start_rect, dest_rect)
+            self._active_rect = next_rect if self._tracks_dirty_rect_locked() else None
             self._label = label
             self._last_active = now
             self._wake.set()
@@ -1448,8 +1465,11 @@ class CursorOverlay:
             self._last_active = now
             self._ripples.append(_Ripple(x=float(x), y=float(y), started_at=now, color=color_map.get(button, color_map["left"]), double=double))
             self._ripples = self._ripples[-6:]
-            click_rect = (int(x) - 52, int(y) - 52, 210, 120)
-            self._active_rect = _rect_union(self._active_rect, click_rect) if self._anim_dur > 0 else click_rect
+            if self._tracks_dirty_rect_locked():
+                click_rect = (int(x) - 52, int(y) - 52, 210, 120)
+                self._active_rect = _rect_union(self._active_rect, click_rect) if self._anim_dur > 0 else click_rect
+            else:
+                self._active_rect = None
             self._wake.set()
 
     def hide(self) -> None:
@@ -1505,7 +1525,16 @@ class CursorOverlay:
         try:
             backend = self._create_backend()
             if backend is None:
+                with self._lock:
+                    if not stop_event.is_set() and self._backend_name == "lazy":
+                        self._backend_name = "unavailable"
+                    self._active_rect = None
+                    self._capture_excluded = False
                 return
+            with self._lock:
+                self._capture_excluded = bool(getattr(backend, "capture_excluded", False))
+                if self._capture_excluded:
+                    self._active_rect = None
             was_visible = False
             while not stop_event.is_set():
                 now = time.monotonic()
@@ -1549,7 +1578,7 @@ class CursorOverlay:
                     rect = backend.render(cx, cy, alpha, label, ripples, now)
                     with self._lock:
                         if not self._wake.is_set():
-                            self._active_rect = rect
+                            self._active_rect = rect if self._tracks_dirty_rect_locked() else None
                     was_visible = is_visible
 
                 if stop_event.is_set():
@@ -1566,10 +1595,12 @@ class CursorOverlay:
                     backend.close()
                 except Exception:
                     pass
-            if stop_event.is_set():
-                with self._lock:
-                    if self._thread is threading.current_thread():
-                        self._thread = None
+            with self._lock:
+                if self._thread is threading.current_thread():
+                    self._thread = None
+                if backend is None and not stop_event.is_set() and self._backend_name == "lazy":
+                    self._backend_name = "unavailable"
+                self._active_rect = None
 
 
 if __name__ == "__main__":
