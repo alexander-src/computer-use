@@ -20,6 +20,21 @@ jobs:
           bash -n install.sh
       - name: Run unit, TurboJPEG, Cairo, Xvfb background, and stdio protocol tests
         run: /usr/bin/python3 -m unittest discover -s tests -v
+      - name: Run CLI --version and headless Linux --selftest --json checks
+        run: |
+          /usr/bin/python3 -c '
+          import json, subprocess, sys
+          expected_ver = json.load(open("plugin.json", encoding="utf-8"))["version"]
+          ver_out = subprocess.check_output([sys.executable, "scripts/computer_use_mcp.py", "--version"], text=True).strip()
+          assert ver_out == f"computer-use {expected_ver}", ver_out
+          st_out = subprocess.check_output([sys.executable, "scripts/computer_use_mcp.py", "--selftest", "--json"], text=True)
+          rep = json.loads(st_out)
+          assert rep["ok"] is True and rep["version"] == expected_ver and rep["platform"] == "linux", rep
+          by_name = {c["name"]: c for c in rep["checks"]}
+          assert by_name["MCP ping"]["ok"] and by_name["desktop_background(status)"]["ok"], rep
+          p, s = rep["passed"], rep["skipped"]
+          print(f"Linux CLI check OK: {ver_out} ({p} passed, {s} skipped)")
+          '
       - name: Validate manifests
         run: |
           /usr/bin/python3 -c '
@@ -39,6 +54,8 @@ jobs:
           PYTHON_BIN=/usr/bin/python3 ./install.sh --standalone --prefix "${TMP_PREFIX}" --bin-dir "${TMP_BIN}" --no-download --skip-selftest
           sh -n "${TMP_BIN}/computer-use-mcp"
           "${TMP_BIN}/computer-use-mcp" --help >/dev/null
+          EXPECTED_VER=$(/usr/bin/python3 -c 'import json; print(json.load(open("plugin.json", encoding="utf-8"))["version"])')
+          "${TMP_BIN}/computer-use-mcp" --version | grep -qx "computer-use ${EXPECTED_VER}"
           printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}' \
             | "${TMP_BIN}/computer-use-mcp" \
             | /usr/bin/python3 -c '
@@ -64,8 +81,11 @@ jobs:
         run: python -m pip install --upgrade pip numpy
       - name: Run Windows Win32 unit, GDI/GDI+, Clipboard, UIA COM, Overlay, and stdio protocol tests
         run: python -m unittest discover -s tests -v
-      - name: Run non-destructive Windows selftest
-        run: python scripts/computer_use_mcp.py --selftest
+      - name: Run Windows --version and non-destructive --selftest --json checks
+        run: |
+          python scripts/computer_use_mcp.py --version
+          python scripts/computer_use_mcp.py --selftest
+          python -c "import json, subprocess, sys; expected = json.load(open('plugin.json', encoding='utf-8'))['version']; ver = subprocess.check_output([sys.executable, 'scripts/computer_use_mcp.py', '--version'], text=True).strip(); assert ver == f'computer-use {expected}', ver; rep = json.loads(subprocess.check_output([sys.executable, 'scripts/computer_use_mcp.py', '--selftest', '--json'], text=True)); assert rep['ok'] is True and rep['version'] == expected and rep['platform'] == 'win32', rep; by_name = {c['name']: c for c in rep['checks']}; assert by_name['MCP ping']['ok'] and by_name['desktop_background(status)']['ok'], rep; print('Windows CLI check OK:', ver)"
       - name: Test install.ps1 installer into temporary directories
         shell: pwsh
         run: |
@@ -78,6 +98,9 @@ jobs:
           if (-not (Test-Path $psLauncher)) { throw "Missing $psLauncher" }
           & $cmdLauncher --help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "Launcher --help failed with $LASTEXITCODE" }
+          $expectedVer = (Get-Content plugin.json -Raw | ConvertFrom-Json).version
+          $verStr = (& $cmdLauncher --version).Trim()
+          if ($LASTEXITCODE -ne 0 -or $verStr -ne "computer-use $expectedVer") { throw "Launcher --version unexpected: $verStr (rc=$LASTEXITCODE)" }
           $initReq = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}'
           $initResp = $initReq | & $cmdLauncher
           if ($LASTEXITCODE -ne 0) { throw "Launcher initialize failed with $LASTEXITCODE" }
@@ -95,8 +118,21 @@ jobs:
         run: python3 -m pip install --upgrade pip numpy
       - name: Run macOS CoreGraphics, ImageIO, AX, Clipboard, Overlay, and stdio protocol tests
         run: python3 -m unittest discover -s tests -v
-      - name: Run non-destructive macOS selftest
-        run: python3 scripts/computer_use_mcp.py --selftest
+      - name: Run macOS --version and non-destructive --selftest --json checks
+        run: |
+          python3 scripts/computer_use_mcp.py --version
+          python3 scripts/computer_use_mcp.py --selftest
+          python3 -c '
+          import json, subprocess, sys
+          expected = json.load(open("plugin.json", encoding="utf-8"))["version"]
+          ver = subprocess.check_output([sys.executable, "scripts/computer_use_mcp.py", "--version"], text=True).strip()
+          assert ver == f"computer-use {expected}", ver
+          rep = json.loads(subprocess.check_output([sys.executable, "scripts/computer_use_mcp.py", "--selftest", "--json"], text=True))
+          assert rep["ok"] is True and rep["version"] == expected and rep["platform"] == "darwin", rep
+          by_name = {c["name"]: c for c in rep["checks"]}
+          assert by_name["MCP ping"]["ok"] and by_name["desktop_background(status)"]["ok"], rep
+          print("macOS CLI check OK:", ver)
+          '
       - name: Test install.sh installer on macOS into temporary directories
         run: |
           TMPDIR_PLUGIN="${RUNNER_TEMP}/agcu-macos-plugin-test"
@@ -104,6 +140,8 @@ jobs:
           ./install.sh --standalone --prefix "${TMPDIR_PLUGIN}" --bin-dir "${TMPDIR_BIN}" --no-download
           sh -n "${TMPDIR_BIN}/computer-use-mcp"
           "${TMPDIR_BIN}/computer-use-mcp" --help >/dev/null
+          EXPECTED_VER=$(python3 -c 'import json; print(json.load(open("plugin.json", encoding="utf-8"))["version"])')
+          "${TMPDIR_BIN}/computer-use-mcp" --version | grep -qx "computer-use ${EXPECTED_VER}"
           printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}' \
             | "${TMPDIR_BIN}/computer-use-mcp" \
             | python3 -c 'import json, os, sys; resp = json.loads(sys.stdin.readline()); assert resp["id"] == 1 and resp["result"]["serverInfo"]["name"] == "computer-use", resp; d = json.load(open(os.path.join(sys.argv[1], "mcp_config.json"), encoding="utf-8")); srv = d["mcpServers"]["computer-use"]; assert srv["env"]["OMP_THREAD_LIMIT"] == "1"; assert isinstance(srv["args"], list) and len(srv["args"]) == 1 and os.path.isfile(srv["args"][0]); print("macOS install.sh verified OK")' "${TMPDIR_PLUGIN}"

@@ -60,6 +60,9 @@ class A11yTree:
         atexit.register(self.close)
 
     def _init_atspi(self) -> bool:
+        # Avoid libatspi g_error() SIGABRT on headless Linux sessions with no display or AT-SPI bus
+        if not any(os.environ.get(v) for v in ("DISPLAY", "WAYLAND_DISPLAY", "AT_SPI_BUS_ADDRESS")):
+            return False
         try:
             import gi
             gi.require_version("Atspi", "2.0")

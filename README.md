@@ -64,7 +64,7 @@ See [INSTALL.md](INSTALL.md) for distro packages, macOS Accessibility / Screen R
 
 ## Reducing Both Local Overhead and LLM Round-Trips
 
-End-to-end speed in a desktop agent depends on both local action overhead and cloud LLM turns. `computer-use` v2.6 cuts both:
+End-to-end speed in a desktop agent depends on both local action overhead and cloud LLM turns. `computer-use` cuts both:
 
 - Inline pre-warmed `tessdata_fast` OCR (`OMP_THREAD_LIMIT=1` in-process, or an automatic `memfd` + `mmap` isolated `OMP_THREAD_LIMIT=1` helper when hot-reloading an existing Linux host process) replaces double-turn image offloads: on apps with empty accessibility trees (Discord, Brave, Chrome, Electron, VS Code, Spotify), `desktop_observe()` and `desktop_act(observe="auto")` run 8-thread `libtesseract` (`load_system_dawg=0`, blank-strip skip, silenced Leptonica stderr, 4x local dark/white/colored-button polarity normalization) and return clickable `[x,y] "Label"` coordinates inline plus a 1 ms `SCREENSHOT_PATH` grid JPEG for textless icons.
 - Diff-cropped `wait_and_click` and `wait(text=...)` plus bbox-locked `wait(gone=...)` collapse multi-dialog flows into one call: `launch` (focuses an already-open window in ~1.5 ms or waits for the matching window), `open_url`, `wait_and_click` and `wait(text=...)` (wait for post-click pixels to paint so they never match stale text on the previous screen, OCR only the newly changed popup/pane in ~14 to 45 ms, skip OCR on unchanged frames, auto-retry a swallowed click once after 420 ms, support `offset_x`/`offset_y`), `click_and_type`, `keys`, `repeat`, `wait(gone="...")` (locks onto the target text's bounding box, polls pixel diff at ~0.25 ms, and confirms disappearance with a ~4.5 ms tiny crop instead of re-scanning the full screen), and `wait(change=true)`.
@@ -129,8 +129,12 @@ Pass `background: true` (after `desktop_background`) to automate apps without mo
 ## Testing and Diagnostics
 
 ```bash
-# Non-destructive MCP protocol and live desktop backend check
+# Print server name and version
+python3 scripts/computer_use_mcp.py --version
+
+# Non-destructive MCP protocol and live desktop backend check (human-readable or JSON)
 python3 scripts/computer_use_mcp.py --selftest
+python3 scripts/computer_use_mcp.py --selftest --json
 
 # Live subsystem latency benchmark
 python3 scripts/computer_use_mcp.py --bench
@@ -142,7 +146,7 @@ python3 scripts/computer_use_mcp.py --demo-cursor
 python3 -m unittest discover -s tests -v
 ```
 
-Set `COMPUTER_USE_AUDIT_LOG=/path/to/audit.jsonl` to log every tool call and latency to JSONL. Set `COMPUTER_USE_OVERLAY=0` or `COMPUTER_USE_SMOOTH_CURSOR=0` to disable the custom cursor overlay or smooth glide. Set `COMPUTER_USE_HOT_RELOAD=0` to disable automatic in-process script reload on disk updates. Set `COMPUTER_USE_ENABLE_SCREENREADER=1` on Linux only if you want `org.a11y.Status.ScreenReaderEnabled` toggled on for Chromium/Electron AT-SPI2 trees (restored on exit).
+See [CHANGELOG.md](CHANGELOG.md) for release history. Set `COMPUTER_USE_AUDIT_LOG=/path/to/audit.jsonl` to log every tool call and latency to JSONL. Set `COMPUTER_USE_OVERLAY=0` or `COMPUTER_USE_SMOOTH_CURSOR=0` to disable the custom cursor overlay or smooth glide. Set `COMPUTER_USE_HOT_RELOAD=0` to disable automatic in-process script reload on disk updates. Set `COMPUTER_USE_ENABLE_SCREENREADER=1` on Linux only if you want `org.a11y.Status.ScreenReaderEnabled` toggled on for Chromium/Electron AT-SPI2 trees (restored on exit).
 
 ## Limitations
 
