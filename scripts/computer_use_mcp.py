@@ -34,6 +34,7 @@ if "numpy" not in sys.modules and "fast_ocr" not in sys.modules:
     if os.environ.get("OMP_THREAD_LIMIT") == "1":
         os.environ["_AGCU_OMP_CLEAN"] = "1"
 import platform
+import shlex
 import stat
 import statistics
 import tempfile
@@ -45,9 +46,10 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-from capture import Frame
+from capture import Frame, crop_frame_logical
 from cursor_overlay import CursorOverlay
 from fast_ocr import FastOCR, format_ocr_compact
+from uinput_driver import _split_combo_tokens
 
 SERVER_NAME = "computer-use"
 SERVER_VERSION = "2.9.0"
@@ -95,7 +97,7 @@ def _opt_int(val: Any, default: int) -> int:
         raise ValueError(f"Expected integer, got boolean {val!r}")
     try:
         return int(val)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"Expected integer, got {val!r}") from exc
 
 
@@ -225,16 +227,36 @@ def _validate_point_fields(
             _opt_int(step.get("offset_y"), 0)
             DesktopEngine._parse_area(step.get("area"), required=False)
 
-        has_text = bool(
-            (allow_text and step.get(f"{prefix}text"))
-            or (prefix == "" and (step.get("text_target") or step.get("target")))
-        )
+        text_vals: list[str] = []
+        if allow_text and step.get(f"{prefix}text") is not None:
+            tv = step[f"{prefix}text"]
+            if not isinstance(tv, str):
+                raise ValueError(f"'{prefix}text' must be a string, got {type(tv).__name__}")
+            if tv.strip():
+                text_vals.append(tv)
+        if prefix == "":
+            for tk in ("text_target", "target"):
+                if step.get(tk) is not None:
+                    tv = step[tk]
+                    if not isinstance(tv, str):
+                        raise ValueError(f"'{tk}' must be a string, got {type(tv).__name__}")
+                    if tv.strip():
+                        text_vals.append(tv)
+        has_text = bool(text_vals)
         if required and not (has_ref or (has_x and has_y) or (has_nx and has_ny) or has_text):
             raise ValueError(f"Missing target: provide {ref_k}, {x_k}/{y_k}, {nx_k}/{ny_k}, or text")
     except StepValidationError:
         raise
     except ValueError as exc:
         raise StepValidationError(step_idx, op, str(exc), path=path) from exc
+
+
+def _validate_key_spec(keys: Any, label: str) -> None:
+    if not keys or not isinstance(keys, (str, list)):
+        raise ValueError(label)
+    tokens = _split_combo_tokens(keys)
+    if not tokens:
+        raise ValueError(label)
 
 
 def validate_act_steps(
@@ -269,6 +291,13 @@ def validate_act_steps(
 
             if skip_continue_on_error and depth == 0 and _opt_bool(raw_step.get("continue_on_error"), False):
                 total_expanded += 1
+                if total_expanded > max_expanded_steps:
+                    raise StepValidationError(
+                        t_idx,
+                        op or str(raw_op or ""),
+                        f"Expanded step count ({total_expanded}) exceeds maximum ({max_expanded_steps})",
+                        path=loc,
+                    )
                 plan.append({"step": idx, "op": op or str(raw_op or ""), "continue_on_error": True})
                 continue
 
@@ -293,6 +322,14 @@ def validate_act_steps(
                         raise ValueError(f"click count must be >= 1, got {cnt}")
                     if raw_step.get("duration_ms") is not None and _opt_int(raw_step.get("duration_ms"), 0) < 0:
                         raise ValueError("duration_ms must be >= 0")
+                    mods = raw_step.get("modifiers")
+                    if mods is not None:
+                        if isinstance(mods, str):
+                            pass
+                        elif isinstance(mods, list) and all(isinstance(m, str) for m in mods):
+                            pass
+                        else:
+                            raise ValueError("'modifiers' must be a string or list of strings")
                     entry.update({"button": btn, "count": cnt})
                 elif op in ("move", "hover"):
                     _validate_point_fields(raw_step, prefix="", required=True, allow_text=True, step_idx=t_idx, op=op, path=loc)
@@ -342,9 +379,10 @@ def validate_act_steps(
                     val_txt = raw_step.get("text") if raw_step.get("text") is not None else raw_step.get("value")
                     entry.update({"chars": len(_opt_str(val_txt, "")), "mode": mode})
                 elif op == "wait_and_click":
-                    q = str(raw_step.get("text") or raw_step.get("target") or "").strip()
-                    if not q:
+                    raw_q = raw_step.get("text") if raw_step.get("text") is not None else raw_step.get("target")
+                    if not isinstance(raw_q, str) or not raw_q.strip():
                         raise ValueError("wait_and_click requires 'text'")
+                    q = raw_q.strip()
                     if _opt_int(raw_step.get("timeout_ms"), 2500) < 0:
                         raise ValueError("timeout_ms must be >= 0")
                     if _opt_float(raw_step.get("poll_ms"), 20.0) < 0:
@@ -363,9 +401,10 @@ def validate_act_steps(
                         raise ValueError(f"Unsupported type mode: {mode!r}")
                     entry.update({"text": q, "button": btn, "count": cnt})
                 elif op == "open_url":
-                    url = str(raw_step.get("url") or "").strip()
-                    if not url:
+                    raw_url = raw_step.get("url")
+                    if not isinstance(raw_url, str) or not raw_url.strip():
                         raise ValueError("open_url requires 'url'")
+                    url = raw_url.strip()
                     if _opt_int(raw_step.get("timeout_ms"), 4000) < 0:
                         raise ValueError("timeout_ms must be >= 0")
                     mode = _opt_str(raw_step.get("mode"), "auto").lower() or "auto"
@@ -374,8 +413,7 @@ def validate_act_steps(
                     entry["url"] = url
                 elif op in ("key", "hotkey", "press"):
                     keys = raw_step.get("keys") if raw_step.get("keys") is not None else raw_step.get("key")
-                    if not keys or not isinstance(keys, (str, list)):
-                        raise ValueError("Missing 'keys' (e.g. 'ctrl+s' or 'enter')")
+                    _validate_key_spec(keys, "Missing 'keys' (e.g. 'ctrl+s' or 'enter')")
                     cnt = _opt_int(raw_step.get("count"), 1)
                     if cnt < 1:
                         raise ValueError(f"key count must be >= 1, got {cnt}")
@@ -385,8 +423,7 @@ def validate_act_steps(
                     if not isinstance(seq, list) or not seq:
                         raise ValueError("op='keys' requires a non-empty 'sequence' list")
                     for ci, combo in enumerate(seq):
-                        if not combo or not isinstance(combo, (str, list)):
-                            raise ValueError(f"op='keys' sequence[{ci}] must be a non-empty key combo")
+                        _validate_key_spec(combo, f"op='keys' sequence[{ci}] must be a non-empty key combo")
                     if _opt_float(raw_step.get("delay_ms"), 10.0) < 0:
                         raise ValueError("delay_ms must be >= 0")
                     entry["sequence_len"] = len(seq)
@@ -419,16 +456,27 @@ def validate_act_steps(
                 elif op == "focus":
                     pass
                 elif op == "window":
-                    wact = str(raw_step.get("window_action") or raw_step.get("subaction") or "focus").lower()
+                    raw_wact = raw_step.get("window_action") if raw_step.get("window_action") is not None else raw_step.get("subaction")
+                    if raw_wact is not None and not isinstance(raw_wact, str):
+                        raise ValueError(f"Unsupported window action: {raw_wact!r}")
+                    wact = (raw_wact or "focus").lower()
                     if wact not in DesktopEngine._WINDOW_CONTROL_ACTIONS:
                         raise ValueError(f"Unsupported window action: {wact!r}")
                     for k in ("x", "y", "w", "h"):
                         if raw_step.get(k) is not None:
-                            _opt_int(raw_step[k], 0)
+                            val_i = _opt_int(raw_step[k], 0)
+                            if k in ("w", "h") and val_i <= 0:
+                                raise ValueError(f"window {k} must be > 0, got {val_i}")
                     entry["window_action"] = wact
                 elif op == "launch":
                     cmd = raw_step.get("command")
-                    if not cmd or not isinstance(cmd, (str, list)):
+                    if isinstance(cmd, str):
+                        if not cmd.strip() or not shlex.split(cmd):
+                            raise ValueError("Missing 'command' for launch")
+                    elif isinstance(cmd, list):
+                        if not cmd or not all(isinstance(a, str) for a in cmd) or not cmd[0].strip():
+                            raise ValueError("Missing 'command' for launch")
+                    else:
                         raise ValueError("Missing 'command' for launch")
                     if _opt_int(raw_step.get("timeout_ms"), 4000) < 0:
                         raise ValueError("timeout_ms must be >= 0")
@@ -440,6 +488,9 @@ def validate_act_steps(
                     if _opt_float(raw_step.get("poll_ms"), 20.0) < 0:
                         raise ValueError("poll_ms must be >= 0")
                     DesktopEngine._parse_area(raw_step.get("area"), required=False)
+                    for wk in ("app", "gone", "text"):
+                        if raw_step.get(wk) is not None and not isinstance(raw_step[wk], str):
+                            raise ValueError(f"wait '{wk}' must be a string, got {type(raw_step[wk]).__name__}")
                     if _opt_bool(raw_step.get("change"), False):
                         if _opt_float(raw_step.get("threshold_pct"), 0.15) < 0.0:
                             raise ValueError("threshold_pct must be >= 0")
@@ -652,7 +703,7 @@ class DesktopEngine:
 
     def _clamp_screen(self, x: int, y: int) -> tuple[int, int]:
         vx, vy, vw, vh = self._virtual_bounds()
-        return _clamp(x, vx, vx + vw - 1), _clamp(y, vy, vy + vh - 1)
+        return _clamp(x, vx, vx + max(1, vw) - 1), _clamp(y, vy, vy + max(1, vh) - 1)
 
     def _overlay_ignore_rects(self) -> list[tuple[int, int, int, int]]:
         if hasattr(self.overlay, "active_dirty_rect"):
@@ -753,7 +804,12 @@ class DesktopEngine:
             return None
         if not isinstance(raw_area, (list, tuple)) or len(raw_area) != 4:
             raise ValueError("area must be a 4-element list [x, y, w, h]")
-        x, y, w, h = int(raw_area[0]), int(raw_area[1]), int(raw_area[2]), int(raw_area[3])
+        vals: list[int] = []
+        for item in raw_area:
+            if item is None:
+                raise ValueError("area elements must be integers, got None")
+            vals.append(_opt_int(item, 0))
+        x, y, w, h = vals
         if w <= 0 or h <= 0:
             raise ValueError("area width and height must be positive")
         return (x, y, w, h)
@@ -1003,19 +1059,23 @@ class DesktopEngine:
         step_op = str(step.get("op") or step.get("action") or "").lower()
 
         if step.get(text_k) and step_op not in ("type", "click_and_type"):
-            q = str(step[text_k])
-            found = self._find_text_point(q, active_win, area=step_area, allow_ocr=allow_ocr, background=background)
-            if found is None:
-                raise ValueError(f"No AX or OCR element matched text {q!r}. Use desktop_observe or coordinates.")
-            px, py = found[0] + ox, found[1] + oy
-            return (px, py) if background else self._clamp_screen(px, py)
-        if prefix == "" and step.get("text_target"):
-            q = str(step["text_target"])
-            found = self._find_text_point(q, active_win, area=step_area, allow_ocr=allow_ocr, background=background)
-            if found is None:
-                raise ValueError(f"No AX or OCR element matched text_target {q!r}.")
-            px, py = found[0] + ox, found[1] + oy
-            return (px, py) if background else self._clamp_screen(px, py)
+            q = str(step[text_k]).strip()
+            if q:
+                found = self._find_text_point(q, active_win, area=step_area, allow_ocr=allow_ocr, background=background)
+                if found is None:
+                    raise ValueError(f"No AX or OCR element matched text {q!r}. Use desktop_observe or coordinates.")
+                px, py = found[0] + ox, found[1] + oy
+                return (px, py) if background else self._clamp_screen(px, py)
+        if prefix == "":
+            raw_target = step.get("text_target") if step.get("text_target") is not None else step.get("target")
+            if raw_target is not None:
+                q = str(raw_target).strip()
+                if q:
+                    found = self._find_text_point(q, active_win, area=step_area, allow_ocr=allow_ocr, background=background)
+                    if found is None:
+                        raise ValueError(f"No AX or OCR element matched text_target {q!r}.")
+                    px, py = found[0] + ox, found[1] + oy
+                    return (px, py) if background else self._clamp_screen(px, py)
 
         if required:
             raise ValueError(f"Missing target: provide {ref_k}, {x_k}/{y_k}, {nx_k}/{ny_k}, or text")
@@ -1158,23 +1218,7 @@ class DesktopEngine:
 
     @staticmethod
     def _crop_frame_logical(frame: Frame, bbox: tuple[int, int, int, int], pad: int = 32) -> Frame:
-        bx, by, bw, bh = bbox
-        sc = frame.scale if frame.scale > 0 else 1.0
-        x0 = _clamp(math.floor((bx - frame.origin_x - pad) * sc), 0, frame.width - 1)
-        y0 = _clamp(math.floor((by - frame.origin_y - pad) * sc), 0, frame.height - 1)
-        x1 = _clamp(math.ceil((bx - frame.origin_x + bw + pad) * sc), x0 + 1, frame.width)
-        y1 = _clamp(math.ceil((by - frame.origin_y + bh + pad) * sc), y0 + 1, frame.height)
-        sub_rgba = frame.rgba[y0:y1, x0:x1, :].copy()
-        return Frame(
-            rgba=sub_rgba,
-            origin_x=frame.origin_x + int(round(x0 / sc)),
-            origin_y=frame.origin_y + int(round(y0 / sc)),
-            width=x1 - x0,
-            height=y1 - y0,
-            scale=frame.scale,
-            backend=frame.backend,
-            capture_ms=frame.capture_ms,
-        )
+        return crop_frame_logical(frame, bbox, pad=pad)
 
     def _save_quick_screenshot(
         self,
@@ -1436,12 +1480,22 @@ class DesktopEngine:
             if el is None:
                 raise ValueError(f"Unknown ref [{rid}]. Call desktop_observe first.")
             pad = _opt_int(args.get("pad"), 40)
+            if pad < 0:
+                raise ValueError(f"pad must be >= 0, got {pad}")
             vx, vy, vw, vh = self._virtual_bounds()
             bx, by, bw, bh = el["bbox"]
-            x0 = _clamp(bx - pad, vx, vx + vw - 1)
-            y0 = _clamp(by - pad, vy, vy + vh - 1)
-            x1 = _clamp(bx + bw + pad, x0 + 1, vx + vw)
-            y1 = _clamp(by + bh + pad, y0 + 1, vy + vh)
+            if bw <= 0 or bh <= 0:
+                raise ValueError(f"Ref [{rid}] has degenerate bbox {el['bbox']!r}")
+            raw_x0, raw_y0 = bx - pad, by - pad
+            raw_x1, raw_y1 = bx + bw + pad, by + bh + pad
+            if raw_x1 <= vx or raw_y1 <= vy or raw_x0 >= vx + vw or raw_y0 >= vy + vh:
+                raise ValueError(
+                    f"Ref [{rid}] bbox {el['bbox']!r} (pad={pad}) lies outside virtual bounds {(vx, vy, vw, vh)}"
+                )
+            x0 = max(vx, raw_x0)
+            y0 = max(vy, raw_y0)
+            x1 = min(vx + vw, max(x0 + 1, raw_x1))
+            y1 = min(vy + vh, max(y0 + 1, raw_y1))
             area = (x0, y0, x1 - x0, y1 - y0)
             scope = "area"
         elif scope == "active":

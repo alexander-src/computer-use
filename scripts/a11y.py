@@ -227,8 +227,8 @@ class A11yTree:
             return 0, 0
         # Root starts near window-local (0, 0) while compositor reports a non-zero global window origin
         if abs(rx) <= 48 and abs(ry) <= 48:
-            pad_x = max(0, (rw - ww) // 2) if (rw > ww and (rw - ww) <= 80) else 0
-            pad_y = max(0, (rh - wh) // 2) if (rh > wh and (rh - wh) <= 80) else 0
+            pad_x = max(0, (rw - ww) // 2) if (rw > 0 and ww > 0 and rw > ww and (rw - ww) <= 80) else 0
+            pad_y = max(0, (rh - wh) // 2) if (rh > 0 and wh > 0 and rh > wh and (rh - wh) <= 80) else 0
             return (wx - rx - pad_x), (wy - ry - pad_y)
         return 0, 0
 

@@ -231,13 +231,16 @@ def detect_keyboard_layout() -> str:
 def _split_combo_tokens(keys: str | list[str]) -> list[str]:
     """Split 'ctrl+shift++', 'ctrl+ ', ' ', or ['ctrl', ' '] into key tokens without dropping '+' or space."""
     if not isinstance(keys, str):
+        if not isinstance(keys, (list, tuple)):
+            raise ValueError(f"Expected key combo string or list of strings, got {type(keys).__name__}")
         out: list[str] = []
         for p in keys:
-            ps = str(p)
-            if ps == " ":
+            if not isinstance(p, str):
+                raise ValueError(f"Key combo list entries must be strings, got {type(p).__name__}")
+            if p == " ":
                 out.append("space")
             else:
-                out.extend(_split_combo_tokens(ps))
+                out.extend(_split_combo_tokens(p))
         return out
     if keys == " ":
         return ["space"]
@@ -313,7 +316,7 @@ def parse_key_combo(keys: str | list[str], layout: str = "us") -> list[tuple[str
         raise ValueError("Empty key specification")
     out: list[tuple[str, int]] = []
     seen_codes: set[int] = set()
-    lay = layout.lower()
+    lay = (layout or "us").lower()
     for tok in raw:
         low = tok.lower()
         # Layout-aware punctuation overrides (e.g. UK '#', '~', '\', '|', '@', '"')
@@ -322,8 +325,9 @@ def parse_key_combo(keys: str | list[str], layout: str = "us") -> list[tuple[str
             if need_shift and KEY_CODES["shift"] not in seen_codes:
                 out.append(("shift", KEY_CODES["shift"]))
                 seen_codes.add(KEY_CODES["shift"])
-            out.append((tok, code))
-            seen_codes.add(code)
+            if code not in seen_codes:
+                out.append((tok, code))
+                seen_codes.add(code)
         elif low in KEY_CODES:
             code = KEY_CODES[low]
             if code not in seen_codes:
@@ -334,8 +338,10 @@ def parse_key_combo(keys: str | list[str], layout: str = "us") -> list[tuple[str
                 out.append(("shift", KEY_CODES["shift"]))
                 seen_codes.add(KEY_CODES["shift"])
             base = SHIFTED_CHARS_US[tok]
-            out.append((base, KEY_CODES[base]))
-            seen_codes.add(KEY_CODES[base])
+            base_code = KEY_CODES[base]
+            if base_code not in seen_codes:
+                out.append((base, base_code))
+                seen_codes.add(base_code)
         else:
             raise ValueError(f"Unknown key name: {tok!r}")
     return out

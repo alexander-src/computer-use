@@ -18,6 +18,7 @@ import ctypes.util
 import hashlib
 import io
 import json
+import math
 import mmap
 import os
 import select
@@ -89,6 +90,42 @@ def _silence_leptonica() -> None:
             continue
 
 
+def _sanitize_ocr_words(words: Any) -> list[dict[str, Any]]:
+    """Filter and normalize OCR word boxes, dropping degenerate/non-finite/empty entries."""
+    if not isinstance(words, list) or not words:
+        return []
+    clean: list[dict[str, Any]] = []
+    for item in words:
+        if not isinstance(item, dict):
+            continue
+        raw_text = item.get("text")
+        if not isinstance(raw_text, str):
+            continue
+        text = raw_text.strip()
+        if not text:
+            continue
+        rx, ry, rw, rh = item.get("x"), item.get("y"), item.get("w"), item.get("h")
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in (rx, ry, rw, rh)):
+            continue
+        fx, fy, fw, fh = float(rx), float(ry), float(rw), float(rh)
+        if not (math.isfinite(fx) and math.isfinite(fy) and math.isfinite(fw) and math.isfinite(fh)):
+            continue
+        if fw <= 0.0 or fh <= 0.0:
+            continue
+        raw_conf = item.get("conf", 0.0)
+        if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float)):
+            conf = 0.0
+        else:
+            fconf = float(raw_conf)
+            conf = fconf if math.isfinite(fconf) else 0.0
+        x_i = int(round(fx))
+        y_i = int(round(fy))
+        w_i = max(1, int(round(fw)))
+        h_i = max(1, int(round(fh)))
+        clean.append({"text": text, "x": x_i, "y": y_i, "w": w_i, "h": h_i, "conf": conf})
+    return clean
+
+
 def match_ocr_phrase(
     words: list[dict[str, Any]],
     query: str,
@@ -98,15 +135,20 @@ def match_ocr_phrase(
     Each word dict has keys: text, x, y, w, h, conf.
     Returns {text, bbox: [x, y, w, h], center: [cx, cy], conf, match_type} or None.
     """
+    if not isinstance(query, str):
+        return None
     q_raw = query.strip().lower()
     if not q_raw or not words:
+        return None
+    clean_words = _sanitize_ocr_words(words)
+    if not clean_words:
         return None
     q_norm = [t for t in (_normalize_token(p) for p in q_raw.split()) if _has_alnum(t)]
     use_raw = not q_norm
     q_tokens = q_raw.split() if use_raw else q_norm
 
     # Group words into visual lines (words whose vertical centers lie within ~0.7 * median height)
-    sorted_w = sorted(words, key=lambda w: (w["y"], w["x"]))
+    sorted_w = sorted(clean_words, key=lambda w: (w["y"], w["x"]))
     lines: list[list[dict[str, Any]]] = []
     for w in sorted_w:
         wy_c = w["y"] + w["h"] * 0.5
@@ -205,9 +247,10 @@ def match_ocr_phrase(
 
 def format_ocr_compact(words: list[dict[str, Any]], *, max_lines: int = 60) -> str:
     """Format OCR word boxes into compact clickable phrases: `[cx,cy] "Phrase"`."""
-    if not words:
+    clean_words = _sanitize_ocr_words(words)
+    if not clean_words:
         return "(no text detected)"
-    sorted_w = sorted(words, key=lambda w: (w["y"], w["x"]))
+    sorted_w = sorted(clean_words, key=lambda w: (w["y"], w["x"]))
     lines: list[list[dict[str, Any]]] = []
     for w in sorted_w:
         wy_c = w["y"] + w["h"] * 0.5

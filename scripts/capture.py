@@ -58,12 +58,12 @@ class Frame:
 
     @property
     def logical_width(self) -> int:
-        s = self.scale if self.scale > 0 else 1.0
+        s = self.scale if (math.isfinite(self.scale) and self.scale > 0) else 1.0
         return max(1, int(round(self.width / s)))
 
     @property
     def logical_height(self) -> int:
-        s = self.scale if self.scale > 0 else 1.0
+        s = self.scale if (math.isfinite(self.scale) and self.scale > 0) else 1.0
         return max(1, int(round(self.height / s)))
 
 
@@ -290,19 +290,95 @@ def _apply_ignore_rects(
     ignore_rects: list[tuple[int, int, int, int]] | None,
 ) -> None:
     """Zero out subsampled diff pixels overlapping ignored screen rects (e.g. AI cursor overlay)."""
-    if not ignore_rects:
+    if not ignore_rects or diff_mask.size == 0 or step <= 0 or frame.width <= 0 or frame.height <= 0:
         return
     h_sub, w_sub = diff_mask.shape
-    sc = frame.scale if frame.scale > 0 else 1.0
-    for rx, ry, rw, rh in ignore_rects:
+    sc = frame.scale if (math.isfinite(frame.scale) and frame.scale > 0) else 1.0
+    for rect in ignore_rects:
+        rx, ry, rw, rh = rect
         if rw <= 0 or rh <= 0:
             continue
-        x0 = max(0, int(((rx - frame.origin_x) * sc) // step))
-        y0 = max(0, int(((ry - frame.origin_y) * sc) // step))
-        x1 = min(w_sub, int(((rx + rw - frame.origin_x) * sc + step - 1) // step) + 1)
-        y1 = min(h_sub, int(((ry + rh - frame.origin_y) * sc + step - 1) // step) + 1)
+        px0 = (rx - frame.origin_x) * sc
+        py0 = (ry - frame.origin_y) * sc
+        px1 = (rx + rw - frame.origin_x) * sc
+        py1 = (ry + rh - frame.origin_y) * sc
+        if not (math.isfinite(px0) and math.isfinite(py0) and math.isfinite(px1) and math.isfinite(py1)):
+            continue
+        # Skip rects that do not intersect the physical frame at all
+        if px1 <= 0.0 or py1 <= 0.0 or px0 >= frame.width or py0 >= frame.height:
+            continue
+        x0 = max(0, math.floor(max(0.0, px0) / step))
+        y0 = max(0, math.floor(max(0.0, py0) / step))
+        x1 = min(w_sub, math.ceil(min(float(frame.width), px1) / step))
+        y1 = min(h_sub, math.ceil(min(float(frame.height), py1) / step))
         if x1 > x0 and y1 > y0:
             diff_mask[y0:y1, x0:x1] = False
+
+
+def _diff_bbox_logical(
+    ys: np.ndarray,
+    xs: np.ndarray,
+    frame: Frame,
+    step: int,
+) -> list[int]:
+    """Convert non-empty subsampled diff coordinates into a clamped logical screen-space [x, y, w, h] box."""
+    sc = frame.scale if (math.isfinite(frame.scale) and frame.scale > 0) else 1.0
+    log_w = frame.logical_width
+    log_h = frame.logical_height
+    px0 = int(xs.min()) * step
+    py0 = int(ys.min()) * step
+    px1 = min(frame.width, (int(xs.max()) + 1) * step)
+    py1 = min(frame.height, (int(ys.max()) + 1) * step)
+    lx0 = max(0, min(log_w - 1, math.floor(px0 / sc)))
+    ly0 = max(0, min(log_h - 1, math.floor(py0 / sc)))
+    lx1 = min(log_w, max(lx0 + 1, math.ceil(px1 / sc)))
+    ly1 = min(log_h, max(ly0 + 1, math.ceil(py1 / sc)))
+    return [frame.origin_x + lx0, frame.origin_y + ly0, max(1, lx1 - lx0), max(1, ly1 - ly0)]
+
+
+def crop_frame_logical(frame: Frame, bbox: tuple[int, int, int, int], pad: int = 0) -> Frame:
+    """Crop a Frame by logical screen-space bbox (x, y, w, h) with optional padding.
+
+    Uses floor/ceil on scaled bounds so fractional HiDPI crops never clip edges, preserves
+    negative multi-monitor origins, and rejects degenerate or completely disjoint crop boxes.
+    """
+    if frame.width <= 0 or frame.height <= 0 or frame.rgba.ndim < 3 or frame.rgba.shape[:2] != (frame.height, frame.width):
+        raise ValueError(f"Invalid source frame dimensions: {frame.width}x{frame.height}")
+    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+        raise ValueError("Crop bbox must be a 4-element tuple/list (x, y, w, h)")
+    bx, by, bw, bh = bbox
+    for v in (bx, by, bw, bh, pad):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+            raise ValueError(f"Crop bbox/pad must contain finite numbers, got bbox={bbox!r}, pad={pad!r}")
+    if bw <= 0 or bh <= 0:
+        raise ValueError(f"Crop bbox width and height must be positive, got {bw}x{bh}")
+    if pad < 0:
+        raise ValueError(f"Crop pad must be >= 0, got {pad}")
+    sc = frame.scale if (math.isfinite(frame.scale) and frame.scale > 0) else 1.0
+    raw_x0 = math.floor((bx - frame.origin_x - pad) * sc)
+    raw_y0 = math.floor((by - frame.origin_y - pad) * sc)
+    raw_x1 = math.ceil((bx - frame.origin_x + bw + pad) * sc)
+    raw_y1 = math.ceil((by - frame.origin_y + bh + pad) * sc)
+    if raw_x1 <= 0 or raw_y1 <= 0 or raw_x0 >= frame.width or raw_y0 >= frame.height:
+        raise ValueError(
+            f"Crop bbox {(bx, by, bw, bh)} (pad={pad}) does not intersect frame "
+            f"origin=({frame.origin_x},{frame.origin_y}) size={frame.logical_width}x{frame.logical_height}"
+        )
+    x0 = max(0, raw_x0)
+    y0 = max(0, raw_y0)
+    x1 = min(frame.width, max(x0 + 1, raw_x1))
+    y1 = min(frame.height, max(y0 + 1, raw_y1))
+    sub_rgba = np.ascontiguousarray(frame.rgba[y0:y1, x0:x1, :])
+    return Frame(
+        rgba=sub_rgba,
+        origin_x=frame.origin_x + int(round(x0 / sc)),
+        origin_y=frame.origin_y + int(round(y0 / sc)),
+        width=x1 - x0,
+        height=y1 - y0,
+        scale=frame.scale,
+        backend=frame.backend,
+        capture_ms=frame.capture_ms,
+    )
 
 
 def _unpack_strided_pixels(
@@ -597,11 +673,19 @@ class ScreenCapture:
                 if 0.5 <= ratio_x <= 4.0 and abs(ratio_x - ratio_y) <= 0.15:
                     scale = round(ratio_x, 4) if abs(ratio_x - 1.0) > 0.02 else 1.0
             if crop_rect and self._backend in ("spectacle", "scrot"):
-                cx, cy, cw, ch = int(crop_rect[0]), int(crop_rect[1]), max(1, int(crop_rect[2])), max(1, int(crop_rect[3]))
-                x0 = max(0, min(w - 1, math.floor((cx - vx) * scale)))
-                y0 = max(0, min(h - 1, math.floor((cy - vy) * scale)))
-                x1 = max(x0 + 1, min(w, math.ceil((cx - vx + cw) * scale)))
-                y1 = max(y0 + 1, min(h, math.ceil((cy - vy + ch) * scale)))
+                cx, cy, cw, ch = int(crop_rect[0]), int(crop_rect[1]), int(crop_rect[2]), int(crop_rect[3])
+                if cw <= 0 or ch <= 0:
+                    raise ValueError(f"Capture crop width and height must be positive, got {cw}x{ch}")
+                raw_x0 = math.floor((cx - vx) * scale)
+                raw_y0 = math.floor((cy - vy) * scale)
+                raw_x1 = math.ceil((cx - vx + cw) * scale)
+                raw_y1 = math.ceil((cy - vy + ch) * scale)
+                if raw_x1 <= 0 or raw_y1 <= 0 or raw_x0 >= w or raw_y0 >= h:
+                    raise ValueError(f"Capture area {(cx, cy, cw, ch)} does not intersect screen bounds")
+                x0 = max(0, raw_x0)
+                y0 = max(0, raw_y0)
+                x1 = min(w, max(x0 + 1, raw_x1))
+                y1 = min(h, max(y0 + 1, raw_y1))
                 rgba = np.ascontiguousarray(rgba[y0:y1, x0:x1, :])
                 ox = vx + int(round(x0 / scale))
                 oy = vy + int(round(y0 / scale))
@@ -653,8 +737,8 @@ class ScreenCapture:
         ignore_rects: list[tuple[int, int, int, int]] | None = None,
     ) -> dict[str, Any]:
         """Compute changed pixel percentage and logical screen-space bounding box in ~1.5 ms."""
-        sc_before = before.scale if before.scale > 0 else 1.0
-        sc_after = after.scale if after.scale > 0 else 1.0
+        sc_before = before.scale if (math.isfinite(before.scale) and before.scale > 0) else 1.0
+        sc_after = after.scale if (math.isfinite(after.scale) and after.scale > 0) else 1.0
         if (
             before.width != after.width
             or before.height != after.height
@@ -667,6 +751,8 @@ class ScreenCapture:
                 "changed_pct": 100.0,
                 "changed_bbox": [after.origin_x, after.origin_y, after.logical_width, after.logical_height],
             }
+        if after.width <= 0 or after.height <= 0 or after.rgba.size == 0:
+            return {"changed_pct": 0.0, "changed_bbox": None}
         step = max(1, min(after.width, after.height) // 180)
         a = before.rgba[::step, ::step, :3].astype(np.int16)
         b = after.rgba[::step, ::step, :3].astype(np.int16)
@@ -677,13 +763,9 @@ class ScreenCapture:
         if changed == 0:
             return {"changed_pct": 0.0, "changed_bbox": None}
         ys, xs = np.nonzero(diff)
-        x0 = after.origin_x + int(round((int(xs.min()) * step) / sc_after))
-        y0 = after.origin_y + int(round((int(ys.min()) * step) / sc_after))
-        x1 = after.origin_x + int(round(min(after.width, int(xs.max() + 1) * step) / sc_after))
-        y1 = after.origin_y + int(round(min(after.height, int(ys.max() + 1) * step) / sc_after))
         return {
             "changed_pct": round(100.0 * changed / max(1, total), 2),
-            "changed_bbox": [x0, y0, max(1, x1 - x0), max(1, y1 - y0)],
+            "changed_bbox": _diff_bbox_logical(ys, xs, after, step),
         }
 
     def diff_from_last(
@@ -692,7 +774,7 @@ class ScreenCapture:
         *,
         ignore_rects: list[tuple[int, int, int, int]] | None = None,
     ) -> dict[str, Any] | None:
-        sc = frame.scale if frame.scale > 0 else 1.0
+        sc = frame.scale if (math.isfinite(frame.scale) and frame.scale > 0) else 1.0
         rect = (frame.origin_x, frame.origin_y, frame.width, frame.height, round(sc, 4))
         thumb = self._thumbnail(frame)
         res = None
@@ -704,13 +786,8 @@ class ScreenCapture:
             pct = round(100.0 * changed / max(1, diff.size), 2)
             bbox = None
             if changed > 0:
-                sc = frame.scale if frame.scale > 0 else 1.0
                 ys, xs = np.nonzero(diff)
-                x0 = frame.origin_x + int(round((int(xs.min()) * step) / sc))
-                y0 = frame.origin_y + int(round((int(ys.min()) * step) / sc))
-                x1 = frame.origin_x + int(round(min(frame.width, int(xs.max() + 1) * step) / sc))
-                y1 = frame.origin_y + int(round(min(frame.height, int(ys.max() + 1) * step) / sc))
-                bbox = [x0, y0, max(1, x1 - x0), max(1, y1 - y0)]
+                bbox = _diff_bbox_logical(ys, xs, frame, step)
             res = {"changed_pct": pct, "changed_bbox": bbox}
         self._last_thumb = thumb
         self._last_frame_rect = rect

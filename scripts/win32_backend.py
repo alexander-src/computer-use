@@ -34,7 +34,7 @@ from typing import Any, Callable
 
 import numpy as np
 
-from capture import Frame, TurboJpegEncoder, _apply_ignore_rects
+from capture import Frame, TurboJpegEncoder, _apply_ignore_rects, _diff_bbox_logical, crop_frame_logical
 
 # ---------------------------------------------------------------------------
 # Pure-Python Windows keycode, coordinate, & bitmap-font helpers (testable on any OS)
@@ -1243,8 +1243,8 @@ class WinScreenCapture:
         return frame.rgba[::step, ::step, :3].astype(np.int16, copy=False)
 
     def diff_frames(self, before: Frame, after: Frame, *, ignore_rects: list[tuple[int, int, int, int]] | None = None) -> dict[str, Any]:
-        sc_before = before.scale if before.scale > 0 else 1.0
-        sc_after = after.scale if after.scale > 0 else 1.0
+        sc_before = before.scale if (math.isfinite(before.scale) and before.scale > 0) else 1.0
+        sc_after = after.scale if (math.isfinite(after.scale) and after.scale > 0) else 1.0
         if (
             before.width != after.width
             or before.height != after.height
@@ -1254,6 +1254,8 @@ class WinScreenCapture:
             or abs(sc_before - sc_after) > 1e-3
         ):
             return {"changed_pct": 100.0, "changed_bbox": [after.origin_x, after.origin_y, after.logical_width, after.logical_height]}
+        if after.width <= 0 or after.height <= 0 or after.rgba.size == 0:
+            return {"changed_pct": 0.0, "changed_bbox": None}
         step = max(1, min(after.width, after.height) // 180)
         a = before.rgba[::step, ::step, :3].astype(np.int16)
         b = after.rgba[::step, ::step, :3].astype(np.int16)
@@ -1263,14 +1265,10 @@ class WinScreenCapture:
         if changed == 0:
             return {"changed_pct": 0.0, "changed_bbox": None}
         ys, xs = np.nonzero(diff)
-        x0 = after.origin_x + int(round((int(xs.min()) * step) / sc_after))
-        y0 = after.origin_y + int(round((int(ys.min()) * step) / sc_after))
-        x1 = after.origin_x + int(round(min(after.width, int(xs.max() + 1) * step) / sc_after))
-        y1 = after.origin_y + int(round(min(after.height, int(ys.max() + 1) * step) / sc_after))
-        return {"changed_pct": round(100.0 * changed / max(1, diff.size), 2), "changed_bbox": [x0, y0, max(1, x1 - x0), max(1, y1 - y0)]}
+        return {"changed_pct": round(100.0 * changed / max(1, diff.size), 2), "changed_bbox": _diff_bbox_logical(ys, xs, after, step)}
 
     def diff_from_last(self, frame: Frame, *, ignore_rects: list[tuple[int, int, int, int]] | None = None) -> dict[str, Any] | None:
-        sc = frame.scale if frame.scale > 0 else 1.0
+        sc = frame.scale if (math.isfinite(frame.scale) and frame.scale > 0) else 1.0
         rect = (frame.origin_x, frame.origin_y, frame.width, frame.height, round(sc, 4))
         thumb = self._thumbnail(frame)
         res = None
@@ -1282,13 +1280,8 @@ class WinScreenCapture:
             pct = round(100.0 * changed / max(1, diff.size), 2)
             bbox = None
             if changed > 0:
-                sc = frame.scale if frame.scale > 0 else 1.0
                 ys, xs = np.nonzero(diff)
-                x0 = frame.origin_x + int(round((int(xs.min()) * step) / sc))
-                y0 = frame.origin_y + int(round((int(ys.min()) * step) / sc))
-                x1 = frame.origin_x + int(round(min(frame.width, int(xs.max() + 1) * step) / sc))
-                y1 = frame.origin_y + int(round(min(frame.height, int(ys.max() + 1) * step) / sc))
-                bbox = [x0, y0, max(1, x1 - x0), max(1, y1 - y0)]
+                bbox = _diff_bbox_logical(ys, xs, frame, step)
             res = {"changed_pct": pct, "changed_bbox": bbox}
         self._last_thumb = thumb
         self._last_frame_rect = rect
@@ -2034,27 +2027,7 @@ class WinBackgroundSession:
         hwnd = self._require_hwnd()
         frame = self._cap.capture_window_bg(hwnd)
         if area is not None:
-            sc = frame.scale if frame.scale > 0 else 1.0
-            ax, ay, aw, ah = int(area[0]), int(area[1]), max(1, int(area[2])), max(1, int(area[3]))
-            raw_x0 = math.floor((ax - frame.origin_x) * sc)
-            raw_y0 = math.floor((ay - frame.origin_y) * sc)
-            raw_x1 = math.ceil((ax + aw - frame.origin_x) * sc)
-            raw_y1 = math.ceil((ay + ah - frame.origin_y) * sc)
-            x0 = max(0, min(frame.width - 1, raw_x0))
-            y0 = max(0, min(frame.height - 1, raw_y0))
-            x1 = max(x0 + 1, min(frame.width, raw_x1))
-            y1 = max(y0 + 1, min(frame.height, raw_y1))
-            sub = np.ascontiguousarray(frame.rgba[y0:y1, x0:x1, :])
-            return Frame(
-                rgba=sub,
-                origin_x=frame.origin_x + int(round(x0 / sc)),
-                origin_y=frame.origin_y + int(round(y0 / sc)),
-                width=x1 - x0,
-                height=y1 - y0,
-                scale=frame.scale,
-                backend=frame.backend,
-                capture_ms=frame.capture_ms,
-            )
+            return crop_frame_logical(frame, (int(area[0]), int(area[1]), int(area[2]), int(area[3])), pad=0)
         return frame
 
     def move(self, x: int, y: int) -> tuple[int, int]:

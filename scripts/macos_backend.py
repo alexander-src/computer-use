@@ -46,7 +46,7 @@ from typing import Any, Callable
 
 import numpy as np
 
-from capture import Frame, TurboJpegEncoder, _apply_ignore_rects
+from capture import Frame, TurboJpegEncoder, _apply_ignore_rects, _diff_bbox_logical, crop_frame_logical
 from win32_backend import _register_weak_atexit, blit_pill_digits_bgra
 
 # ---------------------------------------------------------------------------
@@ -1928,7 +1928,9 @@ class MacScreenCapture:
                 pass
 
         if scope == "area" and area is not None:
-            ox, oy, rw, rh = int(area[0]), int(area[1]), max(1, int(area[2])), max(1, int(area[3]))
+            ox, oy, rw, rh = int(area[0]), int(area[1]), int(area[2]), int(area[3])
+            if rw <= 0 or rh <= 0:
+                raise ValueError(f"Capture area width and height must be positive, got {rw}x{rh}")
         elif scope in ("active", "window") and active_rect is not None:
             ox, oy, rw, rh = int(active_rect[0]), int(active_rect[1]), max(1, int(active_rect[2])), max(1, int(active_rect[3]))
         else:
@@ -1936,10 +1938,12 @@ class MacScreenCapture:
 
         # Clamp sub-rects to virtual bounds so screencapture/CG never clip and skew scale
         if scope in ("area", "active", "window"):
-            cx0 = max(vx, min(vx + vw - 1, ox))
-            cy0 = max(vy, min(vy + vh - 1, oy))
-            cx1 = max(cx0 + 1, min(vx + vw, ox + rw))
-            cy1 = max(cy0 + 1, min(vy + vh, oy + rh))
+            if (ox + rw) <= vx or (oy + rh) <= vy or ox >= (vx + vw) or oy >= (vy + vh):
+                raise ValueError(f"Capture area {(ox, oy, rw, rh)} does not intersect virtual screen bounds {(vx, vy, vw, vh)}")
+            cx0 = max(vx, ox)
+            cy0 = max(vy, oy)
+            cx1 = min(vx + vw, max(cx0 + 1, ox + rw))
+            cy1 = min(vy + vh, max(cy0 + 1, oy + rh))
             ox, oy, rw, rh = cx0, cy0, cx1 - cx0, cy1 - cy0
 
         rgba: np.ndarray | None = None
@@ -2023,8 +2027,8 @@ class MacScreenCapture:
         *,
         ignore_rects: list[tuple[int, int, int, int]] | None = None,
     ) -> dict[str, Any]:
-        sc_before = before.scale if before.scale > 0 else 1.0
-        sc_after = after.scale if after.scale > 0 else 1.0
+        sc_before = before.scale if (math.isfinite(before.scale) and before.scale > 0) else 1.0
+        sc_after = after.scale if (math.isfinite(after.scale) and after.scale > 0) else 1.0
         if (
             before.width != after.width
             or before.height != after.height
@@ -2034,6 +2038,8 @@ class MacScreenCapture:
             or abs(sc_before - sc_after) > 1e-3
         ):
             return {"changed_pct": 100.0, "changed_bbox": [after.origin_x, after.origin_y, after.logical_width, after.logical_height]}
+        if after.width <= 0 or after.height <= 0 or after.rgba.size == 0:
+            return {"changed_pct": 0.0, "changed_bbox": None}
         step = max(1, after.width // 320)
         a = before.rgba[::step, ::step, :3].astype(np.int16)
         b = after.rgba[::step, ::step, :3].astype(np.int16)
@@ -2044,11 +2050,7 @@ class MacScreenCapture:
         if changed == 0:
             return {"changed_pct": 0.0, "changed_bbox": None}
         ys, xs = np.nonzero(diff)
-        bx = after.origin_x + int(round((int(xs.min()) * step) / sc_after))
-        by = after.origin_y + int(round((int(ys.min()) * step) / sc_after))
-        x1 = after.origin_x + int(round(min(after.width, (int(xs.max()) + 1) * step) / sc_after))
-        y1 = after.origin_y + int(round(min(after.height, (int(ys.max()) + 1) * step) / sc_after))
-        return {"changed_pct": pct, "changed_bbox": [bx, by, max(1, x1 - bx), max(1, y1 - by)]}
+        return {"changed_pct": pct, "changed_bbox": _diff_bbox_logical(ys, xs, after, step)}
 
     def diff_from_last(
         self,
@@ -2057,7 +2059,7 @@ class MacScreenCapture:
         ignore_rects: list[tuple[int, int, int, int]] | None = None,
     ) -> dict[str, Any] | None:
         thumb = self._thumbnail(frame)
-        sc = frame.scale if frame.scale > 0 else 1.0
+        sc = frame.scale if (math.isfinite(frame.scale) and frame.scale > 0) else 1.0
         frect = (frame.origin_x, frame.origin_y, frame.width, frame.height, round(sc, 4))
         prev = self._last_thumb
         prev_rect = self._last_frame_rect
@@ -2073,11 +2075,7 @@ class MacScreenCapture:
         if changed == 0:
             return {"changed_pct": 0.0, "changed_bbox": None}
         ys, xs = np.nonzero(diff)
-        bx = frame.origin_x + int(round((int(xs.min()) * step) / sc))
-        by = frame.origin_y + int(round((int(ys.min()) * step) / sc))
-        x1 = frame.origin_x + int(round(min(frame.width, (int(xs.max()) + 1) * step) / sc))
-        y1 = frame.origin_y + int(round(min(frame.height, (int(ys.max()) + 1) * step) / sc))
-        return {"changed_pct": pct, "changed_bbox": [bx, by, max(1, x1 - bx), max(1, y1 - by)]}
+        return {"changed_pct": pct, "changed_bbox": _diff_bbox_logical(ys, xs, frame, step)}
 
     def wait_until_settled(
         self,
@@ -2803,23 +2801,7 @@ class MacBackgroundSession:
         rect = self.window_rect()
         frame = self._capture.capture_window_bg(wid, expected_rect=rect)
         if area is not None:
-            sc = frame.scale if frame.scale > 0 else 1.0
-            ax, ay, aw, ah = area
-            x0 = max(0, min(frame.width - 1, int(round((ax - frame.origin_x) * sc))))
-            y0 = max(0, min(frame.height - 1, int(round((ay - frame.origin_y) * sc))))
-            x1 = max(x0 + 1, min(frame.width, int(round((ax + aw - frame.origin_x) * sc))))
-            y1 = max(y0 + 1, min(frame.height, int(round((ay + ah - frame.origin_y) * sc))))
-            sub = frame.rgba[y0:y1, x0:x1, :].copy()
-            return Frame(
-                rgba=sub,
-                origin_x=frame.origin_x + int(round(x0 / sc)),
-                origin_y=frame.origin_y + int(round(y0 / sc)),
-                width=x1 - x0,
-                height=y1 - y0,
-                scale=frame.scale,
-                backend=frame.backend,
-                capture_ms=frame.capture_ms,
-            )
+            return crop_frame_logical(frame, (int(area[0]), int(area[1]), int(area[2]), int(area[3])), pad=0)
         return frame
 
     def _tag_bg_mouse(self, ev: int | None, wid: int) -> None:
