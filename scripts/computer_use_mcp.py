@@ -49,7 +49,7 @@ from cursor_overlay import CursorOverlay
 from fast_ocr import FastOCR, format_ocr_compact
 
 SERVER_NAME = "computer-use"
-SERVER_VERSION = "2.7.0"
+SERVER_VERSION = "2.8.0"
 PROTOCOL_VERSION = "2024-11-05"
 
 _LINUX_SHIFT_V_TERMINALS = (
@@ -2668,36 +2668,78 @@ class MCPServer:
 # ---------------------------------------------------------------------------
 
 
-def run_selftest(server: MCPServer) -> int:
+def run_selftest(server: MCPServer, *, as_json: bool = False) -> int:
     failures: list[str] = []
+    checks: list[dict[str, Any]] = []
+    backends: dict[str, Any] = {}
 
     def check(label: str, cond: bool, detail: str = "") -> None:
-        tag = "PASS" if cond else "FAIL"
-        print(f"  [{tag}] {label}" + (f": {detail}" if detail else ""))
+        status = "pass" if cond else "fail"
+        checks.append({"name": label, "status": status, "ok": bool(cond), "detail": detail})
+        if not as_json:
+            tag = "PASS" if cond else "FAIL"
+            print(f"  [{tag}] {label}" + (f": {detail}" if detail else ""))
         if not cond:
             failures.append(label)
 
-    print(f"Running {SERVER_NAME} v{SERVER_VERSION} non-destructive selftest ({sys.platform})...")
-    r_init = server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": PROTOCOL_VERSION}})
-    check("MCP initialize", bool(r_init and r_init["result"]["serverInfo"]["name"] == SERVER_NAME))
+    def skip(label: str, detail: str = "") -> None:
+        checks.append({"name": label, "status": "skip", "ok": True, "detail": detail})
+        if not as_json:
+            print(f"  [SKIP] {label}" + (f": {detail}" if detail else ""))
 
-    r_list = server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    if not as_json:
+        print(f"Running {SERVER_NAME} v{SERVER_VERSION} non-destructive selftest ({sys.platform})...")
+
+    r_init = server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": PROTOCOL_VERSION}})
+    srv_info = (r_init or {}).get("result", {}).get("serverInfo", {})
+    check(
+        "MCP initialize",
+        bool(srv_info.get("name") == SERVER_NAME and srv_info.get("version") == SERVER_VERSION),
+        f"{srv_info.get('name')} {srv_info.get('version')}",
+    )
+
+    r_ping = server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "ping"})
+    check("MCP ping", bool(r_ping and r_ping.get("result") == {}))
+
+    r_list = server.handle_request({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
     tools = (r_list or {}).get("result", {}).get("tools", [])
     check("MCP tools/list", len(tools) == 7, f"{len(tools)} tools")
 
-    r_stat = server.handle_request({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "desktop_status", "arguments": {}}})
-    st_json = json.loads(r_stat["result"]["content"][0]["text"])
-    check("desktop_status", not r_stat["result"]["isError"], json.dumps(st_json["backends"]))
+    r_stat = server.handle_request({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "desktop_status", "arguments": {}}})
+    st_ok = not r_stat["result"]["isError"]
+    if st_ok:
+        st_json = json.loads(r_stat["result"]["content"][0]["text"])
+        backends = st_json.get("backends", {})
+        check("desktop_status", True, json.dumps(backends))
+    else:
+        check("desktop_status", False, r_stat["result"]["content"][0]["text"])
 
-    r_win = server.handle_request({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "desktop_windows", "arguments": {"action": "list"}}})
+    r_bg = server.handle_request({
+        "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+        "params": {"name": "desktop_background", "arguments": {"action": "status"}},
+    })
+    bg_ok = not r_bg["result"]["isError"]
+    bg_detail = ""
+    if bg_ok:
+        bg_json = json.loads(r_bg["result"]["content"][0]["text"])
+        bg_ok = isinstance(bg_json, dict) and "active" in bg_json and "backend" in bg_json
+        bg_detail = f"backend={bg_json.get('backend')} active={bg_json.get('active')}"
+    else:
+        bg_detail = r_bg["result"]["content"][0]["text"]
+    check("desktop_background(status)", bg_ok, bg_detail)
+
+    r_win = server.handle_request({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "desktop_windows", "arguments": {"action": "list"}}})
     check("desktop_windows(list)", not r_win["result"]["isError"], r_win["result"]["content"][0]["text"].splitlines()[0])
 
     if server.engine.clipboard.backend != "unavailable":
-        r_clip = server.handle_request({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "desktop_clipboard", "arguments": {"action": "get"}}})
+        r_clip = server.handle_request({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "desktop_clipboard", "arguments": {"action": "get"}}})
         check("desktop_clipboard(get)", not r_clip["result"]["isError"], f"backend={server.engine.clipboard.backend}")
+    else:
+        skip("desktop_clipboard(get)", "backend=unavailable")
 
     if server.engine.capture.backend != "unavailable":
         run_live_ss = True
+        skip_reason = ""
         if sys.platform == "darwin":
             try:
                 from macos_backend import _MacFrameworks
@@ -2705,28 +2747,50 @@ def run_selftest(server: MCPServer) -> int:
                 run_live_ss = bool(fw.screen_recording_granted() and int(fw.cg.CGMainDisplayID()) != 0)
             except Exception:
                 run_live_ss = False
+            if not run_live_ss:
+                skip_reason = "macOS Screen Recording permission not granted or headless display"
+        elif sys.platform.startswith("linux"):
+            if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")) and not server.engine.capture.backend.startswith("kwin-screenshot2"):
+                run_live_ss = False
+                skip_reason = "headless Linux session (no DISPLAY or WAYLAND_DISPLAY)"
         if run_live_ss:
             vx, vy, vw, vh = server.engine._virtual_bounds()
             r_ss = server.handle_request({
-                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "jsonrpc": "2.0", "id": 8, "method": "tools/call",
                 "params": {"name": "desktop_screenshot", "arguments": {"scope": "area", "area": [vx, vy, min(400, vw), min(300, vh)], "grid": True}},
             })
             ok_ss = (not r_ss["result"]["isError"]) and len(r_ss["result"]["content"]) == 2 and r_ss["result"]["content"][1]["type"] == "image"
             check("desktop_screenshot(area+grid)", ok_ss, r_ss["result"]["content"][0]["text"])
         else:
             import numpy as np
-            print("  [SKIP] desktop_screenshot(live): macOS Screen Recording permission not granted or headless display")
+            skip("desktop_screenshot(live)", skip_reason)
             syn = Frame(rgba=np.full((120, 200, 4), 120, dtype=np.uint8), origin_x=0, origin_y=0, width=200, height=120, scale=1.0, backend="synthetic", capture_ms=0.1)
             enc = server.engine.capture.encode(syn, max_width=160, fmt="jpeg", quality=75, grid=True)
             check("desktop_screenshot(synthetic encode+grid)", enc["bytes"] > 200, f"{enc['image_w']}x{enc['image_h']} {enc['bytes']} B")
+    else:
+        skip("desktop_screenshot(live)", "capture backend unavailable")
 
     r_obs = server.handle_request({
-        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+        "jsonrpc": "2.0", "id": 9, "method": "tools/call",
         "params": {"name": "desktop_observe", "arguments": {"mode": "hybrid", "screenshot": False}},
     })
     check("desktop_observe(hybrid)", not r_obs["result"]["isError"], r_obs["result"]["content"][0]["text"].splitlines()[0])
 
-    print(f"Selftest result: {'ALL PASSED' if not failures else f'{len(failures)} FAILED: {failures}'}")
+    if as_json:
+        report = {
+            "server": SERVER_NAME,
+            "version": SERVER_VERSION,
+            "platform": sys.platform,
+            "ok": len(failures) == 0,
+            "passed": sum(1 for c in checks if c["status"] == "pass"),
+            "failed": len(failures),
+            "skipped": sum(1 for c in checks if c["status"] == "skip"),
+            "checks": checks,
+            "backends": backends,
+        }
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"Selftest result: {'ALL PASSED' if not failures else f'{len(failures)} FAILED: {failures}'}")
     return 0 if not failures else 1
 
 
@@ -2795,12 +2859,20 @@ def run_demo_cursor(server: MCPServer) -> int:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Antigravity Linux, Windows, & macOS Computer Use MCP server")
+    parser = argparse.ArgumentParser(
+        prog="computer-use-mcp",
+        description="Linux, Windows, and macOS Computer Use MCP server",
+    )
+    parser.add_argument("-V", "--version", action="version", version=f"{SERVER_NAME} {SERVER_VERSION}")
     parser.add_argument("--selftest", action="store_true", help="Run non-destructive protocol and backend checks")
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON output for --selftest")
     parser.add_argument("--bench", action="store_true", help="Run non-destructive latency benchmarks")
     parser.add_argument("--demo-cursor", action="store_true", help="Preview the smooth custom AI cursor and click ripples (no real clicks)")
     parser.add_argument("--runs", type=int, default=5, help="Iterations per benchmark")
     args = parser.parse_args()
+
+    if args.json and not args.selftest:
+        parser.error("--json requires --selftest")
 
     if args.selftest or args.bench or args.demo_cursor:
         # Prevent Windows cp1252 UnicodeEncodeError when printing non-ASCII window titles
@@ -2813,7 +2885,7 @@ def main() -> None:
         rc = 0
         try:
             if args.selftest:
-                rc |= run_selftest(server)
+                rc |= run_selftest(server, as_json=args.json)
             if args.bench:
                 rc |= run_bench(server, runs=max(1, args.runs))
             if args.demo_cursor:

@@ -346,8 +346,8 @@ class ScreenCapture:
                 return "maim"
             if shutil.which("scrot"):
                 return "scrot"
-        if shutil.which("spectacle"):
-            return "spectacle"
+            if shutil.which("spectacle"):
+                return "spectacle"
         return "unavailable"
 
     def _try_kwin(self):

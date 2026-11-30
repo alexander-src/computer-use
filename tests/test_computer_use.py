@@ -1804,6 +1804,93 @@ class TestMCPProtocolAndSchemas(unittest.TestCase):
             self.assertEqual([p.name for p in Path(td).iterdir()], [Path(dst).name])
 
 
+class TestCLIAndSelftest(unittest.TestCase):
+    def test_cli_version_help_and_json_flag_validation(self):
+        script = str(SCRIPTS / "computer_use_mcp.py")
+        expected_ver = f"{mcp.SERVER_NAME} {mcp.SERVER_VERSION}"
+
+        for flag in ("--version", "-V"):
+            r = subprocess.run([sys.executable, script, flag], capture_output=True, text=True, timeout=15)
+            self.assertEqual(r.returncode, 0, msg=r.stderr)
+            self.assertEqual(r.stdout.strip(), expected_ver)
+
+        r_help = subprocess.run([sys.executable, script, "--help"], capture_output=True, text=True, timeout=15)
+        self.assertEqual(r_help.returncode, 0, msg=r_help.stderr)
+        for token in ("--version", "--selftest", "--json", "--bench"):
+            self.assertIn(token, r_help.stdout)
+
+        r_bad = subprocess.run([sys.executable, script, "--json"], capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(r_bad.returncode, 0)
+        self.assertIn("--json requires --selftest", r_bad.stderr)
+
+    def test_run_selftest_json_includes_ping_background_and_skips(self):
+        class _LargeMockCapture(MockEncodeCapture):
+            def encode(self, frame, *, max_width=1280, fmt="jpeg", quality=75, annotations=None, grid=False, cursor=None):
+                res = super().encode(
+                    frame, max_width=max_width, fmt=fmt, quality=quality,
+                    annotations=annotations, grid=grid, cursor=cursor,
+                )
+                raw = b"\xff\xd8\xff\xe0" + (b"X" * 256) + b"\xff\xd9"
+                res["data_b64"] = base64.b64encode(raw).decode("ascii")
+                res["bytes"] = len(raw)
+                return res
+
+        wm = FakeWindowManager()
+        cap = _LargeMockCapture()
+        ax = FakeA11y()
+        clip = FakeClipboard("clip-val")
+        bg = FakeBackground()
+        eng = mcp.DesktopEngine(
+            bus=False, windows=wm, capture=cap, a11y=ax, clipboard=clip,
+            input_driver=FakeInputDriver(), ocr=FakeOCR(), overlay=FakeOverlay(), background=bg,
+        )
+        srv = mcp.MCPServer(engine=eng)
+
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"DISPLAY": ":0"}), mock.patch("sys.stdout", buf):
+            rc = mcp.run_selftest(srv, as_json=True)
+        self.assertEqual(rc, 0)
+        report = json.loads(buf.getvalue())
+        self.assertEqual(report["server"], mcp.SERVER_NAME)
+        self.assertEqual(report["version"], mcp.SERVER_VERSION)
+        self.assertEqual(report["platform"], sys.platform)
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["failed"], 0)
+        by_name = {c["name"]: c for c in report["checks"]}
+        for required in (
+            "MCP initialize",
+            "MCP ping",
+            "MCP tools/list",
+            "desktop_status",
+            "desktop_background(status)",
+            "desktop_windows(list)",
+            "desktop_clipboard(get)",
+            "desktop_observe(hybrid)",
+        ):
+            self.assertIn(required, by_name)
+            self.assertTrue(by_name[required]["ok"], msg=by_name[required])
+        self.assertEqual(by_name["MCP initialize"]["detail"], f"{mcp.SERVER_NAME} {mcp.SERVER_VERSION}")
+
+        # Headless / unavailable clipboard & capture produce clean skip entries and rc=0
+        clip_unavail = mock.MagicMock(backend="unavailable")
+        cap_unavail = mock.MagicMock(backend="unavailable")
+        eng2 = mcp.DesktopEngine(
+            bus=False, windows=wm, capture=cap_unavail, a11y=ax, clipboard=clip_unavail,
+            input_driver=FakeInputDriver(), ocr=FakeOCR(), overlay=FakeOverlay(), background=bg,
+        )
+        srv2 = mcp.MCPServer(engine=eng2)
+        buf2 = io.StringIO()
+        with mock.patch("sys.stdout", buf2):
+            rc2 = mcp.run_selftest(srv2, as_json=True)
+        self.assertEqual(rc2, 0)
+        rep2 = json.loads(buf2.getvalue())
+        self.assertTrue(rep2["ok"])
+        self.assertEqual(rep2["skipped"], 2)
+        by_name2 = {c["name"]: c for c in rep2["checks"]}
+        self.assertEqual(by_name2["desktop_clipboard(get)"]["status"], "skip")
+        self.assertEqual(by_name2["desktop_screenshot(live)"]["status"], "skip")
+
+
 @unittest.skipUnless(sys.platform in ("win32", "darwin") or os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"), "Requires live desktop")
 class TestLiveSelftest(unittest.TestCase):
     def test_live_selftest_passes(self):
@@ -1817,6 +1904,23 @@ class TestLiveSelftest(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 0, msg=r.stdout + "\n" + r.stderr)
         self.assertIn("ALL PASSED", r.stdout)
+
+    def test_live_selftest_json_passes(self):
+        r = subprocess.run(
+            [sys.executable, str(SCRIPTS / "computer_use_mcp.py"), "--selftest", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=25,
+        )
+        self.assertEqual(r.returncode, 0, msg=r.stdout + "\n" + r.stderr)
+        rep = json.loads(r.stdout)
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["version"], mcp.SERVER_VERSION)
+        by_name = {c["name"]: c for c in rep["checks"]}
+        self.assertTrue(by_name["MCP ping"]["ok"])
+        self.assertTrue(by_name["desktop_background(status)"]["ok"])
 
 
 if __name__ == "__main__":
