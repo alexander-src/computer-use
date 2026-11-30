@@ -47,7 +47,9 @@ from typing import Any, Callable
 import numpy as np
 
 from capture import Frame, TurboJpegEncoder, _apply_ignore_rects, _diff_bbox_logical, crop_frame_logical
+from clipboard import validate_clipboard_text
 from win32_backend import _register_weak_atexit, blit_pill_digits_bgra
+from windows import match_window
 
 # ---------------------------------------------------------------------------
 # Pure-Python macOS keycodes, modifier masks, & helpers (testable on any OS)
@@ -1061,24 +1063,7 @@ class MacWindowManager:
         app_q: str,
         title_q: str,
     ) -> dict[str, Any] | None:
-        matches: list[tuple[int, dict[str, Any]]] = []
-        for w in windows:
-            w_app = (w.get("app") or "").lower()
-            w_title = (w.get("title") or "").lower()
-            if app_q and app_q not in w_app:
-                continue
-            if title_q and title_q not in w_title:
-                continue
-            score = 0
-            if app_q and w_app == app_q:
-                score += 2
-            if title_q and w_title == title_q:
-                score += 2
-            matches.append((score, w))
-        if not matches:
-            return None
-        matches.sort(key=lambda item: item[0], reverse=True)
-        return matches[0][1]
+        return match_window(windows, app=app_q or None, title=title_q or None)
 
     def find_window(
         self,
@@ -1088,27 +1073,29 @@ class MacWindowManager:
         title: str | None = None,
         include_offscreen: bool = False,
     ) -> dict[str, Any] | None:
-        if window_id is not None and str(window_id) != "":
-            wid_str = str(window_id)
+        if window_id is not None:
+            wid_str = str(window_id).strip()
+            if not wid_str:
+                return None
             try:
                 exact = self.window_info_by_id(int(wid_str))
                 if exact is not None and (include_offscreen or exact.get("on_screen", True)):
                     return exact
             except Exception:
                 pass
-            st = self.state()
-            for w in st["windows"]:
-                if str(w["id"]) == wid_str:
-                    return w
-            return None
+            return match_window(self.state()["windows"], window_id=wid_str)
 
+        if app is not None and (not isinstance(app, str) or not app.strip()):
+            return None
+        if title is not None and (not isinstance(title, str) or not title.strip()):
+            return None
         app_q = app.strip().lower() if app else ""
         title_q = title.strip().lower() if title else ""
         if not app_q and not title_q:
             return None
 
         st = self.state()
-        matched = self._rank_window_matches(st["windows"], app_q=app_q, title_q=title_q)
+        matched = match_window(st["windows"], app=app, title=title)
         if matched is not None:
             return matched
 
@@ -1141,7 +1128,7 @@ class MacWindowManager:
                         })
                 finally:
                     fw.cf.CFRelease(arr)
-                return self._rank_window_matches(candidates, app_q=app_q, title_q=title_q)
+                return match_window(candidates, app=app, title=title)
         return None
 
     def _ax_find_window(self, pid: int, target_title: str, target_rect: tuple[int, int, int, int]) -> int | None:
@@ -1733,6 +1720,7 @@ class MacClipboard:
         return r.stdout.decode("utf-8", errors="replace")
 
     def set_text(self, text: str) -> None:
+        validate_clipboard_text(text)
         subprocess.run(
             ["pbcopy"],
             input=text.encode("utf-8"),

@@ -36,6 +36,114 @@ def _parse_kscreen_doctor_bounds(stdout: str) -> tuple[int, int, int, int] | Non
     return None
 
 
+def _field_match_score(value: str, query: str) -> int:
+    """Score case-insensitive field match quality: 0=none, 1=substring, 2=word-boundary, 3=prefix, 4=exact."""
+    if not query or not value:
+        return 0
+    if value == query:
+        return 4
+    if value.startswith(query):
+        return 3
+    idx = value.find(query)
+    if idx < 0:
+        return 0
+    qlen = len(query)
+    vlen = len(value)
+    pos = idx
+    while pos >= 0:
+        left_ok = (pos == 0) or (not value[pos - 1].isalnum())
+        right_end = pos + qlen
+        right_ok = (right_end >= vlen) or (not value[right_end].isalnum())
+        if left_ok and right_ok:
+            return 2
+        pos = value.find(query, pos + 1)
+    return 1
+
+
+def match_window(
+    windows: list[dict[str, Any]],
+    *,
+    window_id: str | int | None = None,
+    app: str | None = None,
+    title: str | None = None,
+    allow_id_substring: bool = False,
+) -> dict[str, Any] | None:
+    """Deterministically match and rank a window across Linux, Windows, and macOS.
+
+    Precedence:
+    1. Exact `window_id` match wins immediately (missing ID returns None; never falls through).
+    2. Case-insensitive `app` and/or `title` intersection (both must match if both are supplied),
+       ranked by exact (4) > prefix (3) > word-boundary (2) > substring (1).
+    3. Tie-breakers: non-minimized on-screen window with positive area (w > 0 and h > 0),
+       then active/focused window, then larger area, then deterministic original order.
+    """
+    if not windows:
+        return None
+
+    if window_id is not None:
+        wid = str(window_id).strip()
+        if not wid:
+            return None
+        for w in windows:
+            if str(w.get("id", "")) == wid:
+                return w
+        if allow_id_substring:
+            for w in windows:
+                if wid in str(w.get("id", "")):
+                    return w
+        return None
+
+    if app is not None and (not isinstance(app, str) or not app.strip()):
+        return None
+    if title is not None and (not isinstance(title, str) or not title.strip()):
+        return None
+
+    app_q = app.strip().lower() if app else ""
+    title_q = title.strip().lower() if title else ""
+    if not app_q and not title_q:
+        return None
+
+    best_key: tuple[int, int, int, int, int] | None = None
+    best_win: dict[str, Any] | None = None
+    for idx, w in enumerate(windows):
+        w_app = str(w.get("app") or "").lower()
+        w_title = str(w.get("title") or "").lower()
+
+        app_score = 0
+        if app_q:
+            app_score = _field_match_score(w_app, app_q)
+            if app_score == 0:
+                continue
+
+        title_score = 0
+        if title_q:
+            title_score = _field_match_score(w_title, title_q)
+            if title_score == 0:
+                continue
+
+        minimized = bool(w.get("minimized", False))
+        on_screen = bool(w.get("on_screen", True))
+        if "w" in w and "h" in w:
+            try:
+                ww = int(w.get("w") or 0)
+                wh = int(w.get("h") or 0)
+            except (TypeError, ValueError):
+                ww, wh = 0, 0
+            pos_area = ww > 0 and wh > 0
+            area = (ww * wh) if pos_area else 0
+        else:
+            pos_area = True
+            area = 0
+        visible_ok = 1 if ((not minimized) and on_screen and pos_area) else 0
+        is_active = 1 if bool(w.get("active", False)) else 0
+
+        key = (app_score + title_score, visible_ok, is_active, area, -idx)
+        if best_key is None or key > best_key:
+            best_key = key
+            best_win = w
+    return best_win
+
+
 class WindowManager:
     """List, focus, move/resize, minimize, maximize, close, and launch desktop windows."""
 
@@ -458,40 +566,13 @@ class WindowManager:
         title: str | None = None,
     ) -> dict[str, Any] | None:
         st = self.state()
-        wins = st["windows"]
-        if window_id is not None and str(window_id) != "":
-            wid = str(window_id)
-            for w in wins:
-                if str(w["id"]) == wid:
-                    return w
-            for w in wins:
-                if wid in str(w["id"]):
-                    return w
-            return None
-
-        app_q = app.strip().lower() if app else ""
-        title_q = title.strip().lower() if title else ""
-        if not app_q and not title_q:
-            return None
-
-        matches: list[tuple[int, dict[str, Any]]] = []
-        for w in wins:
-            w_app = (w.get("app") or "").lower()
-            w_title = (w.get("title") or "").lower()
-            if app_q and app_q not in w_app:
-                continue
-            if title_q and title_q not in w_title:
-                continue
-            score = 0
-            if app_q and w_app == app_q:
-                score += 2
-            if title_q and w_title == title_q:
-                score += 2
-            matches.append((score, w))
-        if not matches:
-            return None
-        matches.sort(key=lambda item: item[0], reverse=True)
-        return matches[0][1]
+        return match_window(
+            st["windows"],
+            window_id=window_id,
+            app=app,
+            title=title,
+            allow_id_substring=True,
+        )
 
     def control(
         self,

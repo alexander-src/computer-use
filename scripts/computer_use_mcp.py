@@ -47,6 +47,7 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 from capture import Frame, crop_frame_logical
+from clipboard import DEFAULT_CLIPBOARD_GET_MAX_CHARS, validate_clipboard_text
 from cursor_overlay import CursorOverlay
 from fast_ocr import FastOCR, format_ocr_compact
 from uinput_driver import _split_combo_tokens
@@ -1122,6 +1123,7 @@ class DesktopEngine:
 
     def _type_with_atomic_paste(self, text: str, active_win: dict[str, Any] | None) -> str:
         """Paste text via clipboard while preserving and restoring prior non-empty text clipboard."""
+        validate_clipboard_text(text)
         with self._clip_restore_lock:
             saved_orig = self._clip_saved_orig
         if saved_orig is not None:
@@ -1131,6 +1133,11 @@ class DesktopEngine:
                 prev_clip = self.clipboard.get_text()
             except Exception:
                 prev_clip = None
+            if prev_clip:
+                try:
+                    validate_clipboard_text(prev_clip)
+                except ValueError:
+                    prev_clip = None
 
         self.clipboard.set_text(text)
         time.sleep(0.008)
@@ -1415,12 +1422,29 @@ class DesktopEngine:
         return [{"type": "text", "text": json.dumps(res, indent=2)}]
 
     def tool_clipboard(self, args: dict[str, Any]) -> list[dict[str, Any]]:
-        action = str(args.get("action") or "get").lower()
+        action = _opt_str(args.get("action"), "get").lower() or "get"
         if action == "get":
-            return [{"type": "text", "text": self.clipboard.get_text()}]
+            max_chars = _opt_int(args.get("max_chars"), DEFAULT_CLIPBOARD_GET_MAX_CHARS)
+            if max_chars <= 0:
+                raise ValueError(f"max_chars must be > 0, got {max_chars}")
+            raw = self.clipboard.get_text()
+            total_chars = len(raw)
+            if total_chars > max_chars:
+                meta = {
+                    "truncated": True,
+                    "returned_chars": max_chars,
+                    "total_chars": total_chars,
+                    "max_chars": max_chars,
+                }
+                return [
+                    {"type": "text", "text": raw[:max_chars]},
+                    {"type": "text", "text": json.dumps(meta, separators=(",", ":"))},
+                ]
+            return [{"type": "text", "text": raw}]
         if action == "set":
-            self._cancel_clip_restore()
             val = _opt_str(args.get("text"), "")
+            validate_clipboard_text(val)
+            self._cancel_clip_restore()
             self.clipboard.set_text(val)
             return [{"type": "text", "text": f"Clipboard set ({len(val)} chars) via {self.clipboard.backend}"}]
         if action == "clear":
@@ -3029,12 +3053,13 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "desktop_clipboard",
-        "description": "Read, write, or clear the system clipboard (Klipper/wl-clipboard/xclip on Linux, Win32 CF_UNICODETEXT on Windows, pbcopy/pbpaste on macOS).",
+        "description": "Read, write, or clear the system clipboard (Klipper/wl-clipboard/xclip on Linux, Win32 CF_UNICODETEXT on Windows, pbcopy/pbpaste on macOS). Rejects embedded NUL bytes and writes exceeding COMPUTER_USE_MAX_CLIPBOARD_BYTES (default 4 MiB); truncates reads beyond max_chars with metadata.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["get", "set", "clear"], "default": "get"},
                 "text": {"type": "string"},
+                "max_chars": {"type": "integer", "default": 200000},
             },
         },
     },
