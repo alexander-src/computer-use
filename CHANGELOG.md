@@ -2,6 +2,14 @@
 
 All notable changes to `computer-use` are documented here.
 
+## [2.15.0] - 2026-11-30
+
+### Waterfall `--trace-timeline` report and `--merge-traces` CLI (#36)
+
+- Added fast non-destructive CLI `--trace-timeline <trace.jsonl> [--format text|html|json] [--output PATH]` via `build_trace_timeline()`, `format_trace_timeline_text()`, `format_trace_timeline_html()`, and `run_trace_timeline()` in `scripts/trace_stats.py` without booting `MCPServer`. Renders a deterministic step-by-step execution waterfall with `OK`/`FAIL`/`SKIP`/`DENY` status counts, cumulative offsets, `% of total`, p50/p95/max latencies, and slowest-step callout. HTML output is self-contained, CSP-clean (`default-src 'none'; style-src 'unsafe-inline'`), adapts to `prefers-color-scheme` dark/light mode with CSS-only status filter pills, strictly escapes all trace strings via `html.escape()`, and preserves secret redaction.
+- Added fast non-destructive CLI `--merge-traces <t1.jsonl> <t2.jsonl> [...] [--dedupe] [--output PATH] [--json]` via `merge_trace_files()` and `run_merge_traces()`. Merges two or more JSONL trace files in chronological timestamp order with stable `(file_index, line_index)` tie-breaks, tags records with `source_trace` basename when absent, enforces secret redaction, optionally drops exact duplicate `(ts, op, step, status, elapsed_ms)` entries, and writes atomically to `--output` (aliased with `--out`) or emits JSONL to stdout.
+- Expanded the cross-platform test suite to 243 tests passing with zero warnings under `python3 -W error`.
+
 ## [2.14.0] - 2026-11-30
 
 ### Instant `assert_window` step op and `--export-steps` trace CLI (#33)
