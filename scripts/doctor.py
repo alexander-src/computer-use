@@ -12,7 +12,9 @@ import ctypes.util
 import importlib
 import importlib.util
 import json
+import ntpath
 import os
+import posixpath
 import shutil
 import sys
 from typing import Any, Callable, Mapping
@@ -160,21 +162,30 @@ def _find_tessdata(
     plugin_root: str,
 ) -> tuple[str | None, bool]:
     """Return (tessdata_dir_or_none, is_fast_dir)."""
+    path_mod = ntpath if platform_name == "win32" else posixpath
     env_dir = str(env.get("COMPUTER_USE_TESSDATA_DIR", "") or "").strip()
+    if platform_name == sys.platform:
+        cache_dir = os.path.expanduser("~/.cache/computer-use/tessdata")
+    elif platform_name == "win32":
+        home = str(env.get("USERPROFILE", "") or "").strip()
+        cache_dir = path_mod.join(home, ".cache", "computer-use", "tessdata") if home else ""
+    else:
+        home = str(env.get("HOME", "") or "").strip()
+        cache_dir = path_mod.join(home, ".cache", "computer-use", "tessdata") if home else ""
     fast_cands = [
         env_dir,
-        os.path.join(plugin_root, "assets", "tessdata"),
-        os.path.expanduser("~/.cache/computer-use/tessdata"),
+        path_mod.join(plugin_root, "assets", "tessdata"),
+        cache_dir,
     ]
     for d in fast_cands:
-        if d and is_file(os.path.join(d, "eng.traineddata")):
+        if d and is_file(path_mod.join(d, "eng.traineddata")):
             return d, True
 
     prefix = str(env.get("TESSDATA_PREFIX", "") or "").strip()
     sys_cands: list[str] = []
     if prefix:
         sys_cands.append(prefix)
-        sys_cands.append(os.path.join(prefix, "tessdata"))
+        sys_cands.append(path_mod.join(prefix, "tessdata"))
     if platform_name == "win32":
         sys_cands.append(r"C:\Program Files\Tesseract-OCR\tessdata")
     elif platform_name == "darwin":
@@ -189,7 +200,7 @@ def _find_tessdata(
             "/usr/share/tessdata",
         ])
     for d in sys_cands:
-        if d and is_file(os.path.join(d, "eng.traineddata")):
+        if d and is_file(path_mod.join(d, "eng.traineddata")):
             return d, False
     return None, False
 
@@ -199,7 +210,7 @@ def _redacted_path_tag(raw_path: str) -> str:
     norm = raw_path.strip().rstrip("/\\")
     if not norm:
         return ""
-    base = os.path.basename(norm)
+    base = norm.replace("\\", "/").rsplit("/", 1)[-1]
     return base or "<configured>"
 
 
@@ -541,7 +552,8 @@ def collect_doctor_report(
     trace_is_symlink = bool(trace_raw and _is_symlink(trace_raw))
     audit_parent_ok = True
     if audit_raw:
-        parent = os.path.dirname(audit_raw)
+        path_mod = ntpath if plat == "win32" else posixpath
+        parent = path_mod.dirname(audit_raw)
         audit_parent_ok = (not parent) or _is_dir(parent)
 
     audit_cfg: dict[str, Any] = {

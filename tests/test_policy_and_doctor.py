@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+import ntpath
 import os
 import subprocess
 import sys
@@ -614,27 +615,29 @@ class TestPolicyEngineAndMCPIntegration(unittest.TestCase):
 
 class TestHostDoctorDiagnostics(unittest.TestCase):
     def test_linux_ready_vs_headless_missing_capabilities(self) -> None:
-        # 1. Fully ready Linux Wayland+X11 host
-        ready = doctor.collect_doctor_report(
-            platform_name="linux",
-            python_version=(3, 12, 4),
-            env={
-                "WAYLAND_DISPLAY": "wayland-0",
-                "DISPLAY": ":0",
-                "XDG_CURRENT_DESKTOP": "KDE",
-                "COMPUTER_USE_TESSDATA_DIR": "/opt/tessdata",
-            },
-            find_spec=lambda name: object() if name in ("numpy", "ctypes", "PIL", "gi") else None,
-            get_module_version=lambda name: {"numpy": "2.1.0", "PIL": "10.4.0"}.get(name),
-            which=lambda cmd: {"tesseract": "/usr/bin/tesseract", "Xvfb": "/usr/bin/Xvfb", "xdotool": "/usr/bin/xdotool"}.get(cmd),
-            find_library=lambda lib: {"tesseract": "libtesseract.so.5", "atspi": "libatspi.so.0"}.get(lib),
-            path_exists=lambda p: p == "/dev/uinput",
-            is_file=lambda p: p == "/opt/tessdata/eng.traineddata",
-            is_dir=lambda p: True,
-            is_symlink=lambda p: False,
-            access=lambda p, m: p == "/dev/uinput",
-            check_gi_atspi=lambda: True,
-        )
+        # 1. Fully ready Linux Wayland+X11 host (also verify isolation with host PIL masked and ntpath simulated)
+        with mock.patch.dict(sys.modules, {"PIL": None}), mock.patch.object(doctor.os, "path", ntpath):
+            ready = doctor.collect_doctor_report(
+                platform_name="linux",
+                python_version=(3, 12, 4),
+                env={
+                    "WAYLAND_DISPLAY": "wayland-0",
+                    "DISPLAY": ":0",
+                    "XDG_CURRENT_DESKTOP": "KDE",
+                    "COMPUTER_USE_TESSDATA_DIR": "/opt/tessdata",
+                },
+                find_spec=lambda name: object() if name in ("numpy", "ctypes", "PIL", "gi") else None,
+                get_module_version=lambda name: {"numpy": "2.1.0", "PIL": "10.4.0"}.get(name),
+                which=lambda cmd: {"tesseract": "/usr/bin/tesseract", "Xvfb": "/usr/bin/Xvfb", "xdotool": "/usr/bin/xdotool"}.get(cmd),
+                find_library=lambda lib: {"tesseract": "libtesseract.so.5", "atspi": "libatspi.so.0"}.get(lib),
+                path_exists=lambda p: p == "/dev/uinput",
+                is_file=lambda p: p == "/opt/tessdata/eng.traineddata",
+                is_dir=lambda p: True,
+                is_symlink=lambda p: False,
+                access=lambda p, m: p == "/dev/uinput",
+                check_gi_atspi=lambda: True,
+                plugin_root="/opt/computer-use",
+            )
         self.assertTrue(ready["ok"])
         self.assertEqual(ready["summary"]["failed"], 0)
         self.assertEqual(ready["summary"]["warned"], 0)
@@ -657,6 +660,7 @@ class TestHostDoctorDiagnostics(unittest.TestCase):
             is_symlink=lambda p: False,
             access=lambda p, m: False,
             check_gi_atspi=lambda: False,
+            plugin_root="/opt/computer-use",
         )
         self.assertTrue(headless["ok"])  # Core runtime checks pass -> exit code 0
         by_id = {c["id"]: c for c in headless["checks"]}
@@ -684,6 +688,7 @@ class TestHostDoctorDiagnostics(unittest.TestCase):
                 is_symlink=lambda p: False,
                 access=lambda p, m: False,
                 check_gi_atspi=lambda: False,
+                plugin_root="/opt/computer-use",
             )
         self.assertEqual(rc, 1)
         rep = json.loads(buf.getvalue())
@@ -700,12 +705,13 @@ class TestHostDoctorDiagnostics(unittest.TestCase):
             platform_name="darwin",
             python_version=(3, 12, 2),
             env={},
-            find_spec=lambda name: object() if name in ("numpy", "ctypes") else None,
+            find_spec=lambda name: object() if name in ("numpy", "ctypes", "PIL") else None,
             get_module_version=lambda name: "2.0.0" if name == "numpy" else None,
             which=lambda cmd: "/opt/homebrew/bin/tesseract" if cmd == "tesseract" else None,
             find_library=lambda lib: None,
             is_file=lambda p: p in ("/opt/homebrew/lib/libtesseract.dylib", "/opt/homebrew/share/tessdata/eng.traineddata"),
             is_symlink=lambda p: False,
+            plugin_root="/opt/computer-use",
             check_macos=lambda: {
                 "quartz_module": True,
                 "coregraphics": True,
@@ -715,9 +721,12 @@ class TestHostDoctorDiagnostics(unittest.TestCase):
             },
         )
         self.assertTrue(mac_ok["ok"])
+        self.assertEqual(mac_ok["summary"]["warned"], 0)
         mac_by_id = {c["id"]: c for c in mac_ok["checks"]}
         self.assertEqual(mac_by_id["macos_quartz"]["status"], "pass")
         self.assertEqual(mac_by_id["macos_accessibility"]["status"], "pass")
+        self.assertEqual(mac_by_id["ocr_libtesseract"]["status"], "pass")
+        self.assertEqual(mac_by_id["ocr_tessdata"]["status"], "pass")
 
         # macOS missing TCC permissions -> warn with System Settings remediation
         mac_tcc = doctor.collect_doctor_report(
@@ -730,6 +739,7 @@ class TestHostDoctorDiagnostics(unittest.TestCase):
             find_library=lambda lib: None,
             is_file=lambda p: False,
             is_symlink=lambda p: False,
+            plugin_root="/opt/computer-use",
             check_macos=lambda: {
                 "quartz_module": False,
                 "coregraphics": True,
@@ -745,23 +755,30 @@ class TestHostDoctorDiagnostics(unittest.TestCase):
         self.assertEqual(tcc_by_id["macos_accessibility"]["status"], "warn")
         self.assertIn("Accessibility", tcc_by_id["macos_accessibility"]["remediation"])
 
-        # Windows ready
+        # Windows ready (including Windows Tesseract DLL and tessdata paths)
         win_ok = doctor.collect_doctor_report(
             platform_name="win32",
             python_version=(3, 12, 2),
             env={},
             find_spec=lambda name: object() if name in ("numpy", "ctypes", "PIL") else None,
             get_module_version=lambda name: "2.0.0",
-            which=lambda cmd: None,
+            which=lambda cmd: r"C:\Program Files\Tesseract-OCR\tesseract.exe" if cmd == "tesseract" else None,
             find_library=lambda lib: None,
-            is_file=lambda p: False,
+            is_file=lambda p: p in (
+                r"C:\Program Files\Tesseract-OCR\libtesseract-5.dll",
+                r"C:\Program Files\Tesseract-OCR\tessdata\eng.traineddata",
+            ),
             is_symlink=lambda p: False,
+            plugin_root=r"C:\computer-use",
             check_windows=lambda: {"user32": True, "dpi_v2_api": True, "dpi_shcore_api": True, "system_dpi": 144},
         )
         self.assertTrue(win_ok["ok"])
+        self.assertEqual(win_ok["summary"]["warned"], 0)
         win_by_id = {c["id"]: c for c in win_ok["checks"]}
         self.assertEqual(win_by_id["windows_user32"]["status"], "pass")
         self.assertEqual(win_by_id["windows_dpi_awareness"]["status"], "pass")
+        self.assertEqual(win_by_id["ocr_libtesseract"]["status"], "pass")
+        self.assertEqual(win_by_id["ocr_tessdata"]["status"], "pass")
         self.assertIn("144", win_by_id["windows_dpi_awareness"]["detail"])
 
         # Windows missing user32 -> critical failure
@@ -775,6 +792,7 @@ class TestHostDoctorDiagnostics(unittest.TestCase):
             find_library=lambda lib: None,
             is_file=lambda p: False,
             is_symlink=lambda p: False,
+            plugin_root=r"C:\computer-use",
             check_windows=lambda: {"user32": False, "dpi_v2_api": False, "dpi_shcore_api": False, "system_dpi": None},
         )
         self.assertFalse(win_fail["ok"])
@@ -785,7 +803,7 @@ class TestHostDoctorDiagnostics(unittest.TestCase):
             "COMPUTER_USE_AUDIT_LOG": "/private/secret-tenant-xyz/audit.jsonl",
             "COMPUTER_USE_AUDIT_MAX_BYTES": "1048576",
             "COMPUTER_USE_AUDIT_BACKUPS": "5",
-            "COMPUTER_USE_TRACE_FILE": "/private/secret-tenant-xyz/trace.jsonl",
+            "COMPUTER_USE_TRACE_FILE": r"C:\private\secret-tenant-win\trace.jsonl",
             "COMPUTER_USE_ALLOW_APPS": "internal-secret-app-name",
             "COMPUTER_USE_DENY_APPS": "*1password*,*keepass*",
             "OPENAI_API_KEY": "sk-super-secret-value",
@@ -805,10 +823,12 @@ class TestHostDoctorDiagnostics(unittest.TestCase):
             is_symlink=lambda p: p == "/private/secret-tenant-xyz/audit.jsonl",
             access=lambda p, m: False,
             check_gi_atspi=lambda: False,
+            plugin_root="/opt/computer-use",
         )
         serialized = json.dumps(rep) + "\n" + doctor.format_doctor_text(rep)
         for forbidden in (
             "secret-tenant-xyz",
+            "secret-tenant-win",
             "sk-super-secret-value",
             "aws-super-secret-value",
             "internal-secret-app-name",
@@ -817,6 +837,7 @@ class TestHostDoctorDiagnostics(unittest.TestCase):
 
         self.assertTrue(rep["config"]["audit"]["enabled"])
         self.assertEqual(rep["config"]["audit"]["filename"], "audit.jsonl")
+        self.assertEqual(rep["config"]["audit"]["trace_filename"], "trace.jsonl")
         self.assertTrue(rep["config"]["audit"]["symlink_blocked"])
         self.assertEqual(rep["config"]["policy"]["mode"], "allow+deny")
         self.assertEqual(rep["config"]["policy"]["allow_count"], 1)
