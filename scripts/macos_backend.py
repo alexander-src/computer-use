@@ -31,7 +31,6 @@ Subsystems:
 
 from __future__ import annotations
 
-import atexit
 import base64
 import ctypes
 import math
@@ -47,7 +46,7 @@ from typing import Any, Callable
 import numpy as np
 
 from capture import Frame, TurboJpegEncoder, _apply_ignore_rects
-from win32_backend import blit_pill_digits_bgra
+from win32_backend import _register_weak_atexit, blit_pill_digits_bgra
 
 # ---------------------------------------------------------------------------
 # Pure-Python macOS keycodes, modifier masks, & helpers (testable on any OS)
@@ -228,32 +227,28 @@ MAC_INTERACTIVE_ROLES: set[str] = {
 
 
 def parse_mac_key_combo(keys: str | list[str]) -> tuple[list[int], int]:
-    """Parse 'cmd+shift+s', 'cmd++', or ' ' into (mac_keycodes, cg_modifier_flags)."""
+    """Parse 'cmd+shift+s', 'cmd++', or ' ' into deduplicated (mac_keycodes, cg_modifier_flags)."""
+    from uinput_driver import _split_combo_tokens
+
     if isinstance(keys, str):
         if keys == " ":
             parts = [" "]
+        elif len(keys) > 2 and keys.endswith("+ "):
+            head = _split_combo_tokens(keys[:-2])
+            parts = head + [" "]
         else:
-            s = keys.strip()
-            if s == "+":
-                parts = ["+"]
-            elif s.endswith("++"):
-                head = [p.strip() for p in s[:-2].split("+") if p.strip()]
-                parts = head + ["+"]
-            elif keys.endswith("+ "):
-                head = [p.strip() for p in keys[:-2].split("+") if p.strip()]
-                parts = head + [" "]
-            else:
-                parts = [p.strip() for p in s.split("+") if p.strip()]
+            parts = _split_combo_tokens(keys)
     else:
         parts = []
         for k in keys:
             ks = str(k)
             if ks == " ":
                 parts.append(" ")
-            elif ks.strip():
-                parts.append(ks.strip())
+            else:
+                parts.extend(_split_combo_tokens(ks))
 
     codes: list[int] = []
+    seen_codes: set[int] = set()
     flags = 0
     for p in parts:
         pl = p.lower()
@@ -262,7 +257,9 @@ def parse_mac_key_combo(keys: str | list[str]) -> tuple[list[int], int]:
         code = MAC_KEYCODES.get(pl)
         if code is None:
             raise ValueError(f"Unknown macOS key name: {p!r}")
-        codes.append(code)
+        if code not in seen_codes:
+            codes.append(code)
+            seen_codes.add(code)
     if not codes:
         raise ValueError("Empty key combo")
     return codes, flags
@@ -918,11 +915,18 @@ class MacWindowManager:
             out.append(self.primary_display_bounds())
         return out
 
-    def display_bounds_for_point(self, px: float, py: float) -> tuple[int, int, int, int]:
-        for dx, dy, dw, dh in self.all_display_bounds():
+    def display_bounds_for_point(
+        self,
+        px: float,
+        py: float,
+        *,
+        displays: list[tuple[int, int, int, int]] | None = None,
+    ) -> tuple[int, int, int, int]:
+        bounds = displays if displays is not None else self.all_display_bounds()
+        for dx, dy, dw, dh in bounds:
             if dx <= px < dx + dw and dy <= py < dy + dh:
                 return dx, dy, dw, dh
-        return self.primary_display_bounds()
+        return bounds[0] if bounds else self.primary_display_bounds()
 
     def virtual_bounds(self) -> tuple[int, int, int, int]:
         """Union bounding box across all active macOS displays (supports negative offsets)."""
@@ -950,8 +954,11 @@ class MacWindowManager:
     def state(self) -> dict[str, Any]:
         t0 = time.perf_counter()
         fw = self._fw
-        vx, vy, vw, vh = self.virtual_bounds()
-        _, _, pw, ph = self.primary_display_bounds()
+        displays = self.all_display_bounds()
+        vx = min(d[0] for d in displays)
+        vy = min(d[1] for d in displays)
+        vw = max(1, max(d[0] + d[2] for d in displays) - vx)
+        vh = max(1, max(d[1] + d[3] for d in displays) - vy)
         cx, cy = self.cursor_pos()
         fg_pid = fw.frontmost_pid()
 
@@ -993,7 +1000,7 @@ class MacWindowManager:
                     if owner in ("Window Server", "Dock", "Control Center", "Notification Center"):
                         continue
 
-                    _, _, dw, dh = self.display_bounds_for_point(x + w / 2.0, y + h / 2.0)
+                    _, _, dw, dh = self.display_bounds_for_point(x + w / 2.0, y + h / 2.0, displays=displays)
                     is_fs = (w >= dw - 4 and h >= dh - 4)
                     is_active = (active is None) and (fg_pid is not None and pid == fg_pid)
                     item = {
@@ -1062,6 +1069,32 @@ class MacWindowManager:
         finally:
             fw.cf.CFRelease(arr)
 
+    @staticmethod
+    def _rank_window_matches(
+        windows: list[dict[str, Any]],
+        *,
+        app_q: str,
+        title_q: str,
+    ) -> dict[str, Any] | None:
+        matches: list[tuple[int, dict[str, Any]]] = []
+        for w in windows:
+            w_app = (w.get("app") or "").lower()
+            w_title = (w.get("title") or "").lower()
+            if app_q and app_q not in w_app:
+                continue
+            if title_q and title_q not in w_title:
+                continue
+            score = 0
+            if app_q and w_app == app_q:
+                score += 2
+            if title_q and w_title == title_q:
+                score += 2
+            matches.append((score, w))
+        if not matches:
+            return None
+        matches.sort(key=lambda item: item[0], reverse=True)
+        return matches[0][1]
+
     def find_window(
         self,
         *,
@@ -1070,29 +1103,35 @@ class MacWindowManager:
         title: str | None = None,
         include_offscreen: bool = False,
     ) -> dict[str, Any] | None:
-        if window_id:
+        if window_id is not None and str(window_id) != "":
+            wid_str = str(window_id)
             try:
-                exact = self.window_info_by_id(int(window_id))
+                exact = self.window_info_by_id(int(wid_str))
                 if exact is not None and (include_offscreen or exact.get("on_screen", True)):
                     return exact
             except Exception:
                 pass
+            st = self.state()
+            for w in st["windows"]:
+                if str(w["id"]) == wid_str:
+                    return w
+            return None
+
+        app_q = app.strip().lower() if app else ""
+        title_q = title.strip().lower() if title else ""
+        if not app_q and not title_q:
+            return None
+
         st = self.state()
-        for w in st["windows"]:
-            if window_id and str(w["id"]) == str(window_id):
-                return w
-        al = app.lower() if app else None
-        tl = title.lower() if title else None
-        for w in st["windows"]:
-            if al and al not in w["app"].lower():
-                continue
-            if tl and tl not in w["title"].lower():
-                continue
-            return w
+        matched = self._rank_window_matches(st["windows"], app_q=app_q, title_q=title_q)
+        if matched is not None:
+            return matched
+
         if include_offscreen:
             fw = self._fw
             arr = fw.cg.CGWindowListCopyWindowInfo(kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements, 0)
             if arr:
+                candidates: list[dict[str, Any]] = []
                 try:
                     for i in range(int(fw.cf.CFArrayGetCount(arr))):
                         d = fw.cf.CFArrayGetValueAtIndex(arr, i)
@@ -1102,23 +1141,22 @@ class MacWindowManager:
                         pid_v = fw.cf_to_int(fw.cf_dict_get(d, "kCGWindowOwnerPID"), 0)
                         owner = fw.cf_to_str(fw.cf_dict_get(d, "kCGWindowOwnerName"))
                         wtitle = fw.cf_to_str(fw.cf_dict_get(d, "kCGWindowName"))
-                        if window_id and str(wid_v) != str(window_id):
+                        if app_q and app_q not in owner.lower():
                             continue
-                        if al and al not in owner.lower():
-                            continue
-                        if tl and tl not in wtitle.lower():
+                        if title_q and title_q not in wtitle.lower():
                             continue
                         bdict = fw.cf_dict_get(d, "kCGWindowBounds")
                         rect = CGRect()
                         if not bdict or not fw.cg.CGRectMakeWithDictionaryRepresentation(bdict, ctypes.byref(rect)):
                             continue
-                        return {
+                        candidates.append({
                             "id": str(wid_v), "pid": pid_v, "app": owner or f"pid:{pid_v}", "title": wtitle,
                             "x": int(round(rect.origin.x)), "y": int(round(rect.origin.y)),
                             "w": max(1, int(round(rect.size.width))), "h": max(1, int(round(rect.size.height))),
-                        }
+                        })
                 finally:
                     fw.cf.CFRelease(arr)
+                return self._rank_window_matches(candidates, app_q=app_q, title_q=title_q)
         return None
 
     def _ax_find_window(self, pid: int, target_title: str, target_rect: tuple[int, int, int, int]) -> int | None:
@@ -1338,7 +1376,7 @@ class MacInputDriver:
         if self._source:
             self._fw.cg.CGEventSourceSetLocalEventsSuppressionInterval(self._source, 0.0)
         self._last_pos: tuple[int, int] | None = None
-        atexit.register(self.close)
+        _register_weak_atexit(self, "close")
 
     @property
     def backend(self) -> str:
@@ -1412,6 +1450,16 @@ class MacInputDriver:
         count: int = 1,
         modifiers: list[str] | None = None,
     ) -> tuple[int, int] | None:
+        b = str(button).lower()
+        btn_map = {
+            "left": (kCGEventLeftMouseDown, kCGEventLeftMouseUp, kCGMouseButtonLeft),
+            "right": (kCGEventRightMouseDown, kCGEventRightMouseUp, kCGMouseButtonRight),
+            "middle": (kCGEventOtherMouseDown, kCGEventOtherMouseUp, kCGMouseButtonCenter),
+        }
+        if b not in btn_map:
+            raise ValueError(f"Unsupported button: {button!r}")
+        down_t, up_t, btn_id = btn_map[b]
+
         if x is not None and y is not None:
             fx, fy = self._clamp(x, y)
         else:
@@ -1423,20 +1471,17 @@ class MacInputDriver:
                 if ev0:
                     self._fw.cf.CFRelease(ev0)
 
-        btn_map = {
-            "left": (kCGEventLeftMouseDown, kCGEventLeftMouseUp, kCGMouseButtonLeft),
-            "right": (kCGEventRightMouseDown, kCGEventRightMouseUp, kCGMouseButtonRight),
-            "middle": (kCGEventOtherMouseDown, kCGEventOtherMouseUp, kCGMouseButtonCenter),
-        }
-        down_t, up_t, btn_id = btn_map.get(button, btn_map["left"])
-
         mod_flags = 0
         mod_codes: list[int] = []
+        seen_mods: set[int] = set()
         for m in (modifiers or []):
-            ml = m.lower()
+            ml = str(m).lower()
             mod_flags |= MAC_MODIFIER_FLAGS.get(ml, 0)
             if ml in MAC_KEYCODES:
-                mod_codes.append(MAC_KEYCODES[ml])
+                mc = MAC_KEYCODES[ml]
+                if mc not in seen_mods:
+                    mod_codes.append(mc)
+                    seen_mods.add(mc)
 
         mv = self._fw.cg.CGEventCreateMouseEvent(self._source, kCGEventMouseMoved, CGPoint(fx, fy), btn_id)
         if mv:
@@ -1445,28 +1490,35 @@ class MacInputDriver:
         time.sleep(0.002)
 
         cur_flags = 0
+        pressed_mods: list[int] = []
+        n_clicks = max(1, int(count))
         try:
             for mc in mod_codes:
                 cur_flags |= MAC_CODE_TO_FLAG.get(mc, 0)
                 self._post_flag_change(mc, cur_flags)
-            for click_num in range(1, max(1, int(count)) + 1):
+                pressed_mods.append(mc)
+            for click_num in range(1, n_clicks + 1):
                 ev_d = self._fw.cg.CGEventCreateMouseEvent(self._source, down_t, CGPoint(fx, fy), btn_id)
                 if ev_d:
                     self._fw.cg.CGEventSetIntegerValueField(ev_d, kCGMouseEventClickState, click_num)
                     self._fw.cg.CGEventSetFlags(ev_d, mod_flags)
                 self._post(ev_d)
-                time.sleep(0.005)
-                ev_u = self._fw.cg.CGEventCreateMouseEvent(self._source, up_t, CGPoint(fx, fy), btn_id)
-                if ev_u:
-                    self._fw.cg.CGEventSetIntegerValueField(ev_u, kCGMouseEventClickState, click_num)
-                    self._fw.cg.CGEventSetFlags(ev_u, mod_flags)
-                self._post(ev_u)
-                if click_num < count:
+                try:
+                    time.sleep(0.005)
+                finally:
+                    ev_u = self._fw.cg.CGEventCreateMouseEvent(self._source, up_t, CGPoint(fx, fy), btn_id)
+                    if ev_u:
+                        self._fw.cg.CGEventSetIntegerValueField(ev_u, kCGMouseEventClickState, click_num)
+                        self._fw.cg.CGEventSetFlags(ev_u, mod_flags)
+                    self._post(ev_u)
+                if click_num < n_clicks:
                     time.sleep(0.035)
         finally:
-            rem_flags = cur_flags
-            for mc in reversed(mod_codes):
-                rem_flags &= ~MAC_CODE_TO_FLAG.get(mc, 0)
+            for idx in range(len(pressed_mods) - 1, -1, -1):
+                mc = pressed_mods[idx]
+                rem_flags = 0
+                for rem_mc in pressed_mods[:idx]:
+                    rem_flags |= MAC_CODE_TO_FLAG.get(rem_mc, 0)
                 self._post_flag_change(mc, rem_flags)
 
         self._last_pos = (int(fx), int(fy))
@@ -1484,14 +1536,18 @@ class MacInputDriver:
         steps: int = 12,
         on_step: Callable[[int, int], None] | None = None,
     ) -> tuple[tuple[int, int], tuple[int, int]]:
-        sx, sy = self._clamp(x1, y1)
-        ex, ey = self._clamp(x2, y2)
+        b = str(button).lower()
         btn_map = {
             "left": (kCGEventLeftMouseDown, kCGEventLeftMouseDragged, kCGEventLeftMouseUp, kCGMouseButtonLeft),
             "right": (kCGEventRightMouseDown, kCGEventRightMouseDragged, kCGEventRightMouseUp, kCGMouseButtonRight),
             "middle": (kCGEventOtherMouseDown, kCGEventOtherMouseDragged, kCGEventOtherMouseUp, kCGMouseButtonCenter),
         }
-        down_t, drag_t, up_t, btn_id = btn_map.get(button, btn_map["left"])
+        if b not in btn_map:
+            raise ValueError(f"Unsupported button: {button!r}")
+        down_t, drag_t, up_t, btn_id = btn_map[b]
+
+        sx, sy = self._clamp(x1, y1)
+        ex, ey = self._clamp(x2, y2)
 
         self.move(int(sx), int(sy))
         time.sleep(0.010)
@@ -1500,14 +1556,16 @@ class MacInputDriver:
             self._fw.cg.CGEventSetIntegerValueField(ev_d, kCGMouseEventClickState, 1)
             self._fw.cg.CGEventSetFlags(ev_d, 0)
         self._post(ev_d)
-        time.sleep(0.012)
+        last_x, last_y = sx, sy
         try:
+            time.sleep(0.012)
             n = max(2, int(steps))
             dt = max(0.004, (duration_ms / 1000.0) / n)
             for i in range(1, n + 1):
                 t = i / n
                 ix = sx + (ex - sx) * t
                 iy = sy + (ey - sy) * t
+                last_x, last_y = ix, iy
                 ev_m = self._fw.cg.CGEventCreateMouseEvent(self._source, drag_t, CGPoint(ix, iy), btn_id)
                 if ev_m:
                     self._fw.cg.CGEventSetFlags(ev_m, 0)
@@ -1518,8 +1576,9 @@ class MacInputDriver:
                     except Exception:
                         pass
                 time.sleep(dt)
+            last_x, last_y = ex, ey
         finally:
-            ev_u = self._fw.cg.CGEventCreateMouseEvent(self._source, up_t, CGPoint(ex, ey), btn_id)
+            ev_u = self._fw.cg.CGEventCreateMouseEvent(self._source, up_t, CGPoint(last_x, last_y), btn_id)
             if ev_u:
                 self._fw.cg.CGEventSetIntegerValueField(ev_u, kCGMouseEventClickState, 1)
                 self._fw.cg.CGEventSetFlags(ev_u, 0)
@@ -1535,25 +1594,27 @@ class MacInputDriver:
         x: int | None = None,
         y: int | None = None,
     ) -> None:
+        d = str(direction).lower()
+        n = max(1, min(100, int(clicks)))
+        dy = 0
+        dx = 0
+        # CoreGraphics line scroll: positive dy = scroll UP, negative dy = scroll DOWN
+        if d == "up":
+            dy = n
+        elif d == "down":
+            dy = -n
+        elif d == "left":
+            dx = n
+        elif d == "right":
+            dx = -n
+        else:
+            raise ValueError(f"Invalid scroll direction: {direction!r}")
+
         pt_loc: tuple[float, float] | None = None
         if x is not None and y is not None:
             pt_loc = self._clamp(x, y)
             self.move(int(pt_loc[0]), int(pt_loc[1]))
             time.sleep(0.004)
-        n = max(1, int(clicks))
-        dy = 0
-        dx = 0
-        # CoreGraphics line scroll: positive dy = scroll UP, negative dy = scroll DOWN
-        if direction == "up":
-            dy = n
-        elif direction == "down":
-            dy = -n
-        elif direction == "left":
-            dx = n
-        elif direction == "right":
-            dx = -n
-        else:
-            raise ValueError(f"Unsupported scroll direction: {direction}")
 
         if self._fw.has_scroll2:
             wheel_cnt = 1 if dx == 0 else 2
@@ -1570,28 +1631,35 @@ class MacInputDriver:
         codes, flags = parse_mac_key_combo(keys)
         non_mods = [c for c in codes if c not in MAC_CODE_TO_FLAG]
         mods = [c for c in codes if c in MAC_CODE_TO_FLAG]
-        for _ in range(max(1, int(count))):
+        n_count = max(1, int(count))
+        for i in range(n_count):
             cur_flags = 0
+            pressed_mods: list[int] = []
             try:
                 for mc in mods:
                     cur_flags |= MAC_CODE_TO_FLAG.get(mc, 0)
                     self._post_flag_change(mc, cur_flags, pid=pid)
+                    pressed_mods.append(mc)
                 for kc in non_mods:
                     ev_d = self._fw.cg.CGEventCreateKeyboardEvent(self._source, kc, True)
                     if ev_d:
                         self._fw.cg.CGEventSetFlags(ev_d, flags)
                     self._post(ev_d, pid=pid)
-                    time.sleep(0.004)
-                    ev_u = self._fw.cg.CGEventCreateKeyboardEvent(self._source, kc, False)
-                    if ev_u:
-                        self._fw.cg.CGEventSetFlags(ev_u, flags)
-                    self._post(ev_u, pid=pid)
+                    try:
+                        time.sleep(0.004)
+                    finally:
+                        ev_u = self._fw.cg.CGEventCreateKeyboardEvent(self._source, kc, False)
+                        if ev_u:
+                            self._fw.cg.CGEventSetFlags(ev_u, flags)
+                        self._post(ev_u, pid=pid)
             finally:
-                rem_flags = cur_flags
-                for mc in reversed(mods):
-                    rem_flags &= ~MAC_CODE_TO_FLAG.get(mc, 0)
+                for idx in range(len(pressed_mods) - 1, -1, -1):
+                    mc = pressed_mods[idx]
+                    rem_flags = 0
+                    for rem_mc in pressed_mods[:idx]:
+                        rem_flags |= MAC_CODE_TO_FLAG.get(rem_mc, 0)
                     self._post_flag_change(mc, rem_flags, pid=pid)
-            if count > 1:
+            if i + 1 < n_count:
                 time.sleep(0.015)
 
     def _send_unicode_segment(self, seg: str, *, key_delay_ms: int = 0, pid: int | None = None) -> None:
@@ -1698,7 +1766,7 @@ class MacScreenCapture:
         self._fw = _MacFrameworks.get()
         self._vbounds_fn = virtual_bounds_fn
         self._last_thumb: np.ndarray | None = None
-        self._last_frame_rect: tuple[int, int, int, int] | None = None
+        self._last_frame_rect: tuple[int, int, int, int, float] | None = None
         self._cg_null_streak = 0
         self._use_screencapture_only = os.environ.get("COMPUTER_USE_MAC_CAPTURE", "").strip().lower() == "screencapture"
         self._turbo = TurboJpegEncoder()
@@ -1956,23 +2024,29 @@ class MacScreenCapture:
         *,
         ignore_rects: list[tuple[int, int, int, int]] | None = None,
     ) -> dict[str, Any]:
-        if before.width != after.width or before.height != after.height:
+        sc_before = before.scale if before.scale > 0 else 1.0
+        sc_after = after.scale if after.scale > 0 else 1.0
+        if (
+            before.width != after.width
+            or before.height != after.height
+            or before.rgba.shape[:2] != after.rgba.shape[:2]
+            or abs(sc_before - sc_after) > 1e-3
+        ):
             return {"changed_pct": 100.0, "changed_bbox": [after.origin_x, after.origin_y, after.logical_width, after.logical_height]}
         step = max(1, after.width // 320)
         a = before.rgba[::step, ::step, :3].astype(np.int16)
         b = after.rgba[::step, ::step, :3].astype(np.int16)
-        diff = np.abs(b - a).max(axis=2) > 12
+        diff = np.abs(b - a).max(axis=2) > 8
         _apply_ignore_rects(diff, after, step, ignore_rects)
         changed = int(diff.sum())
         pct = round((changed * 100.0) / max(1, diff.size), 2)
         if changed == 0:
             return {"changed_pct": 0.0, "changed_bbox": None}
         ys, xs = np.nonzero(diff)
-        sc = after.scale if after.scale > 0 else 1.0
-        bx = after.origin_x + int(round((int(xs.min()) * step) / sc))
-        by = after.origin_y + int(round((int(ys.min()) * step) / sc))
-        x1 = after.origin_x + int(round(min(after.width, (int(xs.max()) + 1) * step) / sc))
-        y1 = after.origin_y + int(round(min(after.height, (int(ys.max()) + 1) * step) / sc))
+        bx = after.origin_x + int(round((int(xs.min()) * step) / sc_after))
+        by = after.origin_y + int(round((int(ys.min()) * step) / sc_after))
+        x1 = after.origin_x + int(round(min(after.width, (int(xs.max()) + 1) * step) / sc_after))
+        y1 = after.origin_y + int(round(min(after.height, (int(ys.max()) + 1) * step) / sc_after))
         return {"changed_pct": pct, "changed_bbox": [bx, by, max(1, x1 - bx), max(1, y1 - by)]}
 
     def diff_from_last(
@@ -1982,7 +2056,8 @@ class MacScreenCapture:
         ignore_rects: list[tuple[int, int, int, int]] | None = None,
     ) -> dict[str, Any] | None:
         thumb = self._thumbnail(frame)
-        frect = (frame.origin_x, frame.origin_y, frame.width, frame.height)
+        sc = frame.scale if frame.scale > 0 else 1.0
+        frect = (frame.origin_x, frame.origin_y, frame.width, frame.height, round(sc, 4))
         prev = self._last_thumb
         prev_rect = self._last_frame_rect
         self._last_thumb = thumb
@@ -1990,14 +2065,13 @@ class MacScreenCapture:
         if prev is None or prev.shape != thumb.shape or prev_rect != frect:
             return None
         step = max(1, frame.width // 320)
-        diff = np.abs(thumb.astype(np.int16) - prev.astype(np.int16)).max(axis=2) > 12
+        diff = np.abs(thumb.astype(np.int16) - prev.astype(np.int16)).max(axis=2) > 8
         _apply_ignore_rects(diff, frame, step, ignore_rects)
         changed = int(diff.sum())
         pct = round((changed * 100.0) / max(1, diff.size), 2)
         if changed == 0:
             return {"changed_pct": 0.0, "changed_bbox": None}
         ys, xs = np.nonzero(diff)
-        sc = frame.scale if frame.scale > 0 else 1.0
         bx = frame.origin_x + int(round((int(xs.min()) * step) / sc))
         by = frame.origin_y + int(round((int(ys.min()) * step) / sc))
         x1 = frame.origin_x + int(round(min(frame.width, (int(xs.max()) + 1) * step) / sc))
@@ -2017,13 +2091,15 @@ class MacScreenCapture:
     ) -> Frame:
         deadline = time.monotonic() + (max_wait_ms / 1000.0)
         prev = self.capture(scope=scope, area=area, active_rect=active_rect, include_cursor=include_cursor, nominal_res=True)
+        prev_ig = list(ignore_rects_fn() or []) if ignore_rects_fn else []
         while time.monotonic() < deadline:
             time.sleep(poll_ms / 1000.0)
             cur = self.capture(scope=scope, area=area, active_rect=active_rect, include_cursor=include_cursor, nominal_res=True)
-            ig = ignore_rects_fn() if ignore_rects_fn else None
-            if self.diff_frames(prev, cur, ignore_rects=ig)["changed_pct"] < 0.08:
-                return cur
-            prev = cur
+            cur_ig = list(ignore_rects_fn() or []) if ignore_rects_fn else []
+            d = self.diff_frames(prev, cur, ignore_rects=prev_ig + cur_ig)
+            prev, prev_ig = cur, cur_ig
+            if d["changed_pct"] < 0.08:
+                break
         return prev
 
     def wait_for_change(
@@ -2036,16 +2112,17 @@ class MacScreenCapture:
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         scope = "area" if area is not None else "screen"
+        base_ig = list(ignore_rects_fn() or []) if ignore_rects_fn else []
         base = self.capture(scope=scope, area=area, include_cursor=False, nominal_res=True)
         deadline = time.monotonic() + (timeout_ms / 1000.0)
         while time.monotonic() < deadline:
             time.sleep(0.035)
+            cur_ig = list(ignore_rects_fn() or []) if ignore_rects_fn else []
             cur = self.capture(scope=scope, area=area, include_cursor=False, nominal_res=True)
-            ig = ignore_rects_fn() if ignore_rects_fn else None
-            d = self.diff_frames(base, cur, ignore_rects=ig)
+            d = self.diff_frames(base, cur, ignore_rects=base_ig + cur_ig)
             if d["changed_pct"] >= threshold_pct:
-                return {"changed": True, "waited_ms": round((time.perf_counter() - t0) * 1000.0, 1), **d}
-        return {"changed": False, "waited_ms": round((time.perf_counter() - t0) * 1000.0, 1), "changed_pct": 0.0, "changed_bbox": None}
+                return {"changed": True, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1), **d}
+        return {"changed": False, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1), "changed_pct": 0.0, "changed_bbox": None}
 
     def _resize_rgba_cg(self, rgba: np.ndarray, out_w: int, out_h: int) -> np.ndarray:
         """Hardware-accelerated bilinear resize via CoreGraphics CGBitmapContext."""
@@ -2170,9 +2247,12 @@ class MacScreenCapture:
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         src_w, src_h = frame.width, frame.height
-        scale = min(1.0, max_width / float(src_w)) if (max_width and src_w > max_width) else 1.0
-        out_w = max(1, int(round(src_w * scale)))
-        out_h = max(1, int(round(src_h * scale)))
+        mw = int(max_width) if max_width is not None else 0
+        if mw > 0 and src_w > mw:
+            out_w = mw
+            out_h = max(1, int(round(src_h * (out_w / src_w))))
+        else:
+            out_w, out_h = src_w, src_h
 
         rgba = self._resize_rgba_cg(frame.rgba, out_w, out_h)
         need_overlay = bool(annotations or grid or cursor is not None)
@@ -2242,19 +2322,19 @@ class MacScreenCapture:
 
         enc_ms = (time.perf_counter() - t0) * 1000.0
         b64 = base64.b64encode(raw).decode("ascii")
+        log_w, log_h = frame.logical_width, frame.logical_height
         return {
             "data_b64": b64,
             "mime_type": mime,
             "bytes": len(raw),
             "image_w": out_w,
             "image_h": out_h,
-            "origin_x": frame.origin_x,
-            "origin_y": frame.origin_y,
-            "logical_w": frame.logical_width,
-            "logical_h": frame.logical_height,
-            "capture_ms": round(frame.capture_ms, 2),
-            "encode_ms": round(enc_ms, 2),
-            "total_ms": round(frame.capture_ms + enc_ms, 2),
+            "screen_origin": [frame.origin_x, frame.origin_y],
+            "screen_size": [log_w, log_h],
+            "scale_to_screen": round(log_w / max(1, out_w), 4),
+            "capture_ms": round(frame.capture_ms, 1),
+            "encode_ms": round(enc_ms, 1),
+            "total_ms": round(frame.capture_ms + enc_ms, 1),
         }
 
 
@@ -2279,7 +2359,7 @@ class MacA11yTree:
         self._last_window_key: str | None = None
         self._ax_enabled_pids: set[int] = set()
         self._ax_enhanced_pids: set[int] = set()
-        atexit.register(self.close)
+        _register_weak_atexit(self, "close")
 
     def _clear_elems(self) -> None:
         for ptr in self._ref_to_elem.values():
@@ -2391,13 +2471,24 @@ class MacA11yTree:
         win_key = f"{pid}:{window_id or app_hint or ''}"
         if win_key != self._last_window_key:
             self._key_to_ref.clear()
+            self._ref_map.clear()
             self._last_snapshot.clear()
+            self._next_ref = 1
             self._last_window_key = win_key
         self._clear_elems()
 
         app_el = fw.ax.AXUIElementCreateApplication(int(pid))
         if not app_el:
-            return {"available": True, "elements": [], "text_lines": [], "formatted": "(no AX app)", "is_diff": False, "elapsed_ms": 0.0}
+            self._ref_map.clear()
+            return {
+                "available": True,
+                "window_key": win_key,
+                "elements": [],
+                "text_lines": [],
+                "formatted": "(no AX app)",
+                "is_diff": False,
+                "elapsed_ms": 0.0,
+            }
         fw.ax.AXUIElementSetMessagingTimeout(app_el, 0.35)
 
         # Unlock Electron/Chromium accessibility trees once per PID
@@ -2405,26 +2496,27 @@ class MacA11yTree:
             self._ax_enabled_pids.add(int(pid))
             fw.ax_set_bool(app_el, "AXManualAccessibility", True)
 
+        def _resolve_root() -> int:
+            for attr in ("AXFocusedWindow", "AXMainWindow"):
+                cand = fw.ax_copy_attr(app_el, attr)
+                if cand:
+                    return cand
+            wins = fw.ax_copy_attr(app_el, "AXWindows")
+            if wins:
+                try:
+                    if int(fw.cf.CFGetTypeID(wins)) == fw.tid_array and int(fw.cf.CFArrayGetCount(wins)) > 0:
+                        w0 = fw.cf.CFArrayGetValueAtIndex(wins, 0)
+                        if w0:
+                            fw.cf.CFRetain(w0)
+                            return int(w0)
+                finally:
+                    fw.cf.CFRelease(wins)
+            fw.cf.CFRetain(app_el)
+            return int(app_el)
+
         root_el: int | None = None
         try:
-            for attr in ("AXFocusedWindow", "AXMainWindow"):
-                root_el = fw.ax_copy_attr(app_el, attr)
-                if root_el:
-                    break
-            if not root_el:
-                wins = fw.ax_copy_attr(app_el, "AXWindows")
-                if wins:
-                    try:
-                        if int(fw.cf.CFGetTypeID(wins)) == fw.tid_array and int(fw.cf.CFArrayGetCount(wins)) > 0:
-                            w0 = fw.cf.CFArrayGetValueAtIndex(wins, 0)
-                            if w0:
-                                fw.cf.CFRetain(w0)
-                                root_el = int(w0)
-                    finally:
-                        fw.cf.CFRelease(wins)
-            if not root_el:
-                fw.cf.CFRetain(app_el)
-                root_el = int(app_el)
+            root_el = _resolve_root()
 
             elements: list[dict[str, Any]] = []
             new_meta: dict[int, dict[str, Any]] = {}
@@ -2523,9 +2615,25 @@ class MacA11yTree:
                 app_l = (app_hint or "").lower()
                 if len(elements) < 5 and int(pid) not in self._ax_enhanced_pids and any(k in app_l for k in self._CHROMIUM_APPS):
                     self._ax_enhanced_pids.add(int(pid))
-                    fw.ax_set_bool(app_el, "AXEnhancedUserInterface", True)
+                    if fw.ax_set_bool(app_el, "AXEnhancedUserInterface", True):
+                        time.sleep(0.05)
+                        self._clear_elems()
+                        elements.clear()
+                        new_meta.clear()
+                        seen_skeys.clear()
+                        if not self._last_snapshot:
+                            self._key_to_ref.clear()
+                            self._next_ref = 1
+                        visited = 0
+                        deadline = time.monotonic() + 0.35
+                        if root_el == int(app_el):
+                            fw.cf.CFRelease(root_el)
+                            root_el = None
+                            root_el = _resolve_root()
+                        walk(root_el, 0, "0")
             finally:
-                fw.cf.CFRelease(root_el)
+                if root_el:
+                    fw.cf.CFRelease(root_el)
         finally:
             fw.cf.CFRelease(app_el)
 
@@ -2567,6 +2675,7 @@ class MacA11yTree:
 
         return {
             "available": True,
+            "window_key": win_key,
             "elements": elements,
             "text_lines": [],
             "formatted": formatted,
@@ -2745,30 +2854,37 @@ class MacBackgroundSession:
             fw.cf.CFRelease(app_el)
 
     def click(self, x: int, y: int, *, button: str = "left", count: int = 1) -> tuple[int, int]:
-        wid, pid = self._require()
-        # For single left click on native AppKit/SwiftUI controls, AXPress/AXFocused works even fully occluded
-        if button == "left" and count == 1 and self._try_ax_press_at(pid, x, y):
-            return int(x), int(y)
+        b = str(button).lower()
         btn_map = {
             "left": (kCGEventLeftMouseDown, kCGEventLeftMouseUp, kCGMouseButtonLeft),
             "right": (kCGEventRightMouseDown, kCGEventRightMouseUp, kCGMouseButtonRight),
             "middle": (kCGEventOtherMouseDown, kCGEventOtherMouseUp, kCGMouseButtonCenter),
         }
-        down_t, up_t, btn_id = btn_map.get(button, btn_map["left"])
+        if b not in btn_map:
+            raise ValueError(f"Unsupported button: {button!r}")
+        down_t, up_t, btn_id = btn_map[b]
+
+        wid, pid = self._require()
+        n_clicks = max(1, int(count))
+        # For single left click on native AppKit/SwiftUI controls, AXPress/AXFocused works even fully occluded
+        if b == "left" and n_clicks == 1 and self._try_ax_press_at(pid, x, y):
+            return int(x), int(y)
         pt = CGPoint(float(x), float(y))
-        for click_num in range(1, max(1, int(count)) + 1):
+        for click_num in range(1, n_clicks + 1):
             ev_d = self._fw.cg.CGEventCreateMouseEvent(self._inp._source, down_t, pt, btn_id)
             if ev_d:
                 self._tag_bg_mouse(ev_d, wid)
                 self._fw.cg.CGEventSetIntegerValueField(ev_d, kCGMouseEventClickState, click_num)
             self._inp._post(ev_d, pid=pid)
-            time.sleep(0.008)
-            ev_u = self._fw.cg.CGEventCreateMouseEvent(self._inp._source, up_t, pt, btn_id)
-            if ev_u:
-                self._tag_bg_mouse(ev_u, wid)
-                self._fw.cg.CGEventSetIntegerValueField(ev_u, kCGMouseEventClickState, click_num)
-            self._inp._post(ev_u, pid=pid)
-            if click_num < count:
+            try:
+                time.sleep(0.008)
+            finally:
+                ev_u = self._fw.cg.CGEventCreateMouseEvent(self._inp._source, up_t, pt, btn_id)
+                if ev_u:
+                    self._tag_bg_mouse(ev_u, wid)
+                    self._fw.cg.CGEventSetIntegerValueField(ev_u, kCGMouseEventClickState, click_num)
+                self._inp._post(ev_u, pid=pid)
+            if click_num < n_clicks:
                 time.sleep(0.035)
         return int(x), int(y)
 
@@ -2783,32 +2899,39 @@ class MacBackgroundSession:
         duration_ms: int = 120,
         steps: int = 10,
     ) -> tuple[tuple[int, int], tuple[int, int]]:
-        wid, pid = self._require()
+        b = str(button).lower()
         btn_map = {
             "left": (kCGEventLeftMouseDown, kCGEventLeftMouseDragged, kCGEventLeftMouseUp, kCGMouseButtonLeft),
             "right": (kCGEventRightMouseDown, kCGEventRightMouseDragged, kCGEventRightMouseUp, kCGMouseButtonRight),
             "middle": (kCGEventOtherMouseDown, kCGEventOtherMouseDragged, kCGEventOtherMouseUp, kCGMouseButtonCenter),
         }
-        down_t, drag_t, up_t, btn_id = btn_map.get(button, btn_map["left"])
+        if b not in btn_map:
+            raise ValueError(f"Unsupported button: {button!r}")
+        down_t, drag_t, up_t, btn_id = btn_map[b]
+
+        wid, pid = self._require()
         ev_d = self._fw.cg.CGEventCreateMouseEvent(self._inp._source, down_t, CGPoint(float(x1), float(y1)), btn_id)
         if ev_d:
             self._tag_bg_mouse(ev_d, wid)
             self._fw.cg.CGEventSetIntegerValueField(ev_d, kCGMouseEventClickState, 1)
         self._inp._post(ev_d, pid=pid)
-        time.sleep(0.012)
+        last_x, last_y = float(x1), float(y1)
         try:
+            time.sleep(0.012)
             n = max(2, int(steps))
             dt = max(0.004, (duration_ms / 1000.0) / n)
             for i in range(1, n + 1):
                 t = i / n
                 ix = x1 + (x2 - x1) * t
                 iy = y1 + (y2 - y1) * t
+                last_x, last_y = float(ix), float(iy)
                 ev_m = self._fw.cg.CGEventCreateMouseEvent(self._inp._source, drag_t, CGPoint(ix, iy), btn_id)
                 self._tag_bg_mouse(ev_m, wid)
                 self._inp._post(ev_m, pid=pid)
                 time.sleep(dt)
+            last_x, last_y = float(x2), float(y2)
         finally:
-            ev_u = self._fw.cg.CGEventCreateMouseEvent(self._inp._source, up_t, CGPoint(float(x2), float(y2)), btn_id)
+            ev_u = self._fw.cg.CGEventCreateMouseEvent(self._inp._source, up_t, CGPoint(last_x, last_y), btn_id)
             if ev_u:
                 self._tag_bg_mouse(ev_u, wid)
                 self._fw.cg.CGEventSetIntegerValueField(ev_u, kCGMouseEventClickState, 1)
@@ -2823,12 +2946,24 @@ class MacBackgroundSession:
         x: int | None = None,
         y: int | None = None,
     ) -> None:
+        d = str(direction).lower()
+        n = max(1, min(100, int(clicks)))
+        dy = 0
+        dx = 0
+        if d == "up":
+            dy = n
+        elif d == "down":
+            dy = -n
+        elif d == "left":
+            dx = n
+        elif d == "right":
+            dx = -n
+        else:
+            raise ValueError(f"Invalid scroll direction: {direction!r}")
+
         wid, pid = self._require()
         if x is not None and y is not None:
             self.move(x, y)
-        n = max(1, int(clicks))
-        dy = n if direction == "up" else (-n if direction == "down" else 0)
-        dx = n if direction == "left" else (-n if direction == "right" else 0)
         if self._fw.has_scroll2:
             wheel_cnt = 1 if dx == 0 else 2
             ev = self._fw.cg.CGEventCreateScrollWheelEvent2(
@@ -2845,5 +2980,6 @@ class MacBackgroundSession:
         self._inp.type_keys(text, pid=pid)
 
     def hotkey(self, keys: str | list[str], *, count: int = 1) -> None:
+        parse_mac_key_combo(keys)
         _, pid = self._require()
         self._inp.hotkey(keys, count=count, pid=pid)
