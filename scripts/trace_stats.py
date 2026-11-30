@@ -13,6 +13,7 @@ import os
 import re
 import stat
 import sys
+import tempfile
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
@@ -1160,3 +1161,230 @@ def run_audit_summary(path: str, *, as_json: bool = False) -> int:
             for err in report["errors"]:
                 print(f"Error: {err}", file=sys.stderr)
     return 0 if report["ok"] else 1
+
+
+MAX_EXPORT_TRACE_BYTES = 16 * 1024 * 1024  # 16 MiB
+
+_EXPORT_STRIP_KEYS = frozenset({
+    "ts",
+    "timestamp",
+    "ok",
+    "elapsed_ms",
+    "waited_ms",
+    "pid",
+    "error",
+    "result",
+    "attempt",
+    "attempts_used",
+    "retried",
+    "skipped_optional",
+    "skipped_error",
+    "step",
+    "step_index",
+    "schema_version",
+    "mode",
+    "step_count",
+    "changed_pct",
+    "policy_denied",
+    "policy_mode",
+    "policy_rule",
+    "validation_error",
+    "assertion_failed",
+    "takeover_detected",
+    "source",
+    "pos",
+    "matched_text",
+    "matched_index",
+    "expected_present",
+    "observed_present",
+    "occurrence_count",
+    "selected_index",
+    "anchor_pos",
+    "anchor_text",
+    "near_direction",
+    "distance_px",
+    "tool",
+    "args",
+})
+_DURATION_MS_ARG_OPS = frozenset({"click", "move", "hover", "drag"})
+
+
+def _clean_exported_step(step_obj: Mapping[str, Any], *, inherited_op: str = "", _depth: int = 0) -> dict[str, Any]:
+    """Strip runtime/telemetry fields from a trace step dict while preserving redacted placeholders safely."""
+    if _depth > 16:
+        return {}
+    raw_op = step_obj.get("op") if step_obj.get("op") is not None else step_obj.get("action")
+    cur_op = str(raw_op).strip().lower() if isinstance(raw_op, str) and raw_op.strip() else inherited_op
+    cleaned: dict[str, Any] = {}
+    if cur_op and "op" not in step_obj and "action" not in step_obj:
+        cleaned["op"] = cur_op
+
+    for k, v in step_obj.items():
+        kl = str(k).lower()
+        if kl in _EXPORT_STRIP_KEYS:
+            continue
+        if kl == "duration_ms" and cur_op not in _DURATION_MS_ARG_OPS:
+            continue
+        if k == "steps" and isinstance(v, list):
+            cleaned["steps"] = [
+                _clean_exported_step(sub, _depth=_depth + 1)
+                for sub in v
+                if isinstance(sub, Mapping)
+            ]
+            continue
+        is_sensitive = (v is not None) and (
+            kl in _ALWAYS_REDACT_KEYS
+            or (kl == "text" and cur_op in _TEXT_REDACT_OPS)
+        )
+        if is_sensitive:
+            if isinstance(v, str) and _AUDIT_REDACTED_MARKER_RE.match(v):
+                cleaned[k] = v
+            else:
+                cleaned[k] = f"<redacted:{len(str(v))} chars>"
+        elif isinstance(v, Mapping):
+            cleaned[k] = dict(v)
+        elif isinstance(v, list):
+            cleaned[k] = [dict(x) if isinstance(x, Mapping) else x for x in v]
+        else:
+            cleaned[k] = v
+    return cleaned
+
+
+def extract_steps_from_trace(
+    trace_path: str,
+    *,
+    max_bytes: int = MAX_EXPORT_TRACE_BYTES,
+) -> dict[str, Any]:
+    """Read a bounded JSONL trace file and extract clean chronological desktop_act steps."""
+    try:
+        st = os.stat(trace_path)
+        if not stat.S_ISREG(st.st_mode):
+            return {"ok": False, "path": trace_path, "steps": [], "background": False, "errors": [f"Trace path is not a regular file: {trace_path}"]}
+        if st.st_size > max_bytes:
+            return {
+                "ok": False,
+                "path": trace_path,
+                "steps": [],
+                "background": False,
+                "errors": [f"Trace file exceeds maximum allowed size of {max_bytes} bytes ({st.st_size} bytes)"],
+            }
+        with open(trace_path, "rb") as fh:
+            raw_bytes = fh.read(max_bytes + 1)
+        if len(raw_bytes) > max_bytes:
+            return {
+                "ok": False,
+                "path": trace_path,
+                "steps": [],
+                "background": False,
+                "errors": [f"Trace file exceeds maximum allowed size of {max_bytes} bytes"],
+            }
+        text = raw_bytes.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return {"ok": False, "path": trace_path, "steps": [], "background": False, "errors": [f"Failed to read trace file: {exc}"]}
+
+    steps: list[dict[str, Any]] = []
+    errors: list[str] = []
+    modes_seen: set[str] = set()
+    records_read = 0
+
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError as exc:
+            errors.append(f"line {lineno}: invalid JSON ({exc.msg})")
+            continue
+        if not isinstance(rec, dict):
+            errors.append(f"line {lineno}: record must be a JSON object")
+            continue
+
+        records_read += 1
+        tool = rec.get("tool")
+        if isinstance(tool, str) and tool.strip() and tool.strip().lower() != "desktop_act":
+            continue
+
+        mode = rec.get("mode")
+        if isinstance(mode, str) and mode.strip().lower() in ("foreground", "background"):
+            modes_seen.add(mode.strip().lower())
+
+        rec_steps = rec.get("steps")
+        if isinstance(rec_steps, list):
+            for s_idx, step_entry in enumerate(rec_steps):
+                if not isinstance(step_entry, dict):
+                    errors.append(f"line {lineno} step[{s_idx}]: entry must be an object")
+                    continue
+                outer_op = step_entry.get("op")
+                inh_op = str(outer_op).strip().lower() if isinstance(outer_op, str) and outer_op.strip() else ""
+                s_args = step_entry.get("args")
+                if isinstance(s_args, dict):
+                    cleaned = _clean_exported_step(s_args, inherited_op=inh_op)
+                else:
+                    cleaned = _clean_exported_step(step_entry, inherited_op=inh_op)
+                if cleaned:
+                    steps.append(cleaned)
+        else:
+            outer_op = rec.get("op") if rec.get("op") is not None else rec.get("action")
+            inh_op = str(outer_op).strip().lower() if isinstance(outer_op, str) and outer_op.strip() else ""
+            s_args = rec.get("args")
+            if isinstance(s_args, dict):
+                cleaned = _clean_exported_step(s_args, inherited_op=inh_op)
+            else:
+                cleaned = _clean_exported_step(rec, inherited_op=inh_op)
+            if cleaned:
+                steps.append(cleaned)
+
+    if errors:
+        return {"ok": False, "path": trace_path, "steps": steps, "background": False, "records": records_read, "errors": errors}
+    if not steps:
+        return {
+            "ok": False,
+            "path": trace_path,
+            "steps": [],
+            "background": False,
+            "records": records_read,
+            "errors": ["Trace file contains no exportable desktop_act steps"],
+        }
+
+    all_bg = modes_seen == {"background"}
+    return {
+        "ok": True,
+        "path": trace_path,
+        "steps": steps,
+        "background": all_bg,
+        "records": records_read,
+        "errors": [],
+    }
+
+
+def write_json_atomic(out_path: str, payload: Any) -> None:
+    """Atomically write UTF-8 JSON to out_path via same-directory temp file + os.replace."""
+    target = os.path.abspath(out_path)
+    if os.path.isdir(target):
+        raise IsADirectoryError(f"Output path is a directory: {out_path}")
+    parent = os.path.dirname(target)
+    if parent and not os.path.isdir(parent):
+        os.makedirs(parent, exist_ok=True)
+    data = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=parent or ".",
+            prefix=".computer-use-export-",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
