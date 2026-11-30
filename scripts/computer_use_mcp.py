@@ -34,6 +34,7 @@ if "numpy" not in sys.modules and "fast_ocr" not in sys.modules:
     if os.environ.get("OMP_THREAD_LIMIT") == "1":
         os.environ["_AGCU_OMP_CLEAN"] = "1"
 import platform
+import stat
 import statistics
 import tempfile
 import threading
@@ -133,6 +134,366 @@ def _opt_str(val: Any, default: str) -> str:
     if val is None:
         return default
     return str(val)
+
+
+def _env_int(name: str, default: int, *, min_val: int = 0) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return max(min_val, val)
+    except ValueError:
+        return default
+
+
+_AUDIT_DEFAULT_MAX_BYTES = 5 * 1024 * 1024  # 5 MiB
+_AUDIT_DEFAULT_BACKUPS = 3
+
+_FOREGROUND_ACT_OPS = frozenset({
+    "click", "click_and_type", "wait_and_click", "open_url", "keys", "repeat",
+    "move", "hover", "drag", "scroll", "type", "key", "hotkey", "press",
+    "ax_action", "focus", "window", "launch", "wait", "screenshot",
+})
+_BACKGROUND_ACT_OPS = frozenset({
+    "click", "click_and_type", "wait_and_click", "keys", "repeat",
+    "move", "hover", "drag", "scroll", "type", "key", "hotkey", "press",
+    "launch", "wait", "screenshot",
+})
+_VALID_MOUSE_BUTTONS = frozenset({"left", "right", "middle"})
+_VALID_SCROLL_DIRECTIONS = frozenset({"up", "down", "left", "right"})
+_VALID_TYPE_MODES = frozenset({"auto", "paste", "keys"})
+_VALID_COORD_SCOPES = frozenset({"screen", "active", "last_image"})
+_MAX_REPEAT_DEPTH = 2
+_MAX_REPEAT_COUNT = 200
+_MAX_EXPANDED_ACT_STEPS = 1000
+
+
+class StepValidationError(ValueError):
+    """Raised when pre-execution desktop_act step validation fails."""
+
+    def __init__(self, step_index: int, op: str, detail: str, path: str | None = None) -> None:
+        self.step_index = step_index
+        self.op = op
+        self.detail = detail
+        self.path = path or f"step[{step_index}]"
+        super().__init__(f"{self.path}: {detail}")
+
+
+def _validate_point_fields(
+    step: dict[str, Any],
+    *,
+    prefix: str,
+    required: bool,
+    allow_text: bool,
+    step_idx: int,
+    op: str,
+    path: str,
+) -> None:
+    ref_k = f"{prefix}ref"
+    x_k, y_k = f"{prefix}x", f"{prefix}y"
+    nx_k, ny_k = f"{prefix}nx", f"{prefix}ny"
+    try:
+        has_ref = step.get(ref_k) is not None
+        if has_ref:
+            _opt_int(step[ref_k], 0)
+
+        has_x = step.get(x_k) is not None
+        has_y = step.get(y_k) is not None
+        if has_x != has_y:
+            raise ValueError(f"Both '{x_k}' and '{y_k}' must be provided together")
+        if has_x and has_y:
+            _opt_float(step[x_k], 0.0)
+            _opt_float(step[y_k], 0.0)
+
+        has_nx = step.get(nx_k) is not None
+        has_ny = step.get(ny_k) is not None
+        if has_nx != has_ny:
+            raise ValueError(f"Both '{nx_k}' and '{ny_k}' must be provided together")
+        if has_nx and has_ny:
+            nx_v = _opt_float(step[nx_k], 0.0)
+            ny_v = _opt_float(step[ny_k], 0.0)
+            if not (0.0 <= nx_v <= 1000.0) or not (0.0 <= ny_v <= 1000.0):
+                raise ValueError(f"{nx_k}/{ny_k} must be within [0, 1000], got ({nx_v}, {ny_v})")
+        if prefix == "" and step.get("coord_scope") is not None:
+            cs = _opt_str(step.get("coord_scope"), "screen").lower() or "screen"
+            if cs not in _VALID_COORD_SCOPES:
+                raise ValueError(f"Unsupported coord_scope: {cs!r}")
+
+        if prefix == "":
+            _opt_int(step.get("offset_x"), 0)
+            _opt_int(step.get("offset_y"), 0)
+            DesktopEngine._parse_area(step.get("area"), required=False)
+
+        has_text = bool(
+            (allow_text and step.get(f"{prefix}text"))
+            or (prefix == "" and (step.get("text_target") or step.get("target")))
+        )
+        if required and not (has_ref or (has_x and has_y) or (has_nx and has_ny) or has_text):
+            raise ValueError(f"Missing target: provide {ref_k}, {x_k}/{y_k}, {nx_k}/{ny_k}, or text")
+    except StepValidationError:
+        raise
+    except ValueError as exc:
+        raise StepValidationError(step_idx, op, str(exc), path=path) from exc
+
+
+def validate_act_steps(
+    steps: Any,
+    *,
+    background: bool = False,
+    max_expanded_steps: int = _MAX_EXPANDED_ACT_STEPS,
+    skip_continue_on_error: bool = False,
+) -> dict[str, Any]:
+    """Validate a desktop_act step list before executing step 0 and return the normalized plan."""
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("'steps' must be a non-empty list")
+
+    def _validate_list(
+        step_list: list[Any],
+        *,
+        depth: int,
+        path_prefix: str,
+        top_idx: int | None,
+    ) -> tuple[int, list[dict[str, Any]]]:
+        total_expanded = 0
+        plan: list[dict[str, Any]] = []
+        for idx, raw_step in enumerate(step_list):
+            t_idx = idx if top_idx is None else top_idx
+            loc = f"{path_prefix}step[{idx}]"
+            if not isinstance(raw_step, dict):
+                msg = "Step must be an object" if depth == 0 else f"repeat step {idx} must be an object"
+                raise StepValidationError(t_idx, "", msg, path=loc)
+
+            raw_op = raw_step.get("op") if raw_step.get("op") is not None else raw_step.get("action")
+            op = raw_op.lower() if isinstance(raw_op, str) else ""
+
+            if skip_continue_on_error and depth == 0 and _opt_bool(raw_step.get("continue_on_error"), False):
+                total_expanded += 1
+                plan.append({"step": idx, "op": op or str(raw_op or ""), "continue_on_error": True})
+                continue
+
+            if not isinstance(raw_op, str) or not op:
+                msg = f"Unsupported background op: {raw_op!r}" if background else f"Unknown desktop_act op: {raw_op!r}"
+                raise StepValidationError(t_idx, str(raw_op or ""), msg, path=loc)
+            if background and op not in _BACKGROUND_ACT_OPS:
+                raise StepValidationError(t_idx, op, f"Unsupported background op: {op!r}", path=loc)
+            if not background and op not in _FOREGROUND_ACT_OPS:
+                raise StepValidationError(t_idx, op, f"Unknown desktop_act op: {op!r}", path=loc)
+
+            entry: dict[str, Any] = {"step": idx, "op": op}
+            step_expanded = 1
+            try:
+                if op == "click":
+                    _validate_point_fields(raw_step, prefix="", required=background, allow_text=True, step_idx=t_idx, op=op, path=loc)
+                    btn = _opt_str(raw_step.get("button"), "left").lower()
+                    if btn not in _VALID_MOUSE_BUTTONS:
+                        raise ValueError(f"Unsupported button: {btn!r}")
+                    cnt = 2 if _opt_bool(raw_step.get("double"), False) else _opt_int(raw_step.get("count"), 1)
+                    if cnt < 1:
+                        raise ValueError(f"click count must be >= 1, got {cnt}")
+                    if raw_step.get("duration_ms") is not None and _opt_int(raw_step.get("duration_ms"), 0) < 0:
+                        raise ValueError("duration_ms must be >= 0")
+                    entry.update({"button": btn, "count": cnt})
+                elif op in ("move", "hover"):
+                    _validate_point_fields(raw_step, prefix="", required=True, allow_text=True, step_idx=t_idx, op=op, path=loc)
+                    if raw_step.get("duration_ms") is not None and _opt_int(raw_step.get("duration_ms"), 0) < 0:
+                        raise ValueError("duration_ms must be >= 0")
+                elif op == "drag":
+                    _validate_point_fields(raw_step, prefix="from_", required=True, allow_text=True, step_idx=t_idx, op=op, path=loc)
+                    _validate_point_fields(raw_step, prefix="to_", required=True, allow_text=True, step_idx=t_idx, op=op, path=loc)
+                    btn = _opt_str(raw_step.get("button"), "left").lower()
+                    if btn not in _VALID_MOUSE_BUTTONS:
+                        raise ValueError(f"Unsupported button: {btn!r}")
+                    if _opt_int(raw_step.get("duration_ms"), 140) < 0:
+                        raise ValueError("duration_ms must be >= 0")
+                    d_steps = _opt_int(raw_step.get("steps"), 14)
+                    if d_steps < 1:
+                        raise ValueError(f"drag steps must be >= 1, got {d_steps}")
+                    entry["button"] = btn
+                elif op == "scroll":
+                    _validate_point_fields(raw_step, prefix="", required=False, allow_text=True, step_idx=t_idx, op=op, path=loc)
+                    direction = _opt_str(raw_step.get("direction"), "down").lower()
+                    if direction not in _VALID_SCROLL_DIRECTIONS:
+                        raise ValueError(f"Invalid scroll direction: {direction!r}")
+                    raw_clicks = raw_step.get("clicks") if raw_step.get("clicks") is not None else raw_step.get("amount")
+                    clicks = _opt_int(raw_clicks, 5)
+                    if clicks < 1:
+                        raise ValueError(f"scroll clicks must be >= 1, got {clicks}")
+                    entry.update({"direction": direction, "clicks": clicks})
+                elif op == "type":
+                    if "text" not in raw_step:
+                        raise ValueError("op='type' requires 'text'")
+                    _validate_point_fields(raw_step, prefix="", required=False, allow_text=False, step_idx=t_idx, op=op, path=loc)
+                    mode = _opt_str(raw_step.get("mode"), "auto").lower() or "auto"
+                    if mode not in _VALID_TYPE_MODES:
+                        raise ValueError(f"Unsupported type mode: {mode!r}")
+                    if _opt_int(raw_step.get("key_delay_ms"), 0) < 0:
+                        raise ValueError("key_delay_ms must be >= 0")
+                    entry.update({"chars": len(_opt_str(raw_step.get("text"), "")), "mode": mode})
+                elif op == "click_and_type":
+                    if "text" not in raw_step and "value" not in raw_step:
+                        raise ValueError("op='click_and_type' requires 'text' or 'value'")
+                    _validate_point_fields(raw_step, prefix="", required=False, allow_text=False, step_idx=t_idx, op=op, path=loc)
+                    mode = _opt_str(raw_step.get("mode"), "auto").lower() or "auto"
+                    if mode not in _VALID_TYPE_MODES:
+                        raise ValueError(f"Unsupported type mode: {mode!r}")
+                    if _opt_int(raw_step.get("key_delay_ms"), 0) < 0:
+                        raise ValueError("key_delay_ms must be >= 0")
+                    val_txt = raw_step.get("text") if raw_step.get("text") is not None else raw_step.get("value")
+                    entry.update({"chars": len(_opt_str(val_txt, "")), "mode": mode})
+                elif op == "wait_and_click":
+                    q = str(raw_step.get("text") or raw_step.get("target") or "").strip()
+                    if not q:
+                        raise ValueError("wait_and_click requires 'text'")
+                    if _opt_int(raw_step.get("timeout_ms"), 2500) < 0:
+                        raise ValueError("timeout_ms must be >= 0")
+                    if _opt_float(raw_step.get("poll_ms"), 20.0) < 0:
+                        raise ValueError("poll_ms must be >= 0")
+                    DesktopEngine._parse_area(raw_step.get("area"), required=False)
+                    _opt_int(raw_step.get("offset_x"), 0)
+                    _opt_int(raw_step.get("offset_y"), 0)
+                    btn = _opt_str(raw_step.get("button"), "left").lower()
+                    if btn not in _VALID_MOUSE_BUTTONS:
+                        raise ValueError(f"Unsupported button: {btn!r}")
+                    cnt = 2 if _opt_bool(raw_step.get("double"), False) else _opt_int(raw_step.get("count"), 1)
+                    if cnt < 1:
+                        raise ValueError(f"click count must be >= 1, got {cnt}")
+                    mode = _opt_str(raw_step.get("mode"), "auto").lower() or "auto"
+                    if mode not in _VALID_TYPE_MODES:
+                        raise ValueError(f"Unsupported type mode: {mode!r}")
+                    entry.update({"text": q, "button": btn, "count": cnt})
+                elif op == "open_url":
+                    url = str(raw_step.get("url") or "").strip()
+                    if not url:
+                        raise ValueError("open_url requires 'url'")
+                    if _opt_int(raw_step.get("timeout_ms"), 4000) < 0:
+                        raise ValueError("timeout_ms must be >= 0")
+                    mode = _opt_str(raw_step.get("mode"), "auto").lower() or "auto"
+                    if mode not in _VALID_TYPE_MODES:
+                        raise ValueError(f"Unsupported type mode: {mode!r}")
+                    entry["url"] = url
+                elif op in ("key", "hotkey", "press"):
+                    keys = raw_step.get("keys") if raw_step.get("keys") is not None else raw_step.get("key")
+                    if not keys or not isinstance(keys, (str, list)):
+                        raise ValueError("Missing 'keys' (e.g. 'ctrl+s' or 'enter')")
+                    cnt = _opt_int(raw_step.get("count"), 1)
+                    if cnt < 1:
+                        raise ValueError(f"key count must be >= 1, got {cnt}")
+                    entry.update({"keys": keys, "count": cnt})
+                elif op == "keys":
+                    seq = raw_step.get("sequence") or raw_step.get("keys")
+                    if not isinstance(seq, list) or not seq:
+                        raise ValueError("op='keys' requires a non-empty 'sequence' list")
+                    for ci, combo in enumerate(seq):
+                        if not combo or not isinstance(combo, (str, list)):
+                            raise ValueError(f"op='keys' sequence[{ci}] must be a non-empty key combo")
+                    if _opt_float(raw_step.get("delay_ms"), 10.0) < 0:
+                        raise ValueError("delay_ms must be >= 0")
+                    entry["sequence_len"] = len(seq)
+                elif op == "repeat":
+                    if depth >= _MAX_REPEAT_DEPTH:
+                        raise ValueError("repeat nesting limit exceeded")
+                    inner = raw_step.get("steps")
+                    if not isinstance(inner, list) or not inner:
+                        raise ValueError("op='repeat' requires non-empty 'steps'")
+                    cnt = _opt_int(raw_step.get("count"), 1)
+                    if cnt < 1:
+                        raise ValueError(f"repeat count must be >= 1, got {cnt}")
+                    if cnt > _MAX_REPEAT_COUNT:
+                        raise ValueError(f"repeat count exceeds maximum ({_MAX_REPEAT_COUNT}), got {cnt}")
+                    if _opt_float(raw_step.get("delay_ms"), 8.0) < 0:
+                        raise ValueError("delay_ms must be >= 0")
+                    inner_expanded, inner_plan = _validate_list(
+                        inner,
+                        depth=depth + 1,
+                        path_prefix=f"{loc}.repeat.",
+                        top_idx=t_idx,
+                    )
+                    step_expanded = cnt * inner_expanded
+                    entry.update({"count": cnt, "expanded_steps": step_expanded, "steps": inner_plan})
+                elif op == "ax_action":
+                    rid = raw_step.get("ref")
+                    if rid is None:
+                        raise ValueError("ax_action requires 'ref'")
+                    entry["ref"] = _opt_int(rid, 0)
+                elif op == "focus":
+                    pass
+                elif op == "window":
+                    wact = str(raw_step.get("window_action") or raw_step.get("subaction") or "focus").lower()
+                    if wact not in DesktopEngine._WINDOW_CONTROL_ACTIONS:
+                        raise ValueError(f"Unsupported window action: {wact!r}")
+                    for k in ("x", "y", "w", "h"):
+                        if raw_step.get(k) is not None:
+                            _opt_int(raw_step[k], 0)
+                    entry["window_action"] = wact
+                elif op == "launch":
+                    cmd = raw_step.get("command")
+                    if not cmd or not isinstance(cmd, (str, list)):
+                        raise ValueError("Missing 'command' for launch")
+                    if _opt_int(raw_step.get("timeout_ms"), 4000) < 0:
+                        raise ValueError("timeout_ms must be >= 0")
+                    if _opt_int(raw_step.get("wait_ms"), 500) < 0:
+                        raise ValueError("wait_ms must be >= 0")
+                elif op == "wait":
+                    if _opt_int(raw_step.get("timeout_ms"), 4000) < 0:
+                        raise ValueError("timeout_ms must be >= 0")
+                    if _opt_float(raw_step.get("poll_ms"), 20.0) < 0:
+                        raise ValueError("poll_ms must be >= 0")
+                    DesktopEngine._parse_area(raw_step.get("area"), required=False)
+                    if _opt_bool(raw_step.get("change"), False):
+                        if _opt_float(raw_step.get("threshold_pct"), 0.15) < 0.0:
+                            raise ValueError("threshold_pct must be >= 0")
+                    elif not (raw_step.get("app") or raw_step.get("gone") or raw_step.get("text")):
+                        if _opt_int(raw_step.get("ms"), 150) < 0:
+                            raise ValueError("ms must be >= 0")
+                elif op == "screenshot":
+                    fmt = _opt_str(raw_step.get("format"), "jpeg").lower()
+                    if fmt not in ("jpeg", "png"):
+                        raise ValueError(f"Unsupported screenshot format: {fmt!r}")
+                    if _opt_int(raw_step.get("max_width"), 1280) <= 0:
+                        raise ValueError("max_width must be > 0")
+                    q_val = _opt_int(raw_step.get("quality"), 75)
+                    if not (1 <= q_val <= 100):
+                        raise ValueError(f"quality must be between 1 and 100, got {q_val}")
+                    if not background:
+                        scope = _opt_str(raw_step.get("scope"), "screen").lower() or "screen"
+                        if scope not in ("screen", "active", "window", "area", "ref"):
+                            raise ValueError(f"Unsupported screenshot scope: {scope!r}")
+                        if scope == "area":
+                            DesktopEngine._parse_area(raw_step.get("area"), required=True)
+                        elif scope == "ref":
+                            if raw_step.get("ref") is None:
+                                raise ValueError("scope='ref' requires ref=<int>")
+                            _opt_int(raw_step["ref"], 0)
+                            if _opt_int(raw_step.get("pad"), 40) < 0:
+                                raise ValueError("pad must be >= 0")
+                    else:
+                        DesktopEngine._parse_area(raw_step.get("area"), required=False)
+            except StepValidationError:
+                raise
+            except ValueError as exc:
+                raise StepValidationError(t_idx, op, str(exc), path=loc) from exc
+
+            total_expanded += step_expanded
+            if total_expanded > max_expanded_steps:
+                raise StepValidationError(
+                    t_idx,
+                    op,
+                    f"Expanded step count ({total_expanded}) exceeds maximum ({max_expanded_steps})",
+                    path=loc,
+                )
+            plan.append(entry)
+        return total_expanded, plan
+
+    expanded_steps, plan = _validate_list(steps, depth=0, path_prefix="", top_idx=None)
+    return {
+        "ok": True,
+        "background": bool(background),
+        "step_count": len(steps),
+        "expanded_steps": expanded_steps,
+        "ops": [p["op"] for p in plan],
+        "plan": plan,
+    }
 
 
 def normalized_to_screen(
@@ -255,6 +616,9 @@ class DesktopEngine:
         self._smooth_default = os.environ.get("COMPUTER_USE_SMOOTH_CURSOR", "1").strip().lower() not in ("0", "false", "off")
         self._independent_cursor_default = os.environ.get("COMPUTER_USE_INDEPENDENT_CURSOR", "1").strip().lower() not in ("0", "false", "off")
         self._audit_path = os.environ.get("COMPUTER_USE_AUDIT_LOG", "").strip() or None
+        self._audit_max_bytes = _env_int("COMPUTER_USE_AUDIT_MAX_BYTES", _AUDIT_DEFAULT_MAX_BYTES, min_val=0)
+        self._audit_backups = _env_int("COMPUTER_USE_AUDIT_BACKUPS", _AUDIT_DEFAULT_BACKUPS, min_val=0)
+        self._audit_lock = threading.Lock()
         self._quick_screenshot_path: str | None = None
 
     def shutdown(self) -> None:
@@ -411,8 +775,36 @@ class DesktopEngine:
             return [cls._sanitize_audit_args(item, _depth + 1) for item in obj]
         return obj
 
+    def _rotate_audit_locked(self, path: str, incoming_bytes: int) -> None:
+        max_bytes = int(self._audit_max_bytes)
+        if max_bytes <= 0:
+            return
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return
+        if not stat.S_ISREG(st.st_mode):
+            return
+        cur_size = st.st_size
+        if cur_size <= 0 or (cur_size + incoming_bytes) <= max_bytes:
+            return
+        backups = max(0, int(self._audit_backups))
+        if backups == 0:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            return
+        for idx in range(backups - 1, 0, -1):
+            src = f"{path}.{idx}"
+            dst = f"{path}.{idx + 1}"
+            if os.path.exists(src):
+                os.replace(src, dst)
+        os.replace(path, f"{path}.1")
+
     def audit(self, tool: str, args: dict[str, Any], ok: bool, elapsed_ms: float, error: str | None = None) -> None:
-        if not self._audit_path:
+        path = self._audit_path
+        if not path:
             return
         try:
             safe_args = self._sanitize_audit_args(args)
@@ -425,8 +817,43 @@ class DesktopEngine:
             }
             if error:
                 rec["error"] = error
-            with open(self._audit_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+            payload = (json.dumps(rec, separators=(",", ":")) + "\n").encode("utf-8")
+            parent = os.path.dirname(path)
+            with self._audit_lock:
+                try:
+                    existing = os.lstat(path)
+                    if not stat.S_ISREG(existing.st_mode):
+                        return
+                except FileNotFoundError:
+                    pass
+                if parent and not os.path.isdir(parent):
+                    os.makedirs(parent, exist_ok=True)
+                self._rotate_audit_locked(path, len(payload))
+                flags = (
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_APPEND
+                    | getattr(os, "O_BINARY", 0)
+                    | getattr(os, "O_NOFOLLOW", 0)
+                )
+                fd = os.open(path, flags, 0o600)
+                try:
+                    if hasattr(os, "fchmod"):
+                        try:
+                            st = os.fstat(fd)
+                            if (st.st_mode & 0o777) != 0o600:
+                                os.fchmod(fd, 0o600)
+                        except OSError:
+                            pass
+                    with os.fdopen(fd, "wb") as f:
+                        fd = -1
+                        f.write(payload)
+                finally:
+                    if fd >= 0:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
         except Exception:
             pass
 
@@ -1438,6 +1865,29 @@ class DesktopEngine:
             settle_opt = "fast_flip"
         max_width = _opt_int(args.get("max_width"), 896)
         quality = _opt_int(args.get("quality"), 62)
+        dry_run = _opt_bool(args.get("dry_run"), False)
+
+        if dry_run:
+            plan = validate_act_steps(raw_steps, background=bg)
+            return [{"type": "text", "text": json.dumps({"dry_run": True, **plan}, indent=2)}]
+
+        try:
+            validate_act_steps(raw_steps, background=bg, skip_continue_on_error=True)
+        except StepValidationError as exc:
+            total_ms = (time.perf_counter() - t0) * 1000.0
+            err_rec = {
+                "step": exc.step_index,
+                "op": exc.op,
+                "ok": False,
+                "validation_error": True,
+                "error": str(exc),
+            }
+            prefix = "BG_ACT" if bg else "ACT"
+            lines = [
+                f"{prefix}: 0/{len(raw_steps)} ok | {total_ms:.1f} ms | VALIDATION_FAILED",
+                "STEPS: " + json.dumps([err_rec], separators=(",", ":")),
+            ]
+            return [{"type": "text", "text": "\n".join(lines)}]
 
         need_pre_state = (not bg) and self._steps_need_active_win(raw_steps)
         st_before = self.windows.state() if need_pre_state else {"active": None, "cursor": {"x": 0, "y": 0}}
@@ -2430,6 +2880,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "op": {"type": "string", "description": "Single-step shorthand op when 'steps' is omitted."},
                 "background": {"type": "boolean", "default": False},
+                "dry_run": {"type": "boolean", "default": False, "description": "Validate all steps and return the normalized execution plan without mutating desktop state."},
                 "fast": {"type": "boolean", "default": False, "description": "Instant 0ms cursor snap and skip settle/diff for maximum speed."},
                 "smooth": {"type": "boolean", "default": True},
                 "independent_cursor": {"type": "boolean", "default": True},
