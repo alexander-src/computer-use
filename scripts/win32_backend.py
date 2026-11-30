@@ -1226,7 +1226,16 @@ class WinScreenCapture:
         return frame.rgba[::step, ::step, :3].astype(np.int16, copy=False)
 
     def diff_frames(self, before: Frame, after: Frame, *, ignore_rects: list[tuple[int, int, int, int]] | None = None) -> dict[str, Any]:
-        if before.width != after.width or before.height != after.height or before.rgba.shape[:2] != after.rgba.shape[:2]:
+        sc_before = before.scale if before.scale > 0 else 1.0
+        sc_after = after.scale if after.scale > 0 else 1.0
+        if (
+            before.width != after.width
+            or before.height != after.height
+            or before.rgba.shape[:2] != after.rgba.shape[:2]
+            or before.origin_x != after.origin_x
+            or before.origin_y != after.origin_y
+            or abs(sc_before - sc_after) > 1e-3
+        ):
             return {"changed_pct": 100.0, "changed_bbox": [after.origin_x, after.origin_y, after.logical_width, after.logical_height]}
         step = max(1, min(after.width, after.height) // 180)
         a = before.rgba[::step, ::step, :3].astype(np.int16)
@@ -1237,15 +1246,15 @@ class WinScreenCapture:
         if changed == 0:
             return {"changed_pct": 0.0, "changed_bbox": None}
         ys, xs = np.nonzero(diff)
-        sc = after.scale if after.scale > 0 else 1.0
-        x0 = after.origin_x + int(round((int(xs.min()) * step) / sc))
-        y0 = after.origin_y + int(round((int(ys.min()) * step) / sc))
-        x1 = after.origin_x + int(round(min(after.width, int(xs.max() + 1) * step) / sc))
-        y1 = after.origin_y + int(round(min(after.height, int(ys.max() + 1) * step) / sc))
+        x0 = after.origin_x + int(round((int(xs.min()) * step) / sc_after))
+        y0 = after.origin_y + int(round((int(ys.min()) * step) / sc_after))
+        x1 = after.origin_x + int(round(min(after.width, int(xs.max() + 1) * step) / sc_after))
+        y1 = after.origin_y + int(round(min(after.height, int(ys.max() + 1) * step) / sc_after))
         return {"changed_pct": round(100.0 * changed / max(1, diff.size), 2), "changed_bbox": [x0, y0, max(1, x1 - x0), max(1, y1 - y0)]}
 
     def diff_from_last(self, frame: Frame, *, ignore_rects: list[tuple[int, int, int, int]] | None = None) -> dict[str, Any] | None:
-        rect = (frame.origin_x, frame.origin_y, frame.width, frame.height)
+        sc = frame.scale if frame.scale > 0 else 1.0
+        rect = (frame.origin_x, frame.origin_y, frame.width, frame.height, round(sc, 4))
         thumb = self._thumbnail(frame)
         res = None
         if self._last_thumb is not None and self._last_frame_rect == rect and self._last_thumb.shape == thumb.shape:
@@ -1309,8 +1318,6 @@ class WinScreenCapture:
         cursor: tuple[int, int] | None = None,
     ) -> dict[str, Any]:
         """Scale, draw GDI+ grid/Set-of-Marks/cursor + 5x7 digit badges, and encode exact-length JPEG/PNG."""
-        from ctypes import wintypes
-
         t0 = time.perf_counter()
         src_w, src_h = frame.width, frame.height
         mw = int(max_width) if max_width is not None else 0
@@ -1319,8 +1326,9 @@ class WinScreenCapture:
             out_h = max(1, int(round(src_h * (out_w / src_w))))
         else:
             out_w, out_h = src_w, src_h
-        scale_x = out_w / max(1, src_w)
-        scale_y = out_h / max(1, src_h)
+        log_w, log_h = frame.logical_width, frame.logical_height
+        scale_x = out_w / max(1, log_w)
+        scale_y = out_h / max(1, log_h)
         out_fmt = "png" if fmt.lower() == "png" else "jpeg"
 
         src_bgra = np.empty((src_h, src_w, 4), dtype=np.uint8)
@@ -1440,6 +1448,8 @@ class WinScreenCapture:
                 # Exact written byte count via IStream::Seek(0, STREAM_SEEK_END=2, &end_pos) (slot 5)
                 end_pos = ctypes.c_uint64(0)
                 hr_s = _com_call(stream, 5, ctypes.c_long, [ctypes.c_int64, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint64)], 0, 2, ctypes.byref(end_pos))
+                from ctypes import wintypes
+
                 hglobal = wintypes.HANDLE()
                 hr_h = self._ole32.GetHGlobalFromStream(stream, ctypes.byref(hglobal))
                 if hr_h != 0 or not hglobal.value:
@@ -1471,8 +1481,8 @@ class WinScreenCapture:
             "image_w": out_w,
             "image_h": out_h,
             "screen_origin": [frame.origin_x, frame.origin_y],
-            "screen_size": [src_w, src_h],
-            "scale_to_screen": round(src_w / max(1, out_w), 4),
+            "screen_size": [log_w, log_h],
+            "scale_to_screen": round(log_w / max(1, out_w), 4),
             "capture_ms": round(frame.capture_ms, 1),
             "encode_ms": round(encode_ms, 1),
             "total_ms": round(frame.capture_ms + encode_ms, 1),
@@ -2003,13 +2013,27 @@ class WinBackgroundSession:
         hwnd = self._require_hwnd()
         frame = self._cap.capture_window_bg(hwnd)
         if area is not None:
-            x0 = max(0, min(frame.width - 1, int(area[0]) - frame.origin_x))
-            y0 = max(0, min(frame.height - 1, int(area[1]) - frame.origin_y))
-            x1 = max(x0 + 1, min(frame.width, x0 + int(area[2])))
-            y1 = max(y0 + 1, min(frame.height, y0 + int(area[3])))
+            sc = frame.scale if frame.scale > 0 else 1.0
+            ax, ay, aw, ah = int(area[0]), int(area[1]), max(1, int(area[2])), max(1, int(area[3]))
+            raw_x0 = math.floor((ax - frame.origin_x) * sc)
+            raw_y0 = math.floor((ay - frame.origin_y) * sc)
+            raw_x1 = math.ceil((ax + aw - frame.origin_x) * sc)
+            raw_y1 = math.ceil((ay + ah - frame.origin_y) * sc)
+            x0 = max(0, min(frame.width - 1, raw_x0))
+            y0 = max(0, min(frame.height - 1, raw_y0))
+            x1 = max(x0 + 1, min(frame.width, raw_x1))
+            y1 = max(y0 + 1, min(frame.height, raw_y1))
             sub = np.ascontiguousarray(frame.rgba[y0:y1, x0:x1, :])
-            return Frame(rgba=sub, origin_x=frame.origin_x + x0, origin_y=frame.origin_y + y0,
-                         width=x1 - x0, height=y1 - y0, scale=1.0, backend=frame.backend, capture_ms=frame.capture_ms)
+            return Frame(
+                rgba=sub,
+                origin_x=frame.origin_x + int(round(x0 / sc)),
+                origin_y=frame.origin_y + int(round(y0 / sc)),
+                width=x1 - x0,
+                height=y1 - y0,
+                scale=frame.scale,
+                backend=frame.backend,
+                capture_ms=frame.capture_ms,
+            )
         return frame
 
     def move(self, x: int, y: int) -> tuple[int, int]:
