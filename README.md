@@ -142,6 +142,12 @@ python3 scripts/computer_use_mcp.py --schema
 # Evaluate COMPUTER_USE_ALLOW_APPS / DENY_APPS against an app, command, or URL (exit 0=allowed, 2=denied)
 python3 scripts/computer_use_mcp.py --check-policy 'bash -c "1password"' --kind command --json
 
+# Preflight-validate a JSON step runbook (file path or '-' for stdin) against schema and active app policy
+python3 scripts/computer_use_mcp.py --validate-steps runbook.json --json
+
+# Summarize active and rotated JSONL audit logs (tools, ops, policy denials, apps/windows, redaction)
+python3 scripts/computer_use_mcp.py --audit-summary /path/to/audit.jsonl --json
+
 # Non-destructive MCP protocol and live desktop backend check (human-readable or JSON)
 python3 scripts/computer_use_mcp.py --selftest
 python3 scripts/computer_use_mcp.py --selftest --json

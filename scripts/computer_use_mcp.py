@@ -86,11 +86,14 @@ from policy import (
 )
 from trace_stats import (
     DEFAULT_LATENCY_THRESHOLD_PCT as DEFAULT_LATENCY_THRESHOLD_PCT,
+    analyze_audit_log as analyze_audit_log,
     analyze_trace_file as analyze_trace_file,
     compute_percentile as compute_percentile,
     diff_trace_files as diff_trace_files,
+    format_audit_summary_text as format_audit_summary_text,
     format_trace_diff_text as format_trace_diff_text,
     format_trace_stats_text as format_trace_stats_text,
+    run_audit_summary as run_audit_summary,
     run_diff_traces as run_diff_traces,
     run_trace_stats as run_trace_stats,
 )
@@ -5926,6 +5929,258 @@ def run_replay_dry_run(path: str, *, as_json: bool = False) -> int:
     return 0 if report["ok"] else 1
 
 
+_MAX_VALIDATE_STEPS_BYTES = 4 * 1024 * 1024  # 4 MiB
+
+
+def validate_steps_source(
+    source: str,
+    *,
+    max_bytes: int = _MAX_VALIDATE_STEPS_BYTES,
+    policy: AppPolicy | None = None,
+    env: dict[str, str] | None = None,
+    stdin_stream: Any = None,
+) -> tuple[dict[str, Any], int]:
+    """Read a JSON step runbook (file path or '-' for stdin), validate schema + active app policy, and return (report, exit_code)."""
+    active_policy = policy if policy is not None else AppPolicy.from_env(env=env)
+    src_label = "<stdin>" if source == "-" else source
+
+    def _make_report(
+        *,
+        valid: bool,
+        background: bool = False,
+        step_count: int = 0,
+        expanded_steps: int = 0,
+        ops_summary: dict[str, int] | None = None,
+        errors: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "valid": valid,
+            "source": src_label,
+            "background": background,
+            "step_count": step_count,
+            "expanded_steps": expanded_steps,
+            "policy_active": active_policy.active,
+            "policy_mode": active_policy.mode,
+            "ops_summary": dict(sorted((ops_summary or {}).items())),
+            "errors": list(errors or []),
+        }
+
+    # 1. Read bounded UTF-8 text from stdin or regular file
+    try:
+        if source == "-":
+            stream = sys.stdin if stdin_stream is None else stdin_stream
+            buf = getattr(stream, "buffer", None)
+            if buf is not None:
+                raw_bytes = buf.read(max_bytes + 1)
+            else:
+                raw_txt = stream.read(max_bytes + 1)
+                raw_bytes = raw_txt.encode("utf-8") if isinstance(raw_txt, str) else bytes(raw_txt)
+            if len(raw_bytes) > max_bytes:
+                return _make_report(
+                    valid=False,
+                    errors=[{
+                        "step_index": None,
+                        "kind": "input",
+                        "message": f"Input exceeds maximum allowed size of {max_bytes} bytes",
+                    }],
+                ), 1
+            text = raw_bytes.decode("utf-8")
+        else:
+            st = os.stat(source)
+            if not stat.S_ISREG(st.st_mode):
+                return _make_report(
+                    valid=False,
+                    errors=[{
+                        "step_index": None,
+                        "kind": "input",
+                        "message": f"Steps path is not a regular file: {source}",
+                    }],
+                ), 1
+            if st.st_size > max_bytes:
+                return _make_report(
+                    valid=False,
+                    errors=[{
+                        "step_index": None,
+                        "kind": "input",
+                        "message": f"Steps file exceeds maximum allowed size of {max_bytes} bytes ({st.st_size} bytes)",
+                    }],
+                ), 1
+            with open(source, "rb") as fh:
+                raw_bytes = fh.read(max_bytes + 1)
+            if len(raw_bytes) > max_bytes:
+                return _make_report(
+                    valid=False,
+                    errors=[{
+                        "step_index": None,
+                        "kind": "input",
+                        "message": f"Steps file exceeds maximum allowed size of {max_bytes} bytes",
+                    }],
+                ), 1
+            text = raw_bytes.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return _make_report(
+            valid=False,
+            errors=[{
+                "step_index": None,
+                "kind": "input",
+                "message": f"Failed to read steps input: {exc}",
+            }],
+        ), 1
+
+    # 2. Parse JSON
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        return _make_report(
+            valid=False,
+            errors=[{
+                "step_index": None,
+                "kind": "json",
+                "message": f"Invalid JSON: {exc.msg} (line {exc.lineno}, col {exc.colno})",
+            }],
+        ), 1
+
+    # 3. Extract step list + optional background flag
+    background = False
+    if isinstance(payload, list):
+        raw_steps = payload
+    elif isinstance(payload, dict):
+        raw_bg = payload.get("background")
+        if raw_bg is not None and not isinstance(raw_bg, bool):
+            return _make_report(
+                valid=False,
+                errors=[{
+                    "step_index": None,
+                    "kind": "schema",
+                    "message": f"'background' must be a boolean, got {type(raw_bg).__name__}",
+                }],
+            ), 2
+        background = bool(raw_bg) if raw_bg is not None else False
+        raw_steps = payload.get("steps")
+        if not isinstance(raw_steps, list):
+            return _make_report(
+                valid=False,
+                background=background,
+                errors=[{
+                    "step_index": None,
+                    "kind": "schema",
+                    "message": "Top-level object must contain a 'steps' list",
+                }],
+            ), 2
+    else:
+        return _make_report(
+            valid=False,
+            errors=[{
+                "step_index": None,
+                "kind": "schema",
+                "message": f"Expected JSON array of steps or object with 'steps' list, got {type(payload).__name__}",
+            }],
+        ), 2
+
+    if not raw_steps:
+        return _make_report(
+            valid=False,
+            background=background,
+            step_count=0,
+            errors=[{
+                "step_index": None,
+                "kind": "schema",
+                "message": "'steps' must be a non-empty list",
+            }],
+        ), 2
+
+    # 4. Validate every step independently so all schema & policy errors are surfaced together
+    ops_summary: dict[str, int] = {}
+    errors: list[dict[str, Any]] = []
+    expanded_total = 0
+
+    for idx, step in enumerate(raw_steps):
+        op_name = ""
+        if isinstance(step, dict):
+            raw_op = step.get("op") if step.get("op") is not None else step.get("action")
+            if isinstance(raw_op, str) and raw_op.strip():
+                op_name = raw_op.strip().lower()
+                ops_summary[op_name] = ops_summary.get(op_name, 0) + 1
+        try:
+            one_plan = validate_act_steps([step], background=background, policy=active_policy)
+            expanded_total += int(one_plan.get("expanded_steps", 1))
+        except StepValidationError as exc:
+            kind = "policy" if exc.policy_violation is not None else "schema"
+            msg = str(exc)
+            if msg.startswith("step[0]"):
+                msg = f"step[{idx}]" + msg[len("step[0]"):]
+            err_entry: dict[str, Any] = {
+                "step_index": idx,
+                "kind": kind,
+                "message": msg,
+            }
+            if op_name or exc.op:
+                err_entry["op"] = op_name or exc.op
+            if exc.policy_violation is not None:
+                err_entry["policy_mode"] = exc.policy_violation.mode
+                err_entry["policy_rule"] = exc.policy_violation.rule
+            errors.append(err_entry)
+        except ValueError as exc:
+            errors.append({
+                "step_index": idx,
+                "kind": "schema",
+                "message": f"step[{idx}]: {exc}",
+            })
+
+    # 5. Enforce batch-wide limits (e.g. combined expanded step cap across repeat blocks)
+    if not errors:
+        try:
+            full_plan = validate_act_steps(raw_steps, background=background, policy=active_policy)
+            expanded_total = int(full_plan.get("expanded_steps", expanded_total))
+        except StepValidationError as exc:
+            errors.append({
+                "step_index": exc.step_index,
+                "kind": "policy" if exc.policy_violation is not None else "schema",
+                "message": str(exc),
+            })
+
+    valid = len(errors) == 0
+    return _make_report(
+        valid=valid,
+        background=background,
+        step_count=len(raw_steps),
+        expanded_steps=expanded_total,
+        ops_summary=ops_summary,
+        errors=errors,
+    ), (0 if valid else 2)
+
+
+def format_validate_steps_text(report: dict[str, Any]) -> str:
+    """Format a validate_steps_source report into concise human-readable lines."""
+    status = "VALID" if report.get("valid") else "INVALID"
+    mode_tag = "background" if report.get("background") else "foreground"
+    lines = [
+        f"Validate steps [{status}]: {report.get('source')} "
+        f"(mode={mode_tag} steps={report.get('step_count', 0)} "
+        f"expanded={report.get('expanded_steps', 0)} "
+        f"policy={report.get('policy_mode', 'permissive')})"
+    ]
+    if report.get("ops_summary"):
+        lines.append("  ops: " + ", ".join(f"{k}={v}" for k, v in report["ops_summary"].items()))
+    for err in report.get("errors", []):
+        idx_tag = f"step[{err['step_index']}]" if err.get("step_index") is not None else "input"
+        lines.append(f"  ERROR [{err.get('kind')}] {idx_tag}: {err.get('message')}")
+    return "\n".join(lines)
+
+
+def run_validate_steps(source: str, *, as_json: bool = False) -> int:
+    """Validate a JSON step runbook from path or stdin '-', print text or JSON, and return 0, 1, or 2."""
+    report, rc = validate_steps_source(source)
+    if as_json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_validate_steps_text(report))
+        if rc == 1 and report["errors"]:
+            for err in report["errors"]:
+                print(f"Error: {err['message']}", file=sys.stderr)
+    return rc
+
+
 def export_mcp_schema() -> dict[str, Any]:
     """Return the machine-readable MCP server and tool schema payload matching tools/list."""
     return {
@@ -5964,7 +6219,9 @@ def main() -> None:
     parser.add_argument("--schema", action="store_true", help="Export MCP server and tool JSON Schema matching tools/list")
     parser.add_argument("--check-policy", metavar="TARGET", default=None, help="Evaluate active COMPUTER_USE_ALLOW_APPS/DENY_APPS policy against an app, command, or URL without launching anything (exit 0=allowed, 2=denied)")
     parser.add_argument("--kind", choices=VALID_POLICY_KINDS, default=None, help="Target kind for --check-policy (app, command, or url; auto-detected if omitted)")
-    parser.add_argument("--json", action="store_true", help="Emit structured JSON output for --selftest, --bench, --doctor, --check-policy, --replay-dry-run, --trace-stats, or --diff-traces")
+    parser.add_argument("--validate-steps", metavar="STEPS_JSON", default=None, help="Preflight-validate a JSON step runbook (file path or '-' for stdin) against schema and active app policy (exit 0=valid, 2=invalid, 1=read/JSON error)")
+    parser.add_argument("--audit-summary", metavar="AUDIT_JSONL", default=None, help="Summarize active and rotated JSONL audit logs with tool/op counts, policy denials, apps/windows touched, timestamp range, and redaction checks")
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON output for --selftest, --bench, --doctor, --check-policy, --validate-steps, --audit-summary, --replay-dry-run, --trace-stats, or --diff-traces")
     parser.add_argument("--bench", action="store_true", help="Run non-destructive latency benchmarks")
     parser.add_argument("--replay-dry-run", metavar="TRACE_JSONL", default=None, help="Validate a recorded JSONL action trace file without executing actions")
     parser.add_argument("--trace-stats", metavar="TRACE_JSONL", default=None, help="Analyze a JSONL trace file for per-op counts, error rate, p50/p95/max duration_ms, malformed lines, and redaction integrity")
@@ -5992,15 +6249,17 @@ def main() -> None:
             args.bench,
             args.doctor,
             args.check_policy is not None,
+            args.validate_steps is not None,
+            args.audit_summary is not None,
             args.replay_dry_run is not None,
             args.trace_stats is not None,
             args.diff_traces is not None,
         )
     )
     if args.json and json_modes == 0 and not args.schema:
-        parser.error("--json requires --selftest, --bench, --doctor, --check-policy, --replay-dry-run, --trace-stats, or --diff-traces")
+        parser.error("--json requires --selftest, --bench, --doctor, --check-policy, --validate-steps, --audit-summary, --replay-dry-run, --trace-stats, or --diff-traces")
     if args.json and (json_modes + (1 if args.schema else 0)) > 1:
-        parser.error("--json cannot combine --selftest, --bench, --doctor, --check-policy, --replay-dry-run, --trace-stats, and --diff-traces")
+        parser.error("--json cannot combine --selftest, --bench, --doctor, --check-policy, --validate-steps, --audit-summary, --replay-dry-run, --trace-stats, and --diff-traces")
 
     diff_threshold = DEFAULT_LATENCY_THRESHOLD_PCT if args.latency_threshold_pct is None else args.latency_threshold_pct
 
@@ -6008,6 +6267,8 @@ def main() -> None:
         args.schema
         or args.doctor
         or args.check_policy is not None
+        or args.validate_steps is not None
+        or args.audit_summary is not None
         or args.replay_dry_run is not None
         or args.trace_stats is not None
         or args.diff_traces is not None
@@ -6025,6 +6286,10 @@ def main() -> None:
             rc |= run_doctor(as_json=args.json)
         if args.check_policy is not None:
             rc |= run_check_policy(args.check_policy, kind=args.kind, as_json=args.json)
+        if args.validate_steps is not None:
+            rc |= run_validate_steps(args.validate_steps, as_json=args.json)
+        if args.audit_summary is not None:
+            rc |= run_audit_summary(args.audit_summary, as_json=args.json)
         if args.replay_dry_run is not None:
             rc |= run_replay_dry_run(args.replay_dry_run, as_json=args.json)
         if args.trace_stats is not None:
@@ -6053,6 +6318,10 @@ def main() -> None:
             rc |= run_doctor(as_json=args.json)
         if args.check_policy is not None:
             rc |= run_check_policy(args.check_policy, kind=args.kind, as_json=args.json)
+        if args.validate_steps is not None:
+            rc |= run_validate_steps(args.validate_steps, as_json=args.json)
+        if args.audit_summary is not None:
+            rc |= run_audit_summary(args.audit_summary, as_json=args.json)
         if args.replay_dry_run is not None:
             rc |= run_replay_dry_run(args.replay_dry_run, as_json=args.json)
         if args.trace_stats is not None:
