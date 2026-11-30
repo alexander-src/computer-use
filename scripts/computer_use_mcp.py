@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from datetime import datetime, timezone
 import importlib
 import json
 import math
@@ -170,6 +171,215 @@ _VALID_COORD_SCOPES = frozenset({"screen", "active", "last_image"})
 _MAX_REPEAT_DEPTH = 2
 _MAX_REPEAT_COUNT = 200
 _MAX_EXPANDED_ACT_STEPS = 1000
+_TRACE_SCHEMA_VERSION = 1
+_TRACE_ALWAYS_REDACT_KEYS = frozenset({"value", "type_text", "clipboard", "password", "secret", "token"})
+_TRACE_TEXT_REDACT_OPS = frozenset({"type", "click_and_type"})
+
+
+def _sanitize_trace_step(step: Any, *, _depth: int = 0) -> Any:
+    """Sanitize a step dict for trace export, redacting all typed/clipboard/secret values."""
+    if _depth > 16:
+        return "<max-depth>"
+    if isinstance(step, dict):
+        op = str(step.get("op") or step.get("action") or "").lower()
+        out: dict[str, Any] = {}
+        for k, v in step.items():
+            kl = str(k).lower()
+            if v is not None and (
+                kl in _TRACE_ALWAYS_REDACT_KEYS
+                or (kl == "text" and op in _TRACE_TEXT_REDACT_OPS)
+            ):
+                out[k] = f"<redacted:{len(str(v))} chars>"
+            elif k == "steps" and isinstance(v, list):
+                out[k] = [_sanitize_trace_step(sub, _depth=_depth + 1) for sub in v]
+            elif isinstance(v, dict):
+                out[k] = _sanitize_trace_step(v, _depth=_depth + 1)
+            elif isinstance(v, list):
+                out[k] = [_sanitize_trace_step(item, _depth=_depth + 1) for item in v]
+            else:
+                out[k] = v
+        return out
+    if isinstance(step, list):
+        return [_sanitize_trace_step(item, _depth=_depth + 1) for item in step]
+    return step
+
+
+def validate_trace_file(path: str) -> dict[str, Any]:
+    """Parse and validate a JSONL action trace file without executing any desktop actions."""
+    errors: list[str] = []
+    op_counts: dict[str, int] = {}
+    mode_counts: dict[str, int] = {}
+    records = 0
+    total_steps = 0
+    ok_steps = 0
+    failed_steps = 0
+    total_elapsed_ms = 0.0
+
+    try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return {
+                "ok": False,
+                "path": path,
+                "records": 0,
+                "total_steps": 0,
+                "ok_steps": 0,
+                "failed_steps": 0,
+                "error_rate": 0.0,
+                "ops": {},
+                "modes": {},
+                "total_elapsed_ms": 0.0,
+                "avg_elapsed_ms": 0.0,
+                "errors": [f"Trace path is not a regular file: {path}"],
+            }
+        with open(path, encoding="utf-8") as fh:
+            raw_lines = fh.readlines()
+    except OSError as exc:
+        return {
+            "ok": False,
+            "path": path,
+            "records": 0,
+            "total_steps": 0,
+            "ok_steps": 0,
+            "failed_steps": 0,
+            "error_rate": 0.0,
+            "ops": {},
+            "modes": {},
+            "total_elapsed_ms": 0.0,
+            "avg_elapsed_ms": 0.0,
+            "errors": [f"Failed to read trace file: {exc}"],
+        }
+
+    for lineno, raw_line in enumerate(raw_lines, start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError as exc:
+            errors.append(f"line {lineno}: invalid JSON ({exc.msg})")
+            continue
+        if not isinstance(rec, dict):
+            errors.append(f"line {lineno}: record must be a JSON object")
+            continue
+
+        line_ok = True
+        ts = rec.get("ts")
+        if not isinstance(ts, str) or not ts.strip():
+            errors.append(f"line {lineno}: missing or invalid 'ts' string")
+            line_ok = False
+        mode = rec.get("mode")
+        if mode not in ("foreground", "background"):
+            errors.append(f"line {lineno}: invalid 'mode' {mode!r} (expected 'foreground' or 'background')")
+            line_ok = False
+        step_count = rec.get("step_count")
+        if isinstance(step_count, bool) or not isinstance(step_count, int) or step_count < 1:
+            errors.append(f"line {lineno}: 'step_count' must be an integer >= 1")
+            line_ok = False
+        rec_ok = rec.get("ok")
+        if not isinstance(rec_ok, bool):
+            errors.append(f"line {lineno}: 'ok' must be a boolean")
+            line_ok = False
+        elapsed = rec.get("elapsed_ms")
+        if (
+            isinstance(elapsed, bool)
+            or not isinstance(elapsed, (int, float))
+            or not math.isfinite(float(elapsed))
+            or float(elapsed) < 0.0
+        ):
+            errors.append(f"line {lineno}: 'elapsed_ms' must be a finite number >= 0")
+            line_ok = False
+        changed_pct = rec.get("changed_pct")
+        if changed_pct is not None:
+            if (
+                isinstance(changed_pct, bool)
+                or not isinstance(changed_pct, (int, float))
+                or not math.isfinite(float(changed_pct))
+                or not (0.0 <= float(changed_pct) <= 100.0)
+            ):
+                errors.append(f"line {lineno}: 'changed_pct' must be within [0, 100]")
+                line_ok = False
+        steps = rec.get("steps")
+        if not isinstance(steps, list) or not steps:
+            errors.append(f"line {lineno}: 'steps' must be a non-empty list")
+            line_ok = False
+            continue
+
+        is_bg = mode == "background"
+        line_steps_ok = 0
+        line_steps_fail = 0
+        line_ops: list[str] = []
+        for s_idx, st_entry in enumerate(steps):
+            if not isinstance(st_entry, dict):
+                errors.append(f"line {lineno} step[{s_idx}]: entry must be an object")
+                line_ok = False
+                continue
+            s_num = st_entry.get("step")
+            if isinstance(s_num, bool) or not isinstance(s_num, int) or s_num < 0:
+                errors.append(f"line {lineno} step[{s_idx}]: 'step' must be an integer >= 0")
+                line_ok = False
+            s_op = st_entry.get("op")
+            if not isinstance(s_op, str) or not s_op.strip():
+                errors.append(f"line {lineno} step[{s_idx}]: missing 'op'")
+                line_ok = False
+            s_ok = st_entry.get("ok")
+            if not isinstance(s_ok, bool):
+                errors.append(f"line {lineno} step[{s_idx}]: 'ok' must be a boolean")
+                line_ok = False
+            s_elapsed = st_entry.get("elapsed_ms")
+            if (
+                isinstance(s_elapsed, bool)
+                or not isinstance(s_elapsed, (int, float))
+                or not math.isfinite(float(s_elapsed))
+                or float(s_elapsed) < 0.0
+            ):
+                errors.append(f"line {lineno} step[{s_idx}]: 'elapsed_ms' must be a finite number >= 0")
+                line_ok = False
+            s_args = st_entry.get("args")
+            if s_args is not None:
+                if not isinstance(s_args, dict):
+                    errors.append(f"line {lineno} step[{s_idx}]: 'args' must be an object")
+                    line_ok = False
+                elif s_ok is True and mode in ("foreground", "background"):
+                    try:
+                        validate_act_steps([s_args], background=is_bg)
+                    except ValueError as exc:
+                        errors.append(f"line {lineno} step[{s_idx}]: invalid step args ({exc})")
+                        line_ok = False
+            if isinstance(s_op, str) and s_op.strip():
+                line_ops.append(s_op.strip().lower())
+            if s_ok is True:
+                line_steps_ok += 1
+            elif s_ok is False:
+                line_steps_fail += 1
+
+        if line_ok:
+            records += 1
+            mode_counts[str(mode)] = mode_counts.get(str(mode), 0) + 1
+            total_elapsed_ms += float(elapsed)
+            total_steps += len(steps)
+            ok_steps += line_steps_ok
+            failed_steps += line_steps_fail
+            for op_name in line_ops:
+                op_counts[op_name] = op_counts.get(op_name, 0) + 1
+
+    if records == 0 and not errors:
+        errors.append("Trace file contains no records")
+
+    return {
+        "ok": len(errors) == 0 and records > 0,
+        "path": path,
+        "records": records,
+        "total_steps": total_steps,
+        "ok_steps": ok_steps,
+        "failed_steps": failed_steps,
+        "error_rate": round(failed_steps / total_steps, 4) if total_steps > 0 else 0.0,
+        "ops": dict(sorted(op_counts.items())),
+        "modes": dict(sorted(mode_counts.items())),
+        "total_elapsed_ms": round(total_elapsed_ms, 2),
+        "avg_elapsed_ms": round(total_elapsed_ms / records, 2) if records > 0 else 0.0,
+        "errors": errors,
+    }
 
 
 class StepValidationError(ValueError):
@@ -671,6 +881,13 @@ class DesktopEngine:
         self._audit_max_bytes = _env_int("COMPUTER_USE_AUDIT_MAX_BYTES", _AUDIT_DEFAULT_MAX_BYTES, min_val=0)
         self._audit_backups = _env_int("COMPUTER_USE_AUDIT_BACKUPS", _AUDIT_DEFAULT_BACKUPS, min_val=0)
         self._audit_lock = threading.Lock()
+        self._trace_path = os.environ.get("COMPUTER_USE_TRACE_FILE", "").strip() or None
+        self._trace_lock = threading.Lock()
+        self._telemetry_lock = threading.Lock()
+        self._total_act_calls = 0
+        self._total_steps_executed = 0
+        self._total_captures = 0
+        self._total_capture_ms = 0.0
         self._quick_screenshot_path: str | None = None
 
     def shutdown(self) -> None:
@@ -914,6 +1131,110 @@ class DesktopEngine:
         except Exception:
             pass
 
+    @staticmethod
+    def _default_trace_path() -> str:
+        uid_tag = str(os.getuid()) if hasattr(os, "getuid") else "user"
+        return os.path.join(tempfile.gettempdir(), f"computer-use-trace-{uid_tag}.jsonl")
+
+    def _write_trace_record(self, path: str, record: dict[str, Any]) -> bool:
+        """Append one sanitized JSONL trace record with lock serialization, 0o600 permissions, and O_NOFOLLOW."""
+        try:
+            payload = (json.dumps(record, separators=(",", ":")) + "\n").encode("utf-8")
+            parent = os.path.dirname(path)
+            with self._trace_lock:
+                try:
+                    existing = os.lstat(path)
+                    if not stat.S_ISREG(existing.st_mode):
+                        return False
+                except FileNotFoundError:
+                    pass
+                if parent and not os.path.isdir(parent):
+                    os.makedirs(parent, exist_ok=True)
+                flags = (
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_APPEND
+                    | getattr(os, "O_BINARY", 0)
+                    | getattr(os, "O_NOFOLLOW", 0)
+                )
+                fd = os.open(path, flags, 0o600)
+                try:
+                    if hasattr(os, "fchmod"):
+                        try:
+                            st = os.fstat(fd)
+                            if (st.st_mode & 0o777) != 0o600:
+                                os.fchmod(fd, 0o600)
+                        except OSError:
+                            pass
+                    with os.fdopen(fd, "wb") as f:
+                        fd = -1
+                        f.write(payload)
+                finally:
+                    if fd >= 0:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+            return True
+        except Exception:
+            return False
+
+    def _record_capture_telemetry(self, frame: Frame | None, fallback_ms: float = 0.0) -> Frame | None:
+        if frame is not None:
+            raw_ms = getattr(frame, "capture_ms", fallback_ms)
+            try:
+                ms = float(raw_ms) if raw_ms is not None else float(fallback_ms)
+            except (TypeError, ValueError):
+                ms = float(fallback_ms)
+            if not math.isfinite(ms) or ms < 0.0:
+                ms = max(0.0, float(fallback_ms))
+            with self._telemetry_lock:
+                self._total_captures += 1
+                self._total_capture_ms += ms
+        return frame
+
+    def _capture_screen(self, **kwargs: Any) -> Frame:
+        t0 = time.perf_counter()
+        frame = self.capture.capture(**kwargs)
+        elapsed = (time.perf_counter() - t0) * 1000.0
+        self._record_capture_telemetry(frame, fallback_ms=elapsed)
+        return frame
+
+    def _capture_background(self, **kwargs: Any) -> Frame:
+        t0 = time.perf_counter()
+        frame = self.background.capture(**kwargs)
+        elapsed = (time.perf_counter() - t0) * 1000.0
+        self._record_capture_telemetry(frame, fallback_ms=elapsed)
+        return frame
+
+    def get_telemetry(self) -> dict[str, Any]:
+        """Return lightweight in-process session telemetry counters."""
+        with self._telemetry_lock:
+            act_calls = self._total_act_calls
+            steps_exec = self._total_steps_executed
+            captures = self._total_captures
+            cap_ms_sum = self._total_capture_ms
+        ocr_hits = 0
+        ocr_misses = 0
+        stats_fn = getattr(self.ocr, "cache_stats", None)
+        if callable(stats_fn):
+            try:
+                h_v, m_v = stats_fn()
+                ocr_hits, ocr_misses = int(h_v), int(m_v)
+            except Exception:
+                pass
+        else:
+            ocr_hits = int(getattr(self.ocr, "cache_hits", 0) or 0)
+            ocr_misses = int(getattr(self.ocr, "cache_misses", 0) or 0)
+        return {
+            "total_act_calls": act_calls,
+            "total_steps_executed": steps_exec,
+            "total_captures": captures,
+            "ocr_cache_hits": ocr_hits,
+            "ocr_cache_misses": ocr_misses,
+            "avg_capture_ms": round(cap_ms_sum / captures, 2) if captures > 0 else 0.0,
+        }
+
     def _scope_rect(self, coord_scope: str, active_win: dict[str, Any] | None, *, background: bool = False) -> tuple[int, int, int, int]:
         scope = (coord_scope or "screen").lower()
         if background:
@@ -956,7 +1277,7 @@ class DesktopEngine:
         if allow_ocr and self.ocr.available:
             try:
                 if background:
-                    frame = self.background.capture(area=area)
+                    frame = self._capture_background(area=area)
                     hit = self.ocr.find_text(frame, query)
                     if hit is not None:
                         return int(hit["center"][0]), int(hit["center"][1]), f"ocr({hit['match_type']})"
@@ -964,7 +1285,7 @@ class DesktopEngine:
                 if self.capture.backend == "unavailable":
                     return None
                 if area is not None:
-                    frame = self.capture.capture(scope="area", area=area, include_cursor=False)
+                    frame = self._capture_screen(scope="area", area=area, include_cursor=False)
                     hit = self.ocr.find_text(frame, query)
                     if hit is not None:
                         return int(hit["center"][0]), int(hit["center"][1]), f"ocr({hit['match_type']})"
@@ -982,14 +1303,14 @@ class DesktopEngine:
                         int(active_win["w"]), int(active_win["h"]),
                     )
                     if aw_rect[2] < vw * 0.92 or aw_rect[3] < vh * 0.92:
-                        frame = self.capture.capture(scope="area", area=aw_rect, include_cursor=False)
+                        frame = self._capture_screen(scope="area", area=aw_rect, include_cursor=False)
                         hit = self.ocr.find_text(frame, query)
                         if hit is not None:
                             return int(hit["center"][0]), int(hit["center"][1]), f"ocr-win({hit['match_type']})"
                     else:
                         tried_full = False
                 if not tried_full:
-                    frame = self.capture.capture(scope="screen", include_cursor=False)
+                    frame = self._capture_screen(scope="screen", include_cursor=False)
                     hit = self.ocr.find_text(frame, query)
                     if hit is not None:
                         return int(hit["center"][0]), int(hit["center"][1]), f"ocr({hit['match_type']})"
@@ -1326,6 +1647,7 @@ class DesktopEngine:
             "uinput_writable": uinput_writable,
             "cached_refs": len(self.a11y._ref_map),
             "last_image_rect": list(self.last_image_rect) if self.last_image_rect else None,
+            "telemetry": self.get_telemetry(),
         }
         if mac_perms is not None:
             info["macos_permissions"] = mac_perms
@@ -1468,7 +1790,7 @@ class DesktopEngine:
 
         if bg:
             area = self._parse_area(args.get("area"), required=False)
-            frame = self.background.capture(area=area)
+            frame = self._capture_background(area=area)
             diff_info = self.capture.diff_from_last(frame) if do_diff else None
             img_block, meta = self._encode_frame_block(
                 frame, max_width=max_width, quality=quality, fmt=fmt, grid=grid, background=True,
@@ -1536,7 +1858,7 @@ class DesktopEngine:
             wid = w["id"]
             active_rect = (int(w["x"]), int(w["y"]), int(w["w"]), int(w["h"]))
 
-        frame = self.capture.capture(
+        frame = self._capture_screen(
             scope=scope, area=area, window_id=wid, active_rect=active_rect, include_cursor=include_cursor,
         )
         diff_info = self.capture.diff_from_last(frame, ignore_rects=self._overlay_ignore_rects()) if do_diff else None
@@ -1638,7 +1960,7 @@ class DesktopEngine:
         if want_ss or want_ocr:
             active_rect = (int(active["x"]), int(active["y"]), int(active["w"]), int(active["h"])) if (scope == "active" and active) else None
             if self.capture.backend != "unavailable":
-                frame = self.capture.capture(scope=scope, active_rect=active_rect, include_cursor=want_ss)
+                frame = self._capture_screen(scope=scope, active_rect=active_rect, include_cursor=want_ss)
 
         ocr_word_count = 0
         if want_ocr and frame is not None:
@@ -1695,13 +2017,13 @@ class DesktopEngine:
             return
         try:
             if active_win and int(active_win.get("w", 0)) >= 120 and int(active_win.get("h", 0)) >= 100:
-                self._pre_step_frame = self.capture.capture(
+                self._pre_step_frame = self._capture_screen(
                     scope="area",
                     area=(int(active_win["x"]), int(active_win["y"]), int(active_win["w"]), int(active_win["h"])),
                     include_cursor=False,
                 )
             else:
-                self._pre_step_frame = self.capture.capture(scope="screen", include_cursor=False)
+                self._pre_step_frame = self._capture_screen(scope="screen", include_cursor=False)
         except Exception:
             self._pre_step_frame = None
 
@@ -1713,20 +2035,20 @@ class DesktopEngine:
         pre_frame: Frame | None = None,
     ) -> Frame:
         if area is not None:
-            return self.capture.capture(scope="area", area=area, include_cursor=False)
+            return self._capture_screen(scope="area", area=area, include_cursor=False)
         if pre_frame is not None:
-            return self.capture.capture(
+            return self._capture_screen(
                 scope="area",
                 area=(pre_frame.origin_x, pre_frame.origin_y, pre_frame.logical_width, pre_frame.logical_height),
                 include_cursor=False,
             )
         if active_win and int(active_win.get("w", 0)) >= 120 and int(active_win.get("h", 0)) >= 100:
-            return self.capture.capture(
+            return self._capture_screen(
                 scope="area",
                 area=(int(active_win["x"]), int(active_win["y"]), int(active_win["w"]), int(active_win["h"])),
                 include_cursor=False,
             )
-        return self.capture.capture(scope="screen", include_cursor=False)
+        return self._capture_screen(scope="screen", include_cursor=False)
 
     def _wait_for_text_fast(
         self,
@@ -1846,7 +2168,7 @@ class DesktopEngine:
             vx, vy, vw, vh = self._virtual_bounds()
             was_smaller = last_cur_frame is None or (last_cur_frame.logical_width < vw * 0.95 or last_cur_frame.logical_height < vh * 0.95)
             if was_smaller:
-                full_f = self.capture.capture(scope="screen", include_cursor=False)
+                full_f = self._capture_screen(scope="screen", include_cursor=False)
                 hit = self.ocr.find_text(full_f, query)
                 if hit is not None:
                     found = (int(hit["center"][0]), int(hit["center"][1]), f"ocr-screen({hit['match_type']})")
@@ -1900,7 +2222,7 @@ class DesktopEngine:
             if not first_poll:
                 time.sleep(0.018)
             first_poll = False
-            cur_crop = self.capture.capture(scope="area", area=watch_area, include_cursor=False)
+            cur_crop = self._capture_screen(scope="area", area=watch_area, include_cursor=False)
             if not is_mock and cur_crop.width == base_crop.width and cur_crop.height == base_crop.height:
                 d = self.capture.diff_frames(base_crop, cur_crop, ignore_rects=self._overlay_ignore_rects())
                 if d["changed_pct"] < 0.8:
@@ -1944,6 +2266,9 @@ class DesktopEngine:
         max_width = _opt_int(args.get("max_width"), 896)
         quality = _opt_int(args.get("quality"), 62)
         dry_run = _opt_bool(args.get("dry_run"), False)
+        explicit_trace = args.get("trace") is not None and _opt_bool(args.get("trace"), False)
+        want_trace = bool(self._trace_path) if args.get("trace") is None else _opt_bool(args.get("trace"), False)
+        trace_target_path = self._trace_path or (self._default_trace_path() if want_trace else None)
 
         if dry_run:
             plan = validate_act_steps(raw_steps, background=bg)
@@ -1953,6 +2278,8 @@ class DesktopEngine:
             validate_act_steps(raw_steps, background=bg, skip_continue_on_error=True)
         except StepValidationError as exc:
             total_ms = (time.perf_counter() - t0) * 1000.0
+            with self._telemetry_lock:
+                self._total_act_calls += 1
             err_rec = {
                 "step": exc.step_index,
                 "op": exc.op,
@@ -1960,6 +2287,29 @@ class DesktopEngine:
                 "validation_error": True,
                 "error": str(exc),
             }
+            if want_trace and trace_target_path:
+                val_trace_steps = [
+                    {
+                        "step": exc.step_index,
+                        "op": exc.op or "invalid",
+                        "ok": False,
+                        "elapsed_ms": round(total_ms, 2),
+                        "args": _sanitize_trace_step(raw_steps[exc.step_index]) if 0 <= exc.step_index < len(raw_steps) else {},
+                        "error": str(exc),
+                    }
+                ]
+                self._write_trace_record(
+                    trace_target_path,
+                    {
+                        "schema_version": _TRACE_SCHEMA_VERSION,
+                        "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+                        "mode": "background" if bg else "foreground",
+                        "step_count": len(raw_steps),
+                        "ok": False,
+                        "elapsed_ms": round(total_ms, 2),
+                        "steps": val_trace_steps,
+                    },
+                )
             prefix = "BG_ACT" if bg else "ACT"
             lines = [
                 f"{prefix}: 0/{len(raw_steps)} ok | {total_ms:.1f} ms | VALIDATION_FAILED",
@@ -1975,14 +2325,16 @@ class DesktopEngine:
         if verify_change:
             try:
                 if bg:
-                    before_frame = self.background.capture()
+                    before_frame = self._capture_background()
                 elif self.capture.backend != "unavailable":
                     before_ig = self._overlay_ignore_rects()
-                    before_frame = self.capture.capture(scope="screen", include_cursor=False)
+                    before_frame = self._capture_screen(scope="screen", include_cursor=False)
             except Exception:
                 before_frame = None
 
         step_results: list[dict[str, Any]] = []
+        trace_steps: list[dict[str, Any]] = []
+        executed_steps = 0
         extra_images: list[dict[str, Any]] = []
         aborted_takeover = False
         had_mutation = False
@@ -1995,17 +2347,30 @@ class DesktopEngine:
         for idx, raw_step in enumerate(raw_steps):
             if not isinstance(raw_step, dict):
                 step_results.append({"step": idx, "ok": False, "error": "Step must be an object"})
+                trace_steps.append({
+                    "step": idx, "op": "invalid", "ok": False, "elapsed_ms": 0.0,
+                    "args": {}, "error": "Step must be an object",
+                })
                 break
             if idx > 0 and detect_takeover and not bg and not independent_cursor:
                 taken, cur_p = self._check_user_takeover()
                 if taken:
                     aborted_takeover = True
+                    t_err = "User moved the mouse >180px (detect_takeover=true); aborting remaining steps."
                     step_results.append({
                         "step": idx,
                         "ok": False,
                         "takeover_detected": True,
                         "cursor": list(cur_p) if cur_p else None,
-                        "error": "User moved the mouse >180px (detect_takeover=true); aborting remaining steps.",
+                        "error": t_err,
+                    })
+                    trace_steps.append({
+                        "step": idx,
+                        "op": str(raw_step.get("op") or raw_step.get("action") or "unknown").lower(),
+                        "ok": False,
+                        "elapsed_ms": 0.0,
+                        "args": _sanitize_trace_step(raw_step),
+                        "error": t_err,
                     })
                     break
 
@@ -2024,6 +2389,8 @@ class DesktopEngine:
                         self._snapshot_pre_step(active_win)
                 elif idx == len(raw_steps) - 1 and raw_step.get("submit") and observe_opt != "none":
                     self._snapshot_pre_step(active_win)
+            t_step = time.perf_counter()
+            executed_steps += 1
             try:
                 if bg:
                     res, imgs = self._exec_bg_step(op, raw_step)
@@ -2033,7 +2400,15 @@ class DesktopEngine:
                         smooth=_opt_bool(raw_step.get("smooth"), smooth),
                         independent_cursor=_opt_bool(raw_step.get("independent_cursor"), independent_cursor),
                     )
+                step_ms = round((time.perf_counter() - t_step) * 1000.0, 2)
                 step_results.append({"step": idx, "op": op, "ok": True, **res})
+                trace_steps.append({
+                    "step": idx,
+                    "op": op,
+                    "ok": True,
+                    "elapsed_ms": step_ms,
+                    "args": _sanitize_trace_step(raw_step),
+                })
                 extra_images.extend(imgs)
                 last_ok_op = op
                 last_ok_submitted = bool(raw_step.get("submit"))
@@ -2042,9 +2417,22 @@ class DesktopEngine:
                 elif op != "wait_and_click":
                     self._prev_click = None
             except Exception as exc:
+                step_ms = round((time.perf_counter() - t_step) * 1000.0, 2)
                 step_results.append({"step": idx, "op": op, "ok": False, "error": str(exc)})
+                trace_steps.append({
+                    "step": idx,
+                    "op": op,
+                    "ok": False,
+                    "elapsed_ms": step_ms,
+                    "args": _sanitize_trace_step(raw_step),
+                    "error": str(exc),
+                })
                 if not raw_step.get("continue_on_error"):
                     break
+
+        with self._telemetry_lock:
+            self._total_act_calls += 1
+            self._total_steps_executed += executed_steps
 
         after_frame: Frame | None = None
         if not aborted_takeover:
@@ -2057,16 +2445,18 @@ class DesktopEngine:
                     time.sleep(0.020)
                 if observe_opt != "none" or before_frame is not None:
                     try:
-                        after_frame = self.background.capture()
+                        after_frame = self._capture_background()
                     except Exception:
                         after_frame = None
             else:
                 if settle_opt == "smart" and self.capture.backend != "unavailable":
                     try:
+                        t_settle = time.perf_counter()
                         after_frame = self.capture.wait_until_settled(
                             scope="screen", max_wait_ms=55, poll_ms=16,
                             include_cursor=False, ignore_rects_fn=self._overlay_ignore_rects,
                         )
+                        self._record_capture_telemetry(after_frame, fallback_ms=(time.perf_counter() - t_settle) * 1000.0)
                     except Exception:
                         after_frame = None
                 elif settle_opt == "fast_flip" and had_mutation and self.capture.backend != "unavailable":
@@ -2082,7 +2472,7 @@ class DesktopEngine:
                         while time.monotonic() < t_end:
                             time.sleep(0.022)
                             try:
-                                cur_f = self.capture.capture(
+                                cur_f = self._capture_screen(
                                     scope="area",
                                     area=(base_f.origin_x, base_f.origin_y, base_f.logical_width, base_f.logical_height),
                                     include_cursor=False,
@@ -2104,7 +2494,7 @@ class DesktopEngine:
         if before_frame is not None:
             if after_frame is None and not bg and self.capture.backend != "unavailable":
                 try:
-                    after_frame = self.capture.capture(scope="screen", include_cursor=False)
+                    after_frame = self._capture_screen(scope="screen", include_cursor=False)
                 except Exception:
                     after_frame = None
             if after_frame is not None:
@@ -2112,10 +2502,29 @@ class DesktopEngine:
                 diff_info = self.capture.diff_frames(before_frame, after_frame, ignore_rects=ig)
 
         total_ms = (time.perf_counter() - t0) * 1000.0
+        trace_written_path: str | None = None
+        if want_trace and trace_target_path:
+            all_ok = (len(step_results) == len(raw_steps)) and all(bool(r.get("ok")) for r in step_results)
+            trace_rec: dict[str, Any] = {
+                "schema_version": _TRACE_SCHEMA_VERSION,
+                "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+                "mode": "background" if bg else "foreground",
+                "step_count": len(raw_steps),
+                "ok": all_ok,
+                "elapsed_ms": round(total_ms, 2),
+                "steps": trace_steps,
+            }
+            if diff_info is not None:
+                trace_rec["changed_pct"] = diff_info["changed_pct"]
+            if self._write_trace_record(trace_target_path, trace_rec):
+                trace_written_path = trace_target_path
+
         if bg:
             lines = [f"BG_ACT: {sum(1 for r in step_results if r.get('ok'))}/{len(raw_steps)} ok | {total_ms:.1f} ms"]
             if diff_info is not None:
                 lines.append(f"PIXEL_DIFF: changed={diff_info['changed_pct']}% bbox={diff_info['changed_bbox']}")
+            if explicit_trace and trace_written_path:
+                lines.append(f"TRACE: {trace_written_path}")
             lines.append("STEPS: " + json.dumps(step_results, separators=(",", ":")))
             out_blocks: list[dict[str, Any]] = []
             if observe_opt != "none" and after_frame is not None:
@@ -2141,6 +2550,8 @@ class DesktopEngine:
         ]
         if diff_info is not None:
             lines.append(f"PIXEL_DIFF: changed={diff_info['changed_pct']}% bbox={diff_info['changed_bbox']}")
+        if explicit_trace and trace_written_path:
+            lines.append(f"TRACE: {trace_written_path}")
         lines.append("STEPS: " + json.dumps(step_results, separators=(",", ":")))
 
         out_blocks = []
@@ -2178,9 +2589,9 @@ class DesktopEngine:
                         int(active_after["x"]), int(active_after["y"]),
                         int(active_after["w"]), int(active_after["h"]),
                     )
-                    obs_frame = self.capture.capture(scope="area", area=aw_r, include_cursor=False)
+                    obs_frame = self._capture_screen(scope="area", area=aw_r, include_cursor=False)
                 else:
-                    obs_frame = self.capture.capture(scope="screen", include_cursor=False)
+                    obs_frame = self._capture_screen(scope="screen", include_cursor=False)
             elif aw_valid and obs_frame.backend != "mock":
                 assert active_after is not None
                 aw_x, aw_y = int(active_after["x"]), int(active_after["y"])
@@ -2194,7 +2605,7 @@ class DesktopEngine:
                     and (aw_y + aw_h) <= fy1 + 4
                 )
                 if not aw_contained:
-                    obs_frame = self.capture.capture(
+                    obs_frame = self._capture_screen(
                         scope="area", area=(aw_x, aw_y, aw_w, aw_h), include_cursor=False,
                     )
                 elif obs_frame.logical_width > aw_w + 40 or obs_frame.logical_height > aw_h + 40:
@@ -2223,7 +2634,7 @@ class DesktopEngine:
                     want_img = True
 
         if want_img and self.capture.backend != "unavailable":
-            frame = obs_frame or self.capture.capture(scope="screen", include_cursor=False)
+            frame = obs_frame or self._capture_screen(scope="screen", include_cursor=False)
             if crop_to_diff and diff_info and diff_info.get("changed_bbox"):
                 bx, by, bw, bh = diff_info["changed_bbox"]
                 frame = self._crop_frame_logical(frame, (int(bx), int(by), int(bw), int(bh)), pad=64)
@@ -2394,10 +2805,10 @@ class DesktopEngine:
                 threshold_pct = _opt_float(step.get("threshold_pct"), 0.15)
                 t_start = time.monotonic()
                 deadline = t_start + timeout_ms / 1000.0
-                base = self.background.capture(area=area)
+                base = self._capture_background(area=area)
                 while time.monotonic() < deadline:
                     time.sleep(poll_s)
-                    cur = self.background.capture(area=area)
+                    cur = self._capture_background(area=area)
                     d = self.capture.diff_frames(base, cur)
                     if d["changed_pct"] >= threshold_pct:
                         return {
@@ -2418,7 +2829,7 @@ class DesktopEngine:
                 if not (allow_ocr and self.ocr.available):
                     return {"gone": True, "text": q, "waited_ms": round((time.monotonic() - t_start) * 1000.0, 1)}, extra_images
                 while True:
-                    frame = self.background.capture(area=area)
+                    frame = self._capture_background(area=area)
                     if self.ocr.find_text(frame, q) is None:
                         return {
                             "gone": True,
@@ -2437,7 +2848,7 @@ class DesktopEngine:
                 if not (allow_ocr and self.ocr.available):
                     return {"found": False, "text": q}, extra_images
                 while True:
-                    frame = self.background.capture(area=area)
+                    frame = self._capture_background(area=area)
                     hit = self.ocr.find_text(frame, q)
                     if hit is not None:
                         return {
@@ -2959,6 +3370,7 @@ TOOLS: list[dict[str, Any]] = [
                 "op": {"type": "string", "description": "Single-step shorthand op when 'steps' is omitted."},
                 "background": {"type": "boolean", "default": False},
                 "dry_run": {"type": "boolean", "default": False, "description": "Validate all steps and return the normalized execution plan without mutating desktop state."},
+                "trace": {"type": "boolean", "default": False, "description": "Append a sanitized JSONL action trace record (typed text and secrets redacted) to COMPUTER_USE_TRACE_FILE or default trace file."},
                 "fast": {"type": "boolean", "default": False, "description": "Instant 0ms cursor snap and skip settle/diff for maximum speed."},
                 "smooth": {"type": "boolean", "default": True},
                 "independent_cursor": {"type": "boolean", "default": True},
@@ -3513,6 +3925,29 @@ def run_demo_cursor(server: MCPServer) -> int:
     return 0
 
 
+def run_replay_dry_run(path: str, *, as_json: bool = False) -> int:
+    """Validate a recorded JSONL action trace file and emit summary metrics without executing actions."""
+    report = validate_trace_file(path)
+    if as_json:
+        print(json.dumps(report, indent=2))
+    else:
+        status = "VALID" if report["ok"] else "INVALID"
+        print(f"Trace replay dry-run [{status}]: {report['path']}")
+        print(
+            f"  records={report['records']} steps={report['total_steps']} "
+            f"(ok={report['ok_steps']} failed={report['failed_steps']} "
+            f"error_rate={report['error_rate'] * 100:.1f}%) "
+            f"total_elapsed_ms={report['total_elapsed_ms']:.2f}"
+        )
+        if report["ops"]:
+            op_str = ", ".join(f"{k}={v}" for k, v in report["ops"].items())
+            print(f"  ops: {op_str}")
+        if report["errors"]:
+            for err in report["errors"]:
+                print(f"  ERROR: {err}", file=sys.stderr)
+    return 0 if report["ok"] else 1
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="computer-use-mcp",
@@ -3520,35 +3955,48 @@ def main() -> None:
     )
     parser.add_argument("-V", "--version", action="version", version=f"{SERVER_NAME} {SERVER_VERSION}")
     parser.add_argument("--selftest", action="store_true", help="Run non-destructive protocol and backend checks")
-    parser.add_argument("--json", action="store_true", help="Emit structured JSON output for --selftest or --bench")
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON output for --selftest, --bench, or --replay-dry-run")
     parser.add_argument("--bench", action="store_true", help="Run non-destructive latency benchmarks")
+    parser.add_argument("--replay-dry-run", metavar="TRACE_JSONL", default=None, help="Validate a recorded JSONL action trace file without executing actions")
     parser.add_argument("--demo-cursor", action="store_true", help="Preview the smooth custom AI cursor and click ripples (no real clicks)")
     parser.add_argument("--runs", type=int, default=5, help="Iterations per benchmark")
     args = parser.parse_args()
 
-    if args.json and not (args.selftest or args.bench):
-        parser.error("--json requires --selftest or --bench")
-    if args.json and args.selftest and args.bench:
-        parser.error("--json cannot combine --selftest and --bench")
+    json_modes = sum(bool(x) for x in (args.selftest, args.bench, args.replay_dry_run is not None))
+    if args.json and json_modes == 0:
+        parser.error("--json requires --selftest, --bench, or --replay-dry-run")
+    if args.json and json_modes > 1:
+        parser.error("--json cannot combine --selftest, --bench, and --replay-dry-run")
 
-    if args.selftest or args.bench or args.demo_cursor:
+    if args.replay_dry_run is not None and not (args.selftest or args.bench or args.demo_cursor):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+        sys.exit(run_replay_dry_run(args.replay_dry_run, as_json=args.json))
+
+    if args.selftest or args.bench or args.demo_cursor or args.replay_dry_run is not None:
         # Prevent Windows cp1252 UnicodeEncodeError when printing non-ASCII window titles
         try:
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
             sys.stderr.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
-        server = MCPServer()
         rc = 0
-        try:
-            if args.selftest:
-                rc |= run_selftest(server, as_json=args.json)
-            if args.bench:
-                rc |= run_bench(server, runs=max(1, args.runs), as_json=args.json)
-            if args.demo_cursor:
-                rc |= run_demo_cursor(server)
-        finally:
-            server.engine.shutdown()
+        if args.replay_dry_run is not None:
+            rc |= run_replay_dry_run(args.replay_dry_run, as_json=args.json)
+        if args.selftest or args.bench or args.demo_cursor:
+            server = MCPServer()
+            try:
+                if args.selftest:
+                    rc |= run_selftest(server, as_json=args.json)
+                if args.bench:
+                    rc |= run_bench(server, runs=max(1, args.runs), as_json=args.json)
+                if args.demo_cursor:
+                    rc |= run_demo_cursor(server)
+            finally:
+                server.engine.shutdown()
         sys.exit(rc)
 
     server = MCPServer()

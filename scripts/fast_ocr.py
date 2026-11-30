@@ -557,6 +557,8 @@ class FastOCR:
         self._cache_fp: bytes | None = None
         self._cache_rect: tuple[int, int, int, int, float, float] | None = None
         self._cache_words: list[dict[str, Any]] = []
+        self.cache_hits = 0
+        self.cache_misses = 0
         ref = weakref.ref(self)
 
         def _cleanup() -> None:
@@ -750,6 +752,11 @@ class FastOCR:
             self._cache_fp = None
             self._cache_rect = None
             self._cache_words = []
+
+    def cache_stats(self) -> tuple[int, int]:
+        """Return thread-safe (cache_hits, cache_misses) counters for this OCR instance."""
+        with self._scan_lock:
+            return self.cache_hits, self.cache_misses
 
     def _close_locked(
         self,
@@ -953,8 +960,10 @@ class FastOCR:
             fp = self._frame_fingerprint(rgba, ox, oy, sc, min_conf)
             rect_sig = (ox, oy, w, h, round(sc, 3), round(float(min_conf), 2))
             if fp == self._cache_fp and rect_sig == self._cache_rect:
+                self.cache_hits += 1
                 return [dict(item) for item in self._cache_words]
 
+            self.cache_misses += 1
             green_u8 = np.ascontiguousarray(rgba[:, :, 1])
 
             words: list[dict[str, Any]] | None = None
