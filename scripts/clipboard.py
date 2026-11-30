@@ -6,6 +6,40 @@ import os
 import shutil
 import subprocess
 
+DEFAULT_MAX_CLIPBOARD_BYTES = 4 * 1024 * 1024  # 4 MiB
+DEFAULT_CLIPBOARD_GET_MAX_CHARS = 200_000
+
+
+def max_clipboard_bytes() -> int:
+    """Return configured COMPUTER_USE_MAX_CLIPBOARD_BYTES limit (default 4 MiB; 0 disables cap)."""
+    raw = os.environ.get("COMPUTER_USE_MAX_CLIPBOARD_BYTES", "").strip()
+    if not raw:
+        return DEFAULT_MAX_CLIPBOARD_BYTES
+    try:
+        val = int(raw)
+    except ValueError:
+        return DEFAULT_MAX_CLIPBOARD_BYTES
+    if val < 0:
+        return DEFAULT_MAX_CLIPBOARD_BYTES
+    return val
+
+
+def validate_clipboard_text(text: str, *, max_bytes: int | None = None) -> str:
+    """Validate text before writing to the clipboard (rejects embedded NUL bytes and oversized payloads)."""
+    if not isinstance(text, str):
+        raise ValueError(f"Clipboard text must be a string, got {type(text).__name__}")
+    if "\x00" in text:
+        raise ValueError("Clipboard text must not contain embedded NUL (\\x00) bytes")
+    limit = max_clipboard_bytes() if max_bytes is None else max(0, int(max_bytes))
+    if limit > 0:
+        encoded_len = len(text.encode("utf-8"))
+        if encoded_len > limit:
+            raise ValueError(
+                f"Clipboard text exceeds maximum size ({encoded_len} bytes > {limit} bytes; "
+                f"set COMPUTER_USE_MAX_CLIPBOARD_BYTES to adjust)"
+            )
+    return text
+
 
 class Clipboard:
     """Fast clipboard read/write using Klipper DBus (~0.2 ms) with Wayland/X11 fallbacks."""
@@ -83,6 +117,7 @@ class Clipboard:
         raise RuntimeError("No clipboard backend available")
 
     def set_text(self, text: str) -> None:
+        validate_clipboard_text(text)
         last_err: Exception | None = None
         if self._backend == "klipper-dbus":
             k = self._try_klipper()

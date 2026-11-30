@@ -35,6 +35,8 @@ from typing import Any, Callable
 import numpy as np
 
 from capture import Frame, TurboJpegEncoder, _apply_ignore_rects, _diff_bbox_logical, crop_frame_logical
+from clipboard import validate_clipboard_text
+from windows import match_window
 
 # ---------------------------------------------------------------------------
 # Pure-Python Windows keycode, coordinate, & bitmap-font helpers (testable on any OS)
@@ -513,35 +515,7 @@ class WinWindowManager:
         }
 
     def find_window(self, *, window_id: str | None = None, app: str | None = None, title: str | None = None) -> dict[str, Any] | None:
-        wins = self.state()["windows"]
-        if window_id is not None and str(window_id) != "":
-            wid = str(window_id)
-            for w in wins:
-                if w["id"] == wid:
-                    return w
-            return None
-        app_q = app.strip().lower() if app else ""
-        title_q = title.strip().lower() if title else ""
-        if not app_q and not title_q:
-            return None
-        matches: list[tuple[int, dict[str, Any]]] = []
-        for w in wins:
-            w_app = (w.get("app") or "").lower()
-            w_title = (w.get("title") or "").lower()
-            if app_q and app_q not in w_app:
-                continue
-            if title_q and title_q not in w_title:
-                continue
-            score = 0
-            if app_q and w_app == app_q:
-                score += 2
-            if title_q and w_title == title_q:
-                score += 2
-            matches.append((score, w))
-        if not matches:
-            return None
-        matches.sort(key=lambda item: item[0], reverse=True)
-        return matches[0][1]
+        return match_window(self.state()["windows"], window_id=window_id, app=app, title=title)
 
     def control(
         self,
@@ -933,6 +907,7 @@ class WinClipboard:
             self._user32.CloseClipboard()
 
     def set_text(self, text: str) -> None:
+        validate_clipboard_text(text)
         raw = (text + "\x00").encode("utf-16-le")
         self._open()
         try:
