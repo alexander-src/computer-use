@@ -229,9 +229,22 @@ def detect_keyboard_layout() -> str:
 
 
 def _split_combo_tokens(keys: str | list[str]) -> list[str]:
-    """Split 'ctrl+shift++' -> ['ctrl', 'shift', '+'] without dropping trailing '+'."""
+    """Split 'ctrl+shift++', 'ctrl+ ', ' ', or ['ctrl', ' '] into key tokens without dropping '+' or space."""
     if not isinstance(keys, str):
-        return [str(p).strip() for p in keys if str(p).strip()]
+        out: list[str] = []
+        for p in keys:
+            ps = str(p)
+            if ps == " ":
+                out.append("space")
+            else:
+                out.extend(_split_combo_tokens(ps))
+        return out
+    if keys == " ":
+        return ["space"]
+    if len(keys) > 2 and keys.endswith("+ "):
+        prefix = keys[:-2]
+        if prefix.strip() and not prefix.rstrip().endswith("+"):
+            return _split_combo_tokens(prefix) + ["space"]
     s = keys.strip()
     if not s:
         return []
@@ -243,11 +256,10 @@ def _split_combo_tokens(keys: str | list[str]) -> list[str]:
     while i < len(s):
         ch = s[i]
         if ch == "+":
-            if cur:
-                tok = "".join(cur).strip()
-                if tok:
-                    tokens.append(tok)
-                cur = []
+            tok = "".join(cur).strip()
+            cur = []
+            if tok:
+                tokens.append(tok)
                 # Handle trailing '++' (e.g. 'ctrl++' -> ['ctrl', '+'])
                 if i + 1 < len(s) and s[i + 1] == "+":
                     tokens.append("+")

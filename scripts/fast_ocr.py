@@ -615,6 +615,7 @@ class FastOCR:
             lib.TessBaseAPIDelete.restype = None
 
             tessdata_dir = self._find_tessdata_dir()
+            used_fast = False
             for _ in range(self._workers):
                 a = lib.TessBaseAPICreate()
                 if not a:
@@ -622,7 +623,9 @@ class FastOCR:
                 a_int = int(a)
                 apis.append(a_int)
                 rc = int(lib.TessBaseAPIInit3(a, tessdata_dir, b"eng"))
-                if rc != 0 and tessdata_dir is not None:
+                if rc == 0 and tessdata_dir is not None:
+                    used_fast = True
+                elif rc != 0 and tessdata_dir is not None:
                     rc = int(lib.TessBaseAPIInit3(a, None, b"eng"))
                 if rc != 0:
                     apis.pop()
@@ -642,7 +645,7 @@ class FastOCR:
             pool = ThreadPoolExecutor(max_workers=len(apis), thread_name_prefix="agcu-ocr")
             self._lib = lib
             self._apis = apis
-            self._tessdata_fast = tessdata_dir is not None
+            self._tessdata_fast = used_fast
             self._pool = pool
             self._available = True
             return True, None
@@ -689,6 +692,21 @@ class FastOCR:
         if self._isolated is not None:
             return "libtesseract-parallel-isolated"
         return "libtesseract-parallel"
+
+    @property
+    def tessdata_fast(self) -> bool:
+        if not self.available:
+            return False
+        if self._init_done:
+            return bool(self._tessdata_fast)
+        return self._find_tessdata_dir() is not None
+
+    def clear_cache(self) -> None:
+        """Clear the last-frame OCR fingerprint cache (used by uncached benchmarks and tests)."""
+        with self._scan_lock:
+            self._cache_fp = None
+            self._cache_rect = None
+            self._cache_words = []
 
     def _close_locked(
         self,

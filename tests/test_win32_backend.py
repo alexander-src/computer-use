@@ -98,10 +98,16 @@ class TestWinInputDriver(unittest.TestCase):
             win32_backend.parse_win_key_combo("ctrl+control+shift+shift+a"),
             [("ctrl", 0x11), ("shift", 0x10), ("a", 0x41)],
         )
-        # Bare '+', leading '+', and trailing '++'
+        # Bare '+', leading '+', trailing '++', spaced '+', and space key combos
         self.assertEqual(win32_backend.parse_win_key_combo("+"), [("+", 0xBB)])
+        self.assertEqual(win32_backend.parse_win_key_combo("+ "), [("+", 0xBB)])
         self.assertEqual(win32_backend.parse_win_key_combo("+a"), [("+", 0xBB), ("a", 0x41)])
         self.assertEqual(win32_backend.parse_win_key_combo("ctrl++"), [("ctrl", 0x11), ("+", 0xBB)])
+        self.assertEqual(win32_backend.parse_win_key_combo("ctrl + +"), [("ctrl", 0x11), ("+", 0xBB)])
+        self.assertEqual(win32_backend.parse_win_key_combo(" "), [("space", 0x20)])
+        self.assertEqual(win32_backend.parse_win_key_combo("ctrl+ "), [("ctrl", 0x11), ("space", 0x20)])
+        self.assertEqual(win32_backend.parse_win_key_combo(["ctrl", " "]), [("ctrl", 0x11), ("space", 0x20)])
+        self.assertEqual(win32_backend.parse_win_key_combo(["ctrl+shift", "s"]), [("ctrl", 0x11), ("shift", 0x10), ("s", 0x53)])
 
         for bad in ("", "   ", []):
             with self.assertRaisesRegex(ValueError, "Empty key"):

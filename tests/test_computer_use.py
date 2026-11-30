@@ -281,6 +281,39 @@ class TestInputAndLayouts(unittest.TestCase):
         self.assertEqual(uinput_driver.to_x11_combo("ctrl+shift++"), "ctrl+shift+plus")
         self.assertEqual([c for _, c in win32_backend.parse_win_key_combo("ctrl++")], [0x11, 0xBB])
 
+        # Space, trailing '+ ', spaced '+', and list combos across all 3 platforms
+        self.assertEqual(uinput_driver._split_combo_tokens(" "), ["space"])
+        self.assertEqual(uinput_driver._split_combo_tokens("ctrl+ "), ["ctrl", "space"])
+        self.assertEqual(uinput_driver._split_combo_tokens("ctrl+shift+ "), ["ctrl", "shift", "space"])
+        self.assertEqual(uinput_driver._split_combo_tokens(["ctrl", " "]), ["ctrl", "space"])
+        self.assertEqual(uinput_driver._split_combo_tokens(["ctrl+shift", " "]), ["ctrl", "shift", "space"])
+        self.assertEqual(uinput_driver._split_combo_tokens([" "]), ["space"])
+        self.assertEqual(uinput_driver._split_combo_tokens("ctrl + +"), ["ctrl", "+"])
+        self.assertEqual(uinput_driver._split_combo_tokens("ctrl++ "), ["ctrl", "+"])
+        self.assertEqual(uinput_driver._split_combo_tokens("+ "), ["+"])
+        self.assertEqual(uinput_driver._split_combo_tokens("   "), [])
+        self.assertEqual(uinput_driver._split_combo_tokens(["", "   "]), [])
+
+        self.assertEqual(uinput_driver.parse_key_combo(" "), [("space", 57)])
+        self.assertEqual(uinput_driver.parse_key_combo("ctrl+ "), [("ctrl", 29), ("space", 57)])
+        self.assertEqual(uinput_driver.parse_key_combo(["ctrl", " "]), [("ctrl", 29), ("space", 57)])
+        self.assertEqual([c for _, c in uinput_driver.parse_key_combo("ctrl + +")], [29, 42, 13])
+        self.assertEqual(uinput_driver.to_x11_combo(" "), "space")
+        self.assertEqual(uinput_driver.to_x11_combo("ctrl+ "), "ctrl+space")
+        self.assertEqual(uinput_driver.to_x11_combo(["ctrl", " "]), "ctrl+space")
+        self.assertEqual(uinput_driver.to_x11_combo("ctrl + +"), "ctrl+plus")
+        self.assertEqual(win32_backend.parse_win_key_combo(" "), [("space", 0x20)])
+        self.assertEqual(win32_backend.parse_win_key_combo("ctrl+ "), [("ctrl", 0x11), ("space", 0x20)])
+        self.assertEqual(win32_backend.parse_win_key_combo(["ctrl", " "]), [("ctrl", 0x11), ("space", 0x20)])
+        self.assertEqual(win32_backend.parse_win_key_combo("ctrl + +"), [("ctrl", 0x11), ("+", 0xBB)])
+        for bad in ("", "   ", [], ["", "   "]):
+            with self.assertRaisesRegex(ValueError, "Empty key"):
+                uinput_driver.parse_key_combo(bad)
+            with self.assertRaisesRegex(ValueError, "Empty key"):
+                uinput_driver.to_x11_combo(bad)
+            with self.assertRaisesRegex(ValueError, "Empty key"):
+                win32_backend.parse_win_key_combo(bad)
+
     def test_layout_aware_uinput_mapping(self):
         # US layout: '"' on apostrophe (40), '@' on '2' (3)
         self.assertEqual(uinput_driver.char_to_uinput('"', layout="us"), (True, 40))
@@ -1821,7 +1854,92 @@ class TestCLIAndSelftest(unittest.TestCase):
 
         r_bad = subprocess.run([sys.executable, script, "--json"], capture_output=True, text=True, timeout=15)
         self.assertNotEqual(r_bad.returncode, 0)
-        self.assertIn("--json requires --selftest", r_bad.stderr)
+        self.assertIn("--json requires --selftest or --bench", r_bad.stderr)
+
+        r_both = subprocess.run(
+            [sys.executable, script, "--selftest", "--bench", "--json"],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertNotEqual(r_both.returncode, 0)
+        self.assertIn("--json cannot combine --selftest and --bench", r_both.stderr)
+
+    def test_run_bench_json_and_uncached_ocr(self):
+        class _CachingMockOCR:
+            available = True
+            backend_name = "libtesseract-parallel"
+            tessdata_fast = True
+
+            def __init__(self):
+                self._cached = False
+                self.clear_calls = 0
+                self.uncached_scans = 0
+                self.cached_hits = 0
+
+            def prewarm(self):
+                pass
+
+            def close(self):
+                pass
+
+            def clear_cache(self):
+                self.clear_calls += 1
+                self._cached = False
+
+            def scan_frame(self, frame, *, min_conf: float = 35.0):
+                if self._cached:
+                    self.cached_hits += 1
+                else:
+                    self.uncached_scans += 1
+                    self._cached = True
+                return [{"text": "Save", "x": 10, "y": 10, "w": 40, "h": 16, "conf": 95.0}]
+
+        wm = FakeWindowManager()
+        cap = MockEncodeCapture()
+        ax = FakeA11y()
+        clip = FakeClipboard("bench-clip")
+        inp = FakeInputDriver(layout="gb")
+        ocr = _CachingMockOCR()
+        eng = mcp.DesktopEngine(
+            bus=False, windows=wm, capture=cap, a11y=ax, clipboard=clip,
+            input_driver=inp, ocr=ocr, overlay=FakeOverlay(), background=FakeBackground(),
+        )
+        srv = mcp.MCPServer(engine=eng)
+
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            rc = mcp.run_bench(srv, runs=3, as_json=True)
+        self.assertEqual(rc, 0)
+        report = json.loads(buf.getvalue())
+        self.assertEqual(report["server"], mcp.SERVER_NAME)
+        self.assertEqual(report["version"], mcp.SERVER_VERSION)
+        self.assertEqual(report["platform"], sys.platform)
+        self.assertEqual(report["runs"], 3)
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["keyboard_layout"], "gb")
+        self.assertTrue(report["ocr_tessdata_fast"])
+        self.assertIn("capture", report["backends"])
+
+        by_name = {b["name"]: b for b in report["benchmarks"]}
+        self.assertIn("fast_ocr scan_frame (uncached)", by_name)
+        self.assertIn("fast_ocr scan_frame (cached)", by_name)
+        for item in report["benchmarks"]:
+            self.assertEqual(item["runs"], 3)
+            self.assertGreaterEqual(item["median_ms"], 0.0)
+            self.assertLessEqual(item["min_ms"], item["median_ms"])
+            self.assertGreaterEqual(item["max_ms"], item["median_ms"])
+        # Warmup + 3 timed iterations of uncached OCR must clear cache 4 times and execute 4 real scans
+        self.assertEqual(ocr.clear_calls, 4)
+        self.assertEqual(ocr.uncached_scans, 4)
+        # Warmup + 3 timed iterations of cached OCR reuse the warm cache (4 cache hits)
+        self.assertEqual(ocr.cached_hits, 4)
+
+        # Plain-text mode also works and labels uncached + cached OCR clearly
+        buf_txt = io.StringIO()
+        with mock.patch("sys.stdout", buf_txt):
+            rc_txt = mcp.run_bench(srv, runs=2, as_json=False)
+        self.assertEqual(rc_txt, 0)
+        self.assertIn("fast_ocr scan_frame (uncached)", buf_txt.getvalue())
+        self.assertIn("fast_ocr scan_frame (cached)", buf_txt.getvalue())
 
     def test_run_selftest_json_includes_ping_background_and_skips(self):
         class _LargeMockCapture(MockEncodeCapture):

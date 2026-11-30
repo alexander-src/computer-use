@@ -1283,6 +1283,190 @@ class TestLifecycleHotReloadAndCleanup(unittest.TestCase):
         msc._turbo.close.assert_called_once()
         self.assertIsNone(msc._last_thumb)
 
+    def test_status_exposes_keyboard_layout_and_ocr_tessdata_fast(self):
+        eng, _, _, _, _, inp, _, _, ocr = _build_engine()
+        inp.layout = "gb"
+        ocr.tessdata_fast = True
+        st1 = json.loads(eng.tool_status({})[0]["text"])
+        self.assertEqual(st1["keyboard_layout"], "gb")
+        self.assertTrue(st1["ocr_tessdata_fast"])
+
+        inp.layout = "us"
+        ocr.tessdata_fast = False
+        st2 = json.loads(eng.tool_status({})[0]["text"])
+        self.assertEqual(st2["keyboard_layout"], "us")
+        self.assertFalse(st2["ocr_tessdata_fast"])
+
+        # FastOCR.tessdata_fast property and clear_cache() behavior
+        focr = fast_ocr.FastOCR(workers=1)
+        try:
+            with mock.patch.object(focr, "_find_lib", return_value=None):
+                self.assertFalse(focr.tessdata_fast)
+            with (
+                mock.patch.object(focr, "_find_lib", return_value="libtesseract.so.5"),
+                mock.patch.object(focr, "_find_tessdata_dir", return_value=b"/tmp/tessdata"),
+            ):
+                self.assertTrue(focr.tessdata_fast)
+            with (
+                mock.patch.object(focr, "_find_lib", return_value="libtesseract.so.5"),
+                mock.patch.object(focr, "_find_tessdata_dir", return_value=None),
+            ):
+                self.assertFalse(focr.tessdata_fast)
+            focr._init_done = True
+            focr._available = True
+            focr._tessdata_fast = True
+            self.assertTrue(focr.tessdata_fast)
+            focr._cache_fp = b"1234"
+            focr._cache_rect = (0, 0, 10, 10, 1.0, 35.0)
+            focr._cache_words = [{"text": "Hi"}]
+            focr.clear_cache()
+            self.assertIsNone(focr._cache_fp)
+            self.assertIsNone(focr._cache_rect)
+            self.assertEqual(focr._cache_words, [])
+        finally:
+            focr.close()
+
+    def test_null_json_argument_coercion_across_mcp_tools(self):
+        # 1. Direct helper behavior (None -> default, valid values, strict rejection of invalid non-nulls)
+        self.assertEqual(mcp._opt_int(None, 896), 896)
+        self.assertEqual(mcp._opt_int(0, 896), 0)
+        self.assertEqual(mcp._opt_int("640", 896), 640)
+        for bad_int in (True, False, "abc", [1]):
+            with self.assertRaises(ValueError, msg=f"bad_int={bad_int!r}"):
+                mcp._opt_int(bad_int, 10)
+
+        self.assertEqual(mcp._opt_float(None, 0.15), 0.15)
+        self.assertEqual(mcp._opt_float(0.0, 0.15), 0.0)
+        self.assertEqual(mcp._opt_float("2.5", 0.15), 2.5)
+        for bad_float in (True, False, "nan", float("nan"), float("inf"), "nope"):
+            with self.assertRaises(ValueError, msg=f"bad_float={bad_float!r}"):
+                mcp._opt_float(bad_float, 1.0)
+
+        self.assertIs(mcp._opt_bool(None, True), True)
+        self.assertIs(mcp._opt_bool(None, False), False)
+        self.assertIs(mcp._opt_bool(False, True), False)
+        self.assertIs(mcp._opt_bool("false", True), False)
+        self.assertIs(mcp._opt_bool("0", True), False)
+        self.assertIs(mcp._opt_bool("true", False), True)
+        self.assertEqual(mcp._opt_str(None, "jpeg"), "jpeg")
+        self.assertEqual(mcp._opt_str("", "jpeg"), "")
+
+        # 2. MCP tools/call with explicit JSON null (None) for optional params falls back cleanly
+        elems = [_make_elem(1, "Save", [100, 100, 60, 24])]
+        eng, wm, cap, ax, clip, inp, ov, bg, ocr = _build_engine(elements=elems)
+        eng._is_windows = False
+        eng._is_macos = False
+        srv = mcp.MCPServer(engine=eng)
+
+        def call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            resp = srv.handle_request({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            })
+            assert resp is not None
+            return resp["result"]
+
+        # desktop_screenshot with null optional parameters preserves defaults (max_width=1280, quality=75, jpeg, cursor=True)
+        r_ss = call_tool("desktop_screenshot", {
+            "background": None, "scope": None, "annotate": None, "grid": None,
+            "cursor": None, "diff_from_last": None, "max_width": None, "quality": None,
+            "format": None, "pad": None, "area": None,
+        })
+        self.assertFalse(r_ss["isError"], msg=r_ss)
+        self.assertEqual(cap.encode_calls[-1]["max_width"], 1280)
+        self.assertEqual(cap.encode_calls[-1]["quality"], 75)
+        self.assertEqual(cap.encode_calls[-1]["fmt"], "jpeg")
+        self.assertIsNotNone(cap.encode_calls[-1]["cursor"])
+
+        # desktop_screenshot(scope="ref", pad=None) uses default pad=40
+        r_ref = call_tool("desktop_screenshot", {"scope": "ref", "ref": 1, "pad": None})
+        self.assertFalse(r_ref["isError"], msg=r_ref)
+        self.assertEqual(cap.capture_calls[-1]["area"], (60, 60, 140, 104))
+
+        # desktop_observe with null optional parameters uses defaults cleanly
+        r_obs = call_tool("desktop_observe", {
+            "mode": None, "scope": None, "diff": None, "screenshot": None,
+            "max_elements": None, "max_width": None, "quality": None,
+            "grid": None, "annotate": None, "ocr": None, "background": None,
+        })
+        self.assertFalse(r_obs["isError"], msg=r_obs)
+        r_obs_bg = call_tool("desktop_observe", {"background": True, "grid": None, "max_width": None, "quality": None})
+        self.assertFalse(r_obs_bg["isError"], msg=r_obs_bg)
+        self.assertEqual(cap.encode_calls[-1]["max_width"], 896)
+        self.assertEqual(cap.encode_calls[-1]["quality"], 62)
+        self.assertTrue(cap.encode_calls[-1]["grid"])
+
+        # desktop_clipboard(action="set", text=None) writes empty string, not "None"
+        r_clip = call_tool("desktop_clipboard", {"action": "set", "text": None})
+        self.assertFalse(r_clip["isError"], msg=r_clip)
+        self.assertEqual(clip.value, "")
+
+        # desktop_background and desktop_windows with null width/height/wait_ms/timeout_ms
+        r_bg_start = call_tool("desktop_background", {
+            "action": "start", "width": None, "height": None, "command": "xterm", "wait_ms": None,
+        })
+        self.assertFalse(r_bg_start["isError"], msg=r_bg_start)
+        self.assertEqual(bg.events[-2], ("start", (1920, 1080)))
+        self.assertEqual(bg.events[-1], ("launch", ("xterm", {"wait_ms": 500})))
+
+        r_win = call_tool("desktop_windows", {
+            "action": "launch", "command": "kate", "wait_ms": None, "timeout_ms": None, "background": None,
+        })
+        self.assertFalse(r_win["isError"], msg=r_win)
+        self.assertEqual(wm.launches[-1], ("kate", {"wait_app": None, "timeout_ms": 4000}))
+
+        # desktop_act (foreground and background) with explicit null optional parameters on batch and steps
+        r_act = call_tool("desktop_act", {
+            "background": None, "fast": None, "observe": None, "verify_change": None,
+            "detect_takeover": None, "independent_cursor": None, "smooth": None,
+            "settle": None, "max_width": None, "quality": None, "grid": None, "annotate": None,
+            "steps": [
+                {"op": "click", "x": 100, "y": 120, "offset_x": None, "offset_y": None, "button": None, "count": None, "double": None, "duration_ms": None, "smooth": None, "independent_cursor": None},
+                {"op": "click", "text": "Save", "text_target": None, "ocr": None, "offset_x": None, "offset_y": None},
+                {"op": "scroll", "direction": None, "clicks": None, "amount": 3},
+                {"op": "scroll", "direction": None, "clicks": None, "amount": None},
+                {"op": "drag", "from_x": 10, "from_y": 20, "to_x": 80, "to_y": 90, "button": None, "duration_ms": None, "steps": None},
+                {"op": "type", "text": None, "mode": None, "key_delay_ms": None, "clear": None, "submit": None},
+                {"op": "key", "keys": "enter", "count": None},
+                {"op": "keys", "sequence": ["a"], "delay_ms": None},
+                {"op": "wait", "ms": 0, "timeout_ms": None, "poll_ms": None, "threshold_pct": None, "change": None},
+            ],
+        })
+        self.assertFalse(r_act["isError"], msg=r_act)
+        self.assertIn("9/9 ok", r_act["content"][0]["text"])
+        self.assertIn(("scroll", ("down", 3, None, None)), inp.events)
+        self.assertIn(("scroll", ("down", 5, None, None)), inp.events)
+
+        r_bg_act = call_tool("desktop_act", {
+            "background": True, "observe": "none", "settle": "none",
+            "max_width": None, "quality": None, "grid": None,
+            "steps": [
+                {"op": "click", "x": 40, "y": 50, "offset_x": None, "offset_y": None, "button": None, "count": None, "double": None},
+                {"op": "scroll", "direction": None, "clicks": None, "amount": None},
+                {"op": "type", "text": None, "clear": None, "submit": None},
+                {"op": "key", "keys": "enter", "count": None},
+                {"op": "wait", "ms": 0, "timeout_ms": None, "poll_ms": None, "change": None},
+            ],
+        })
+        self.assertFalse(r_bg_act["isError"], msg=r_bg_act)
+        self.assertIn("5/5 ok", r_bg_act["content"][0]["text"])
+
+        # 3. Invalid non-null values still produce clean error responses
+        r_bad_w = call_tool("desktop_screenshot", {"max_width": "wide"})
+        self.assertTrue(r_bad_w["isError"])
+        self.assertIn("Expected integer", r_bad_w["content"][0]["text"])
+
+        r_bad_q = call_tool("desktop_screenshot", {"quality": True})
+        self.assertTrue(r_bad_q["isError"])
+        self.assertIn("Expected integer", r_bad_q["content"][0]["text"])
+
+        r_bad_step = call_tool("desktop_act", {
+            "observe": "none", "settle": "none",
+            "steps": [{"op": "scroll", "clicks": "many"}],
+        })
+        self.assertIn("0/1 ok", r_bad_step["content"][0]["text"])
+        self.assertIn("Expected integer", r_bad_step["content"][0]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()
