@@ -396,41 +396,48 @@ class LinuxBackgroundSession:
         return cx, cy
 
     def click(self, x: int | None = None, y: int | None = None, *, button: str = "left", count: int = 1) -> tuple[int, int]:
+        btn_map = {"left": 1, "middle": 2, "right": 3}
+        b = btn_map.get(str(button).lower())
+        if b is None:
+            raise ValueError(f"Unsupported button: {button!r}")
         if not self.active:
             self.start()
         pos = self.move(x, y) if (x is not None and y is not None) else self._cursor
         self._focus_window_under_cursor()
-        btn_map = {"left": 1, "middle": 2, "right": 3}
-        b = btn_map.get(button.lower(), 1)
+        n_clicks = max(1, int(count))
         if self._xtst and self._dpy:
-            for i in range(max(1, int(count))):
+            for i in range(n_clicks):
                 self._xtst.XTestFakeButtonEvent(self._dpy, b, 1, 0)
-                self._x11.XFlush(self._dpy)
-                time.sleep(0.008)
-                self._xtst.XTestFakeButtonEvent(self._dpy, b, 0, 0)
-                self._x11.XFlush(self._dpy)
-                if i + 1 < count:
+                try:
+                    self._x11.XFlush(self._dpy)
+                    time.sleep(0.008)
+                finally:
+                    self._xtst.XTestFakeButtonEvent(self._dpy, b, 0, 0)
+                    self._x11.XFlush(self._dpy)
+                if i + 1 < n_clicks:
                     time.sleep(0.04)
         elif shutil.which("xdotool"):
-            subprocess.run(["xdotool", "click", "--repeat", str(max(1, int(count))), str(b)], env=self._env(), check=True, capture_output=True, timeout=2)
+            subprocess.run(["xdotool", "click", "--repeat", str(n_clicks), str(b)], env=self._env(), check=True, capture_output=True, timeout=2)
         else:
             raise RuntimeError("Neither libXtst nor xdotool is available for Xvfb click input")
         return pos
 
     def drag(self, x1: int, y1: int, x2: int, y2: int, *, button: str = "left", duration_ms: int = 120, steps: int = 12) -> tuple[tuple[int, int], tuple[int, int]]:
+        btn_map = {"left": 1, "middle": 2, "right": 3}
+        b = btn_map.get(str(button).lower())
+        if b is None:
+            raise ValueError(f"Unsupported button: {button!r}")
         if not self.active:
             self.start()
         start = self.move(x1, y1)
         self._focus_window_under_cursor()
-        btn_map = {"left": 1, "middle": 2, "right": 3}
-        b = btn_map.get(button.lower(), 1)
         steps = max(2, min(40, int(steps)))
         dt = max(0.004, (duration_ms / 1000.0) / steps)
         if self._xtst and self._dpy:
             self._xtst.XTestFakeButtonEvent(self._dpy, b, 1, 0)
-            self._x11.XFlush(self._dpy)
             end = start
             try:
+                self._x11.XFlush(self._dpy)
                 for i in range(1, steps + 1):
                     t = 0.5 - 0.5 * math.cos(math.pi * i / steps)
                     end = self.move(int(round(x1 + (x2 - x1) * t)), int(round(y1 + (y2 - y1) * t)))
@@ -439,18 +446,30 @@ class LinuxBackgroundSession:
                 self._xtst.XTestFakeButtonEvent(self._dpy, b, 0, 0)
                 self._x11.XFlush(self._dpy)
             return start, end
-        raise RuntimeError("Xvfb drag requires libXtst")
+        if shutil.which("xdotool"):
+            env = self._env()
+            subprocess.run(["xdotool", "mousedown", str(b)], env=env, check=True, capture_output=True, timeout=2)
+            end = start
+            try:
+                for i in range(1, steps + 1):
+                    t = 0.5 - 0.5 * math.cos(math.pi * i / steps)
+                    end = self.move(int(round(x1 + (x2 - x1) * t)), int(round(y1 + (y2 - y1) * t)))
+                    time.sleep(dt)
+            finally:
+                subprocess.run(["xdotool", "mouseup", str(b)], env=env, check=False, capture_output=True, timeout=2)
+            return start, end
+        raise RuntimeError("Neither libXtst nor xdotool is available for Xvfb drag input")
 
     def scroll(self, direction: str = "down", clicks: int = 5, *, x: int | None = None, y: int | None = None) -> None:
+        bmap = {"up": 4, "down": 5, "left": 6, "right": 7}
+        b = bmap.get(str(direction).lower())
+        if b is None:
+            raise ValueError(f"Invalid scroll direction: {direction!r}")
+        n = max(1, min(100, int(clicks)))
         if not self.active:
             self.start()
         if x is not None and y is not None:
             self.move(x, y)
-        bmap = {"up": 4, "down": 5, "left": 6, "right": 7}
-        b = bmap.get(direction.lower())
-        if b is None:
-            raise ValueError(f"Invalid scroll direction: {direction!r}")
-        n = max(1, min(100, int(clicks)))
         if self._xtst and self._dpy:
             for _ in range(n):
                 self._xtst.XTestFakeButtonEvent(self._dpy, b, 1, 0)

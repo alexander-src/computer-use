@@ -13,6 +13,28 @@ import threading
 import time
 from typing import Any
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def _parse_kscreen_doctor_bounds(stdout: str) -> tuple[int, int, int, int] | None:
+    """Parse virtual desktop union bounds from ANSI-colored kscreen-doctor -o output."""
+    clean = _ANSI_ESCAPE_RE.sub("", stdout)
+    blocks = re.split(r"(?m)^Output:\s*", clean)
+    xs, ys, x2s, y2s = [], [], [], []
+    for blk in blocks:
+        if re.search(r"(?m)^\s*disabled\s*$", blk):
+            continue
+        for m in re.finditer(r"Geometry:\s*(-?\d+),(-?\d+)\s+(\d+)x(\d+)", blk):
+            x, y, w, h = map(int, m.groups())
+            if w > 0 and h > 0:
+                xs.append(x)
+                ys.append(y)
+                x2s.append(x + w)
+                y2s.append(y + h)
+    if xs and max(x2s) > min(xs) and max(y2s) > min(ys):
+        return min(xs), min(ys), max(x2s) - min(xs), max(y2s) - min(ys)
+    return None
+
 
 class WindowManager:
     """List, focus, move/resize, minimize, maximize, close, and launch desktop windows."""
@@ -120,22 +142,22 @@ class WindowManager:
             except Exception:
                 pass
         if shutil.which("kscreen-doctor"):
-            r = subprocess.run(["kscreen-doctor", "-o"], capture_output=True, text=True, timeout=2)
-            if r.returncode == 0:
-                xs, ys, x2s, y2s = [], [], [], []
-                for m in re.finditer(r"Geometry:\s*(-?\d+),(-?\d+)\s+(\d+)x(\d+)", r.stdout):
-                    x, y, w, h = map(int, m.groups())
-                    xs.append(x)
-                    ys.append(y)
-                    x2s.append(x + w)
-                    y2s.append(y + h)
-                if xs:
-                    return min(xs), min(ys), max(x2s) - min(xs), max(y2s) - min(ys)
+            try:
+                r = subprocess.run(["kscreen-doctor", "-o"], capture_output=True, text=True, timeout=2)
+                if r.returncode == 0:
+                    parsed = _parse_kscreen_doctor_bounds(r.stdout)
+                    if parsed is not None:
+                        return parsed
+            except Exception:
+                pass
         if shutil.which("xrandr") and os.environ.get("DISPLAY"):
-            r = subprocess.run(["xrandr", "--current"], capture_output=True, text=True, timeout=2)
-            m = re.search(r"current\s+(\d+)\s+x\s+(\d+)", r.stdout)
-            if m:
-                return 0, 0, int(m.group(1)), int(m.group(2))
+            try:
+                r = subprocess.run(["xrandr", "--current"], capture_output=True, text=True, timeout=2)
+                m = re.search(r"current\s+(\d+)\s+x\s+(\d+)", r.stdout)
+                if m:
+                    return 0, 0, int(m.group(1)), int(m.group(2))
+            except Exception:
+                pass
         return 0, 0, 1920, 1080
 
     def _run_kwin_js(self, body_js: str, timeout_ms: int = 1200) -> Any:
@@ -373,31 +395,54 @@ class WindowManager:
         cx, cy = 0, 0
         active_id = ""
         if shutil.which("xdotool"):
-            r = subprocess.run(["xdotool", "getmouselocation", "--shell"], capture_output=True, text=True, timeout=2)
-            for line in r.stdout.splitlines():
-                if line.startswith("X="):
-                    cx = int(line[2:])
-                elif line.startswith("Y="):
-                    cy = int(line[2:])
-            r2 = subprocess.run(["xdotool", "getactivewindow"], capture_output=True, text=True, timeout=2)
-            if r2.returncode == 0 and r2.stdout.strip().isdigit():
-                active_id = hex(int(r2.stdout.strip()))
+            try:
+                r = subprocess.run(["xdotool", "getmouselocation", "--shell"], capture_output=True, text=True, timeout=2)
+                for line in r.stdout.splitlines():
+                    if line.startswith("X="):
+                        try:
+                            cx = int(line[2:].strip())
+                        except ValueError:
+                            pass
+                    elif line.startswith("Y="):
+                        try:
+                            cy = int(line[2:].strip())
+                        except ValueError:
+                            pass
+                r2 = subprocess.run(["xdotool", "getactivewindow"], capture_output=True, text=True, timeout=2)
+                if r2.returncode == 0 and r2.stdout.strip().isdigit():
+                    active_id = hex(int(r2.stdout.strip()))
+            except Exception:
+                pass
         wins: list[dict[str, Any]] = []
         if shutil.which("wmctrl"):
             # wmctrl -lpGx has 10 columns: WID DESKTOP PID X Y W H WM_CLASS CLIENT_MACHINE TITLE...
-            r = subprocess.run(["wmctrl", "-lpGx"], capture_output=True, text=True, timeout=2)
-            for line in r.stdout.splitlines():
+            try:
+                r = subprocess.run(["wmctrl", "-lpGx"], capture_output=True, text=True, timeout=2)
+                lines = r.stdout.splitlines() if r.returncode == 0 else []
+            except Exception:
+                lines = []
+            for line in lines:
                 parts = line.split(None, 9)
                 if len(parts) < 9:
                     continue
-                wid = hex(int(parts[0], 16))
+                try:
+                    wid = hex(int(parts[0], 16))
+                    pid = int(parts[2])
+                    wx = int(parts[3])
+                    wy = int(parts[4])
+                    ww = int(parts[5])
+                    wh = int(parts[6])
+                except ValueError:
+                    continue
+                if ww <= 0 or wh <= 0:
+                    continue
                 wins.append({
                     "id": wid,
                     "title": parts[9] if len(parts) > 9 else "",
                     "app": parts[7],
-                    "pid": int(parts[2]),
-                    "x": int(parts[3]), "y": int(parts[4]),
-                    "w": int(parts[5]), "h": int(parts[6]),
+                    "pid": pid,
+                    "x": wx, "y": wy,
+                    "w": ww, "h": wh,
                     "active": wid == active_id,
                     "minimized": False,
                     "fullscreen": False,
@@ -414,21 +459,39 @@ class WindowManager:
     ) -> dict[str, Any] | None:
         st = self.state()
         wins = st["windows"]
-        if window_id:
+        if window_id is not None and str(window_id) != "":
+            wid = str(window_id)
             for w in wins:
-                if w["id"] == window_id or window_id in w["id"]:
+                if str(w["id"]) == wid:
                     return w
-        if app:
-            q = app.lower()
             for w in wins:
-                if q in w["app"].lower():
+                if wid in str(w["id"]):
                     return w
-        if title:
-            q = title.lower()
-            for w in wins:
-                if q in w["title"].lower():
-                    return w
-        return None
+            return None
+
+        app_q = app.strip().lower() if app else ""
+        title_q = title.strip().lower() if title else ""
+        if not app_q and not title_q:
+            return None
+
+        matches: list[tuple[int, dict[str, Any]]] = []
+        for w in wins:
+            w_app = (w.get("app") or "").lower()
+            w_title = (w.get("title") or "").lower()
+            if app_q and app_q not in w_app:
+                continue
+            if title_q and title_q not in w_title:
+                continue
+            score = 0
+            if app_q and w_app == app_q:
+                score += 2
+            if title_q and w_title == title_q:
+                score += 2
+            matches.append((score, w))
+        if not matches:
+            return None
+        matches.sort(key=lambda item: item[0], reverse=True)
+        return matches[0][1]
 
     def control(
         self,

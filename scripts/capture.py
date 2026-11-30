@@ -282,6 +282,39 @@ def _apply_ignore_rects(
             diff_mask[y0:y1, x0:x1] = False
 
 
+def _unpack_strided_pixels(
+    buf: bytes | bytearray | memoryview,
+    width: int,
+    height: int,
+    rowstride: int,
+    n_channels: int,
+) -> np.ndarray:
+    """Safely unpack a rowstrided 8-bit pixel buffer into a contiguous (H, W, C) uint8 array.
+
+    Handles arbitrary rowstride padding (including non-multiple-of-4 strides) and
+    GdkPixbuf's unpadded final row length ((height - 1) * rowstride + width * n_channels).
+    """
+    w, h, rs, nch = int(width), int(height), int(rowstride), int(n_channels)
+    if w <= 0 or h <= 0 or nch <= 0:
+        raise ValueError(f"Invalid image dimensions: {w}x{h}x{nch}")
+    row_bytes = w * nch
+    if rs < row_bytes:
+        raise ValueError(f"Rowstride {rs} smaller than row width {row_bytes} ({w}x{nch})")
+    flat = np.frombuffer(buf, dtype=np.uint8)
+    min_bytes = (h - 1) * rs + row_bytes
+    if flat.size < min_bytes:
+        raise ValueError(f"Truncated pixel buffer: got {flat.size} bytes, need at least {min_bytes}")
+    if flat.size >= h * rs:
+        view = flat[: h * rs].reshape((h, rs))[:, :row_bytes].reshape((h, w, nch))
+        return np.array(view, dtype=np.uint8, copy=True)
+    out = np.empty((h, w, nch), dtype=np.uint8)
+    if h > 1:
+        out[:-1] = flat[: (h - 1) * rs].reshape((h - 1, rs))[:, :row_bytes].reshape((h - 1, w, nch))
+    last_off = (h - 1) * rs
+    out[-1] = flat[last_off : last_off + row_bytes].reshape((w, nch))
+    return out
+
+
 class ScreenCapture:
     """Multi-backend Linux screen capture with TurboJPEG, Set-of-Marks, coordinate grid, and frame diffing."""
 
@@ -489,20 +522,22 @@ class ScreenCapture:
             if self._backend == "grim":
                 cmd = ["grim"]
                 if crop_rect:
-                    cmd += ["-g", f"{crop_rect[0]},{crop_rect[1]} {crop_rect[2]}x{crop_rect[3]}"]
+                    cx, cy, cw, ch = int(crop_rect[0]), int(crop_rect[1]), max(1, int(crop_rect[2])), max(1, int(crop_rect[3]))
+                    cmd += ["-g", f"{cx},{cy} {cw}x{ch}"]
                 cmd.append(out_path)
                 subprocess.run(cmd, check=True, capture_output=True, timeout=5)
-                ox, oy = (crop_rect[0], crop_rect[1]) if crop_rect else (vx, vy)
+                ox, oy = (int(crop_rect[0]), int(crop_rect[1])) if crop_rect else (vx, vy)
             elif self._backend == "spectacle":
                 subprocess.run(["spectacle", "-b", "-n", "-f", "-o", out_path], check=True, capture_output=True, timeout=5)
                 ox, oy = vx, vy
             elif self._backend == "maim":
                 cmd = ["maim"]
                 if crop_rect:
-                    cmd += ["-g", f"{crop_rect[2]}x{crop_rect[3]}+{crop_rect[0]}+{crop_rect[1]}"]
+                    cx, cy, cw, ch = int(crop_rect[0]), int(crop_rect[1]), max(1, int(crop_rect[2])), max(1, int(crop_rect[3]))
+                    cmd += ["-g", f"{cw}x{ch}{cx:+d}{cy:+d}"]
                 cmd.append(out_path)
                 subprocess.run(cmd, check=True, capture_output=True, timeout=5)
-                ox, oy = (crop_rect[0], crop_rect[1]) if crop_rect else (vx, vy)
+                ox, oy = (int(crop_rect[0]), int(crop_rect[1])) if crop_rect else (vx, vy)
             elif self._backend == "scrot":
                 subprocess.run(["scrot", out_path], check=True, capture_output=True, timeout=5)
                 ox, oy = vx, vy
@@ -533,14 +568,20 @@ class ScreenCapture:
             if not pb.get_has_alpha():
                 pb = pb.add_alpha(False, 0, 0, 0)
             w, h, rs = pb.get_width(), pb.get_height(), pb.get_rowstride()
-            arr = np.frombuffer(pb.get_pixels(), dtype=np.uint8).reshape((h, rs // 4, 4))[:, :w, :]
-            return np.array(arr, dtype=np.uint8, copy=True)
+            nch = pb.get_n_channels() if hasattr(pb, "get_n_channels") else 4
+            arr = _unpack_strided_pixels(pb.get_pixels(), w, h, rs, nch)
+            if nch == 4:
+                return arr
+            rgba = np.empty((h, w, 4), dtype=np.uint8)
+            rgba[:, :, :3] = arr[:, :, :3]
+            rgba[:, :, 3] = 255
+            return rgba
         except Exception:
             import cairo
 
             surf = cairo.ImageSurface.create_from_png(path)
             w, h, stride = surf.get_width(), surf.get_height(), surf.get_stride()
-            bgra = np.frombuffer(surf.get_data(), dtype=np.uint8).reshape((h, stride // 4, 4))[:, :w, :]
+            bgra = _unpack_strided_pixels(surf.get_data(), w, h, stride, 4)
             rgba = np.empty((h, w, 4), dtype=np.uint8)
             rgba[:, :, 0] = bgra[:, :, 2]
             rgba[:, :, 1] = bgra[:, :, 1]
@@ -560,7 +601,7 @@ class ScreenCapture:
         ignore_rects: list[tuple[int, int, int, int]] | None = None,
     ) -> dict[str, Any]:
         """Compute changed pixel percentage and logical screen-space bounding box in ~1.5 ms."""
-        if before.width != after.width or before.height != after.height:
+        if before.width != after.width or before.height != after.height or before.rgba.shape[:2] != after.rgba.shape[:2]:
             return {
                 "changed_pct": 100.0,
                 "changed_bbox": [after.origin_x, after.origin_y, after.logical_width, after.logical_height],
@@ -628,11 +669,11 @@ class ScreenCapture:
         """Poll rapidly until consecutive frames stabilize (ignoring our own AI cursor overlay)."""
         deadline = time.monotonic() + (max_wait_ms / 1000.0)
         prev = self.capture(scope=scope, area=area, active_rect=active_rect, include_cursor=include_cursor)
-        prev_ig = ignore_rects_fn() if ignore_rects_fn else []
+        prev_ig = list(ignore_rects_fn() or []) if ignore_rects_fn else []
         while time.monotonic() < deadline:
             time.sleep(poll_ms / 1000.0)
             cur = self.capture(scope=scope, area=area, active_rect=active_rect, include_cursor=include_cursor)
-            cur_ig = ignore_rects_fn() if ignore_rects_fn else []
+            cur_ig = list(ignore_rects_fn() or []) if ignore_rects_fn else []
             d = self.diff_frames(prev, cur, ignore_rects=prev_ig + cur_ig)
             prev, prev_ig = cur, cur_ig
             if d["changed_pct"] < 0.08:
@@ -651,16 +692,16 @@ class ScreenCapture:
         scope = "area" if area else "screen"
         t0 = time.monotonic()
         deadline = t0 + (timeout_ms / 1000.0)
-        base_ig = ignore_rects_fn() if ignore_rects_fn else []
+        base_ig = list(ignore_rects_fn() or []) if ignore_rects_fn else []
         base = self.capture(scope=scope, area=area, include_cursor=False)
         while time.monotonic() < deadline:
             time.sleep(0.022)
-            cur_ig = ignore_rects_fn() if ignore_rects_fn else []
+            cur_ig = list(ignore_rects_fn() or []) if ignore_rects_fn else []
             cur = self.capture(scope=scope, area=area, include_cursor=False)
             d = self.diff_frames(base, cur, ignore_rects=base_ig + cur_ig)
             if d["changed_pct"] >= threshold_pct:
                 return {"changed": True, "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1), **d}
-        return {"changed": False, "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1), "changed_pct": 0.0}
+        return {"changed": False, "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1), "changed_pct": 0.0, "changed_bbox": None}
 
     def _encode_turbojpeg_fast(
         self,
@@ -834,8 +875,9 @@ class ScreenCapture:
         from gi.repository import GdkPixbuf, GLib
 
         w, h, rs = pb.get_width(), pb.get_height(), pb.get_rowstride()
-        arr = np.frombuffer(pb.get_pixels(), dtype=np.uint8).reshape((h, rs // 4, 4))[:, :w, :3]
-        rgb = np.ascontiguousarray(arr)
+        nch = pb.get_n_channels() if hasattr(pb, "get_n_channels") else (4 if pb.get_has_alpha() else 3)
+        arr = _unpack_strided_pixels(pb.get_pixels(), w, h, rs, nch)
+        rgb = np.ascontiguousarray(arr[:, :, :3])
         return GdkPixbuf.Pixbuf.new_from_bytes(
             GLib.Bytes.new(rgb.tobytes()), GdkPixbuf.Colorspace.RGB, False, 8, w, h, w * 3
         )
@@ -857,7 +899,7 @@ class ScreenCapture:
 
         w, h, rs = pb.get_width(), pb.get_height(), pb.get_rowstride()
         nch = pb.get_n_channels()
-        raw = np.frombuffer(pb.get_pixels(), dtype=np.uint8).reshape((h, rs))[:, : w * nch].reshape((h, w, nch))
+        raw = _unpack_strided_pixels(pb.get_pixels(), w, h, rs, nch)
         bgra = np.empty((h, w, 4), dtype=np.uint8)
         bgra[:, :, 0] = raw[:, :, 2]
         bgra[:, :, 1] = raw[:, :, 1]
