@@ -56,7 +56,17 @@ from doctor import (
     format_doctor_text as format_doctor_text,
     run_doctor as _run_doctor_impl,
 )
-from fast_ocr import FastOCR, format_ocr_compact, group_ocr_lines, match_ocr_phrase
+from fast_ocr import (
+    FastOCR,
+    format_ocr_compact,
+    group_ocr_lines,
+    match_all_ocr_phrases as match_all_ocr_phrases,
+    match_ocr_phrase,
+    normalize_near_spec as normalize_near_spec,
+    select_ocr_match as select_ocr_match,
+    select_spatial_match as select_spatial_match,
+    validate_occurrence as validate_occurrence,
+)
 from policy import (
     ALLOW_APPS_ENV as ALLOW_APPS_ENV,
     DENY_APPS_ENV as DENY_APPS_ENV,
@@ -469,6 +479,8 @@ def _validate_point_fields(
             _opt_int(step.get("offset_x"), 0)
             _opt_int(step.get("offset_y"), 0)
             DesktopEngine._parse_area(step.get("area"), required=False)
+            validate_occurrence(step.get("occurrence"))
+            normalize_near_spec(step.get("near"))
 
         text_vals: list[str] = []
         if allow_text and step.get(f"{prefix}text") is not None:
@@ -576,10 +588,18 @@ def validate_act_steps(
                         else:
                             raise ValueError("'modifiers' must be a string or list of strings")
                     entry.update({"button": btn, "count": cnt})
+                    if raw_step.get("occurrence") is not None:
+                        entry["occurrence"] = validate_occurrence(raw_step.get("occurrence"))
+                    if raw_step.get("near") is not None:
+                        entry["near"] = normalize_near_spec(raw_step.get("near"))
                 elif op in ("move", "hover"):
                     _validate_point_fields(raw_step, prefix="", required=True, allow_text=True, step_idx=t_idx, op=op, path=loc)
                     if raw_step.get("duration_ms") is not None and _opt_int(raw_step.get("duration_ms"), 0) < 0:
                         raise ValueError("duration_ms must be >= 0")
+                    if raw_step.get("occurrence") is not None:
+                        entry["occurrence"] = validate_occurrence(raw_step.get("occurrence"))
+                    if raw_step.get("near") is not None:
+                        entry["near"] = normalize_near_spec(raw_step.get("near"))
                 elif op == "drag":
                     _validate_point_fields(raw_step, prefix="from_", required=True, allow_text=True, step_idx=t_idx, op=op, path=loc)
                     _validate_point_fields(raw_step, prefix="to_", required=True, allow_text=True, step_idx=t_idx, op=op, path=loc)
@@ -612,6 +632,10 @@ def validate_act_steps(
                     if _opt_int(raw_step.get("key_delay_ms"), 0) < 0:
                         raise ValueError("key_delay_ms must be >= 0")
                     entry.update({"chars": len(_opt_str(raw_step.get("text"), "")), "mode": mode})
+                    if raw_step.get("occurrence") is not None:
+                        entry["occurrence"] = validate_occurrence(raw_step.get("occurrence"))
+                    if raw_step.get("near") is not None:
+                        entry["near"] = normalize_near_spec(raw_step.get("near"))
                 elif op == "click_and_type":
                     if "text" not in raw_step and "value" not in raw_step:
                         raise ValueError("op='click_and_type' requires 'text' or 'value'")
@@ -623,6 +647,10 @@ def validate_act_steps(
                         raise ValueError("key_delay_ms must be >= 0")
                     val_txt = raw_step.get("text") if raw_step.get("text") is not None else raw_step.get("value")
                     entry.update({"chars": len(_opt_str(val_txt, "")), "mode": mode})
+                    if raw_step.get("occurrence") is not None:
+                        entry["occurrence"] = validate_occurrence(raw_step.get("occurrence"))
+                    if raw_step.get("near") is not None:
+                        entry["near"] = normalize_near_spec(raw_step.get("near"))
                 elif op == "wait_and_click":
                     raw_q = raw_step.get("text") if raw_step.get("text") is not None else raw_step.get("target")
                     if not isinstance(raw_q, str) or not raw_q.strip():
@@ -644,7 +672,13 @@ def validate_act_steps(
                     mode = _opt_str(raw_step.get("mode"), "auto").lower() or "auto"
                     if mode not in _VALID_TYPE_MODES:
                         raise ValueError(f"Unsupported type mode: {mode!r}")
+                    occ_v = validate_occurrence(raw_step.get("occurrence"))
+                    near_v = normalize_near_spec(raw_step.get("near"))
                     entry.update({"text": q, "button": btn, "count": cnt})
+                    if occ_v is not None:
+                        entry["occurrence"] = occ_v
+                    if near_v is not None:
+                        entry["near"] = near_v
                 elif op == "wait_any":
                     raw_texts = raw_step.get("texts")
                     if not isinstance(raw_texts, list) or not raw_texts:
@@ -669,7 +703,13 @@ def validate_act_steps(
                     cnt = 2 if _opt_bool(raw_step.get("double"), False) else _opt_int(raw_step.get("count"), 1)
                     if cnt < 1:
                         raise ValueError(f"click count must be >= 1, got {cnt}")
+                    occ_v = validate_occurrence(raw_step.get("occurrence"))
+                    near_v = normalize_near_spec(raw_step.get("near"))
                     entry.update({"texts": cleaned_texts, "click": click_flag, "button": btn, "count": cnt})
+                    if occ_v is not None:
+                        entry["occurrence"] = occ_v
+                    if near_v is not None:
+                        entry["near"] = near_v
                 elif op == "assert_text":
                     raw_q = raw_step.get("text")
                     if not isinstance(raw_q, str) or not raw_q.strip():
@@ -682,7 +722,13 @@ def validate_act_steps(
                         raise ValueError("poll_ms must be >= 0")
                     DesktopEngine._parse_area(raw_step.get("area"), required=False)
                     _opt_bool(raw_step.get("case_sensitive"), False)
+                    occ_v = validate_occurrence(raw_step.get("occurrence"))
+                    near_v = normalize_near_spec(raw_step.get("near"))
                     entry.update({"text": q, "present": present_flag})
+                    if occ_v is not None:
+                        entry["occurrence"] = occ_v
+                    if near_v is not None:
+                        entry["near"] = near_v
                 elif op == "open_url":
                     raw_url = raw_step.get("url")
                     if not isinstance(raw_url, str) or not raw_url.strip():
@@ -798,6 +844,12 @@ def validate_act_steps(
                     for wk in ("app", "gone", "text"):
                         if raw_step.get(wk) is not None and not isinstance(raw_step[wk], str):
                             raise ValueError(f"wait '{wk}' must be a string, got {type(raw_step[wk]).__name__}")
+                    occ_v = validate_occurrence(raw_step.get("occurrence"))
+                    near_v = normalize_near_spec(raw_step.get("near"))
+                    if occ_v is not None:
+                        entry["occurrence"] = occ_v
+                    if near_v is not None:
+                        entry["near"] = near_v
                     if _opt_bool(raw_step.get("change"), False):
                         if _opt_float(raw_step.get("threshold_pct"), 0.15) < 0.0:
                             raise ValueError("threshold_pct must be >= 0")
@@ -982,6 +1034,7 @@ class DesktopEngine:
         self._pre_step_frame: Frame | None = None
         self._last_wait_frame: Frame | None = None
         self._prev_click: tuple[int, int, str] | None = None
+        self._last_match_meta: dict[str, Any] | None = None
         self._ai_cursor_pos: tuple[float, float] | None = None
         self._clip_restore_gen = 0
         self._clip_restore_timer: threading.Timer | None = None
@@ -1490,6 +1543,16 @@ class DesktopEngine:
             return (int(active_win["x"]), int(active_win["y"]), int(active_win["w"]), int(active_win["h"]))
         return self._virtual_bounds()
 
+    @staticmethod
+    def _extract_match_meta(hit: dict[str, Any] | None) -> dict[str, Any]:
+        if not hit:
+            return {}
+        out: dict[str, Any] = {}
+        for k in ("occurrence_count", "selected_index", "anchor_pos", "anchor_text", "near_direction", "distance_px"):
+            if hit.get(k) is not None:
+                out[k] = hit[k]
+        return out
+
     def _find_ocr_hit(self, frame: Frame, query: str, *, case_sensitive: bool = False) -> dict[str, Any] | None:
         if not case_sensitive:
             return self.ocr.find_text(frame, query)
@@ -1503,6 +1566,43 @@ class DesktopEngine:
             if hit is not None and query.strip() in str(hit.get("text") or ""):
                 return hit
             return None
+
+    def _find_ocr_match_with_meta(
+        self,
+        frame: Frame,
+        query: str,
+        *,
+        case_sensitive: bool = False,
+        occurrence: int | None = None,
+        near: str | dict[str, Any] | None = None,
+        fallback_anchors: list[dict[str, Any]] | None = None,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        occ = validate_occurrence(occurrence)
+        near_spec = normalize_near_spec(near)
+        if occ is None and near_spec is None:
+            hit = self._find_ocr_hit(frame, query, case_sensitive=case_sensitive)
+            if hit is None:
+                return None, {"reason": f"No match found for {query!r}", "occurrence_count": 0}
+            return hit, None
+        scan_fn = getattr(self.ocr, "scan_frame", None)
+        if callable(scan_fn):
+            words = scan_fn(frame)
+            cands = match_all_ocr_phrases(words, query, case_sensitive=case_sensitive)
+            anchors = (
+                match_all_ocr_phrases(words, near_spec["text"], case_sensitive=case_sensitive)
+                if near_spec is not None
+                else None
+            )
+            if near_spec is not None and not anchors and fallback_anchors:
+                anchors = list(fallback_anchors)
+            return select_spatial_match(cands, query, occurrence=occ, near=near_spec, anchor_candidates=anchors)
+        hit = self._find_ocr_hit(frame, query, case_sensitive=case_sensitive)
+        cands = [hit] if hit is not None else []
+        anchors = None
+        if near_spec is not None:
+            a_hit = self._find_ocr_hit(frame, near_spec["text"], case_sensitive=case_sensitive)
+            anchors = [a_hit] if a_hit is not None else (list(fallback_anchors) if fallback_anchors else [])
+        return select_spatial_match(cands, query, occurrence=occ, near=near_spec, anchor_candidates=anchors)
 
     def _find_any_ocr_hit(
         self,
@@ -1527,6 +1627,233 @@ class DesktopEngine:
             if hit is not None:
                 return idx, q, hit
         return None
+
+    def _find_any_ocr_match_with_meta(
+        self,
+        frame: Frame,
+        queries: list[str],
+        *,
+        case_sensitive: bool = False,
+        occurrence: int | None = None,
+        near: str | dict[str, Any] | None = None,
+        fallback_anchors: list[dict[str, Any]] | None = None,
+    ) -> tuple[tuple[int, str, dict[str, Any]] | None, dict[str, Any] | None]:
+        occ = validate_occurrence(occurrence)
+        near_spec = normalize_near_spec(near)
+        if occ is None and near_spec is None:
+            hit = self._find_any_ocr_hit(frame, queries, case_sensitive=case_sensitive)
+            return hit, None
+        scan_fn = getattr(self.ocr, "scan_frame", None)
+        last_miss: dict[str, Any] | None = None
+        if callable(scan_fn):
+            words = scan_fn(frame)
+            anchors = (
+                match_all_ocr_phrases(words, near_spec["text"], case_sensitive=case_sensitive)
+                if near_spec is not None
+                else None
+            )
+            if near_spec is not None and not anchors and fallback_anchors:
+                anchors = list(fallback_anchors)
+            for idx, q in enumerate(queries):
+                cands = match_all_ocr_phrases(words, q, case_sensitive=case_sensitive)
+                chosen, miss = select_spatial_match(
+                    cands, q, occurrence=occ, near=near_spec, anchor_candidates=anchors,
+                )
+                if chosen is not None:
+                    return (idx, q, chosen), None
+                if miss is not None:
+                    last_miss = miss
+            return None, last_miss
+        for idx, q in enumerate(queries):
+            chosen, miss = self._find_ocr_match_with_meta(
+                frame, q, case_sensitive=case_sensitive, occurrence=occ, near=near_spec, fallback_anchors=fallback_anchors,
+            )
+            if chosen is not None:
+                return (idx, q, chosen), None
+            if miss is not None:
+                last_miss = miss
+        return None, last_miss
+
+    def _find_all_a11y_matches(
+        self,
+        query: str,
+        *,
+        case_sensitive: bool = False,
+        area: tuple[int, int, int, int] | None = None,
+    ) -> list[dict[str, Any]]:
+        def _in_area(el: dict[str, Any]) -> bool:
+            if area is None:
+                return True
+            center = el.get("center")
+            if not center or len(center) < 2:
+                return False
+            cx, cy = int(center[0]), int(center[1])
+            ax, ay, aw, ah = area
+            return ax <= cx < ax + aw and ay <= cy < ay + ah
+
+        q = query.strip() if case_sensitive else query.strip().lower()
+        if not q:
+            return []
+        ref_map = getattr(self.a11y, "_ref_map", None)
+        exact: list[dict[str, Any]] = []
+        sub: list[dict[str, Any]] = []
+        if isinstance(ref_map, dict) and ref_map:
+            for el in ref_map.values():
+                if not isinstance(el, dict) or not _in_area(el):
+                    continue
+                raw_label = str(el.get("name") or el.get("text") or "").strip()
+                if not raw_label:
+                    continue
+                cmp_label = raw_label if case_sensitive else raw_label.lower()
+                if cmp_label == q:
+                    kind = "exact"
+                elif q in cmp_label:
+                    kind = "substring"
+                else:
+                    continue
+                center = el.get("center")
+                bbox = el.get("bbox")
+                if bbox and len(bbox) == 4:
+                    bx, by, bw, bh = int(bbox[0]), int(bbox[1]), max(1, int(bbox[2])), max(1, int(bbox[3]))
+                    cx = int(center[0]) if (center and len(center) >= 2) else (bx + bw // 2)
+                    cy = int(center[1]) if (center and len(center) >= 2) else (by + bh // 2)
+                elif center and len(center) >= 2:
+                    cx, cy = int(center[0]), int(center[1])
+                    bx, by, bw, bh = cx, cy, 1, 1
+                else:
+                    continue
+                entry = {
+                    "text": raw_label,
+                    "bbox": [bx, by, bw, bh],
+                    "center": [cx, cy],
+                    "conf": 100.0,
+                    "match_type": kind,
+                    "source": "ax-cache",
+                }
+                if kind == "exact":
+                    exact.append(entry)
+                else:
+                    sub.append(entry)
+            chosen = exact if exact else sub
+            if chosen:
+                chosen.sort(key=lambda m: (m["center"][1] // 16, m["bbox"][0], m["bbox"][1]))
+                return chosen
+        el = self._match_a11y_text(query, case_sensitive=case_sensitive, area=area)
+        if el is None:
+            return []
+        center = el.get("center") or [0, 0]
+        bbox = el.get("bbox") or [int(center[0]), int(center[1]), 1, 1]
+        return [{
+            "text": str(el.get("name") or el.get("text") or query),
+            "bbox": [int(bbox[0]), int(bbox[1]), max(1, int(bbox[2])), max(1, int(bbox[3]))],
+            "center": [int(center[0]), int(center[1])],
+            "conf": 100.0,
+            "match_type": "ax",
+            "source": "ax-cache",
+        }]
+
+    def _find_text_match(
+        self,
+        query: str,
+        active_win: dict[str, Any] | None = None,
+        *,
+        area: tuple[int, int, int, int] | None = None,
+        allow_ocr: bool = True,
+        background: bool = False,
+        case_sensitive: bool = False,
+        occurrence: int | None = None,
+        near: str | dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """Resolve visible text with optional occurrence/near filtering, returning (hit_dict, miss_info)."""
+        occ = validate_occurrence(occurrence)
+        near_spec = normalize_near_spec(near)
+        if occ is None and near_spec is None:
+            pt = self._find_text_point(
+                query,
+                active_win,
+                area=area,
+                allow_ocr=allow_ocr,
+                background=background,
+                case_sensitive=case_sensitive,
+            )
+            if pt is None:
+                return None, {"reason": f"No AX or OCR element matched text {query!r}.", "occurrence_count": 0}
+            return {"text": query, "center": [pt[0], pt[1]], "source": pt[2]}, None
+
+        last_miss: dict[str, Any] | None = None
+        ax_anchors: list[dict[str, Any]] = []
+        if not background:
+            ref_map = getattr(self.a11y, "_ref_map", None)
+            if (not ref_map) and active_win is not None and self.a11y.available:
+                self._a11y_snapshot(active_win, diff=False)
+            ax_cands = self._find_all_a11y_matches(query, case_sensitive=case_sensitive, area=area)
+            if near_spec is not None:
+                ax_anchors = self._find_all_a11y_matches(near_spec["text"], case_sensitive=case_sensitive, area=area)
+            if ax_cands or ax_anchors:
+                ax_hit, ax_miss = select_spatial_match(
+                    ax_cands, query, occurrence=occ, near=near_spec, anchor_candidates=ax_anchors,
+                )
+                if ax_hit is not None:
+                    ax_hit.setdefault("source", "ax")
+                    return ax_hit, None
+                last_miss = ax_miss
+
+        if allow_ocr and self.ocr.available:
+            try:
+                if background:
+                    frame = self._capture_background(area=area)
+                    hit, miss = self._find_ocr_match_with_meta(
+                        frame, query, case_sensitive=case_sensitive, occurrence=occ, near=near_spec,
+                    )
+                    if hit is not None:
+                        hit["source"] = f"ocr({hit['match_type']})"
+                        return hit, None
+                    return None, miss or last_miss
+                if self.capture.backend == "unavailable":
+                    return None, last_miss
+                if area is not None:
+                    frame = self._capture_screen(scope="area", area=area, include_cursor=False)
+                    hit, miss = self._find_ocr_match_with_meta(
+                        frame, query, case_sensitive=case_sensitive, occurrence=occ, near=near_spec, fallback_anchors=ax_anchors,
+                    )
+                    if hit is not None:
+                        hit["source"] = f"ocr({hit['match_type']})"
+                        return hit, None
+                    return None, miss or last_miss
+                vx, vy, vw, vh = self._virtual_bounds()
+                if (
+                    active_win is not None
+                    and int(active_win.get("w", 0)) >= 120
+                    and int(active_win.get("h", 0)) >= 100
+                ):
+                    aw_rect = (
+                        int(active_win["x"]), int(active_win["y"]),
+                        int(active_win["w"]), int(active_win["h"]),
+                    )
+                    if aw_rect[2] < vw * 0.92 or aw_rect[3] < vh * 0.92:
+                        frame = self._capture_screen(scope="area", area=aw_rect, include_cursor=False)
+                        hit, miss = self._find_ocr_match_with_meta(
+                            frame, query, case_sensitive=case_sensitive, occurrence=occ, near=near_spec, fallback_anchors=ax_anchors,
+                        )
+                        if hit is not None:
+                            hit["source"] = f"ocr-win({hit['match_type']})"
+                            return hit, None
+                        if miss is not None:
+                            last_miss = miss
+                frame = self._capture_screen(scope="screen", include_cursor=False)
+                hit, miss = self._find_ocr_match_with_meta(
+                    frame, query, case_sensitive=case_sensitive, occurrence=occ, near=near_spec, fallback_anchors=ax_anchors,
+                )
+                if hit is not None:
+                    hit["source"] = f"ocr({hit['match_type']})"
+                    return hit, None
+                if miss is not None:
+                    last_miss = miss
+            except ValueError:
+                raise
+            except Exception:
+                return None, last_miss
+        return None, last_miss
 
     def _match_a11y_text(
         self,
@@ -1669,6 +1996,8 @@ class DesktopEngine:
         required: bool = True,
         background: bool = False,
     ) -> tuple[int, int] | None:
+        if prefix == "":
+            self._last_match_meta = None
         ref_k = f"{prefix}ref"
         text_k = f"{prefix}text_target" if prefix == "" and step.get("text_target") is not None else f"{prefix}text"
         x_k, y_k = f"{prefix}x", f"{prefix}y"
@@ -1702,25 +2031,54 @@ class DesktopEngine:
         allow_ocr = _opt_bool(step.get("ocr"), True)
         ox = _opt_int(step.get("offset_x"), 0) if prefix == "" else 0
         oy = _opt_int(step.get("offset_y"), 0) if prefix == "" else 0
+        occ = validate_occurrence(step.get("occurrence")) if prefix == "" else None
+        near_spec = normalize_near_spec(step.get("near")) if prefix == "" else None
+        case_sensitive = _opt_bool(step.get("case_sensitive"), False) if prefix == "" else False
         step_op = str(step.get("op") or step.get("action") or "").lower()
 
         if step.get(text_k) and step_op not in ("type", "click_and_type"):
             q = str(step[text_k]).strip()
             if q:
-                found = self._find_text_point(q, active_win, area=step_area, allow_ocr=allow_ocr, background=background)
-                if found is None:
+                hit, miss = self._find_text_match(
+                    q,
+                    active_win,
+                    area=step_area,
+                    allow_ocr=allow_ocr,
+                    background=background,
+                    case_sensitive=case_sensitive,
+                    occurrence=occ,
+                    near=near_spec,
+                )
+                if hit is None:
+                    if miss and (occ is not None or near_spec is not None) and miss.get("reason"):
+                        raise ValueError(miss["reason"])
                     raise ValueError(f"No AX or OCR element matched text {q!r}. Use desktop_observe or coordinates.")
-                px, py = found[0] + ox, found[1] + oy
+                if prefix == "" and (occ is not None or near_spec is not None):
+                    self._last_match_meta = self._extract_match_meta(hit)
+                px, py = int(hit["center"][0]) + ox, int(hit["center"][1]) + oy
                 return (px, py) if background else self._clamp_screen(px, py)
         if prefix == "":
             raw_target = step.get("text_target") if step.get("text_target") is not None else step.get("target")
             if raw_target is not None:
                 q = str(raw_target).strip()
                 if q:
-                    found = self._find_text_point(q, active_win, area=step_area, allow_ocr=allow_ocr, background=background)
-                    if found is None:
+                    hit, miss = self._find_text_match(
+                        q,
+                        active_win,
+                        area=step_area,
+                        allow_ocr=allow_ocr,
+                        background=background,
+                        case_sensitive=case_sensitive,
+                        occurrence=occ,
+                        near=near_spec,
+                    )
+                    if hit is None:
+                        if miss and (occ is not None or near_spec is not None) and miss.get("reason"):
+                            raise ValueError(miss["reason"])
                         raise ValueError(f"No AX or OCR element matched text_target {q!r}.")
-                    px, py = found[0] + ox, found[1] + oy
+                    if occ is not None or near_spec is not None:
+                        self._last_match_meta = self._extract_match_meta(hit)
+                    px, py = int(hit["center"][0]) + ox, int(hit["center"][1]) + oy
                     return (px, py) if background else self._clamp_screen(px, py)
 
         if required:
@@ -2269,6 +2627,8 @@ class DesktopEngine:
         return [{"type": "text", "text": " | ".join(header_parts)}, img_block]
 
     def tool_observe(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        obs_occ = validate_occurrence(args.get("occurrence"))
+        obs_near = normalize_near_spec(args.get("near"))
         if _opt_bool(args.get("background"), False):
             ss_args: dict[str, Any] = {
                 "background": True,
@@ -2400,12 +2760,21 @@ class DesktopEngine:
             lines.append(roi_line)
 
         ocr_word_count = 0
+        spatial_match_reported = False
         if want_ocr and frame is not None:
             t_ocr = time.perf_counter()
-            words = self.ocr.scan_frame(frame)
+            raw_words = self.ocr.scan_frame(frame)
+            words = raw_words
+            if find_q and (obs_occ is not None or obs_near is not None):
+                s_hit, s_miss = select_ocr_match(raw_words, str(find_q), occurrence=obs_occ, near=obs_near)
+                if s_hit is not None:
+                    lines.append("MATCH: " + json.dumps({"found": True, **s_hit}, separators=(",", ":")))
+                else:
+                    lines.append("MATCH: " + json.dumps({"found": False, **(s_miss or {})}, separators=(",", ":")))
+                spatial_match_reported = True
             if find_q:
                 fq = str(find_q).lower()
-                words = [w for w in words if fq in w["text"].lower()]
+                words = [w for w in raw_words if fq in w["text"].lower()]
             ocr_word_count = len(words)
             ocr_ms = (time.perf_counter() - t_ocr) * 1000.0
             lines.append(f"OCR_TEXT ({ocr_word_count} words, {ocr_ms:.1f}ms):")
@@ -2438,6 +2807,17 @@ class DesktopEngine:
                 else:
                     # Pure icon/canvas screen (<5 OCR words): fall back to grid screenshot automatically
                     want_ss = True
+
+        if find_q and (obs_occ is not None or obs_near is not None) and not spatial_match_reported:
+            ax_cands = self._find_all_a11y_matches(str(find_q), area=area)
+            ax_anchors = self._find_all_a11y_matches(obs_near["text"], area=area) if obs_near is not None else None
+            s_hit, s_miss = select_spatial_match(
+                ax_cands, str(find_q), occurrence=obs_occ, near=obs_near, anchor_candidates=ax_anchors,
+            )
+            if s_hit is not None:
+                lines.append("MATCH: " + json.dumps({"found": True, **s_hit}, separators=(",", ":")))
+            else:
+                lines.append("MATCH: " + json.dumps({"found": False, **(s_miss or {})}, separators=(",", ":")))
 
         if want_ss and frame is not None:
             diff_px = self.capture.diff_from_last(frame, ignore_rects=self._overlay_ignore_rects())
@@ -2515,6 +2895,8 @@ class DesktopEngine:
         poll_s: float = 0.020,
         allow_ocr: bool = True,
         case_sensitive: bool = False,
+        occurrence: int | None = None,
+        near: str | dict[str, Any] | None = None,
         retry_prev_ok: bool = False,
         independent_cursor: bool = True,
         _depth: int = 0,
@@ -2523,6 +2905,12 @@ class DesktopEngine:
 
         Returns ((x, y, source, matched_text, matched_index) | None, last_cur_frame).
         """
+        occ = validate_occurrence(occurrence)
+        near_spec = normalize_near_spec(near)
+        use_spatial = (occ is not None) or (near_spec is not None)
+        self._last_match_meta = None
+        self._last_match_miss: dict[str, Any] | None = None
+
         t_start = time.monotonic()
         deadline = t_start + timeout_ms / 1000.0
         pre_frame = self._pre_step_frame
@@ -2535,13 +2923,29 @@ class DesktopEngine:
 
         while True:
             # Fast path 1: AX cache/tree (instant on native apps)
+            ax_anchors: list[dict[str, Any]] = []
+            if use_spatial and near_spec is not None:
+                ax_anchors = self._find_all_a11y_matches(near_spec["text"], case_sensitive=case_sensitive, area=area)
             for idx, q in enumerate(queries):
-                ax_hit = self._find_text_point(
-                    q, active_win, area=area, allow_ocr=False, case_sensitive=case_sensitive,
-                )
-                if ax_hit is not None:
-                    found = (ax_hit[0], ax_hit[1], ax_hit[2], q, idx)
-                    break
+                if use_spatial:
+                    ax_cands = self._find_all_a11y_matches(q, case_sensitive=case_sensitive, area=area)
+                    if ax_cands or ax_anchors:
+                        ax_hit, ax_miss = select_spatial_match(
+                            ax_cands, q, occurrence=occ, near=near_spec, anchor_candidates=ax_anchors,
+                        )
+                        if ax_hit is not None:
+                            self._last_match_meta = self._extract_match_meta(ax_hit)
+                            found = (int(ax_hit["center"][0]), int(ax_hit["center"][1]), ax_hit.get("source", "ax-cache"), q, idx)
+                            break
+                        if ax_miss is not None:
+                            self._last_match_miss = ax_miss
+                else:
+                    ax_hit_pt = self._find_text_point(
+                        q, active_win, area=area, allow_ocr=False, case_sensitive=case_sensitive,
+                    )
+                    if ax_hit_pt is not None:
+                        found = (ax_hit_pt[0], ax_hit_pt[1], ax_hit_pt[2], q, idx)
+                        break
             if found is not None:
                 break
 
@@ -2554,6 +2958,7 @@ class DesktopEngine:
                     pre_frame is not None
                     and area is None
                     and not is_mock
+                    and not use_spatial
                     and cur_frame.width == pre_frame.width
                     and cur_frame.height == pre_frame.height
                 )
@@ -2575,11 +2980,17 @@ class DesktopEngine:
                             if crop_changed:
                                 last_crop_frame = cur_frame
                                 crop = self._crop_frame_logical(cur_frame, bbox, pad=36)
-                                matched = self._find_any_ocr_hit(crop, queries, case_sensitive=case_sensitive)
+                                matched, miss = self._find_any_ocr_match_with_meta(
+                                    crop, queries, case_sensitive=case_sensitive, occurrence=occ, near=near_spec, fallback_anchors=ax_anchors,
+                                )
                                 if matched is not None:
                                     m_idx, m_q, hit = matched
+                                    if use_spatial:
+                                        self._last_match_meta = self._extract_match_meta(hit)
                                     found = (int(hit["center"][0]), int(hit["center"][1]), f"ocr-popup({hit['match_type']})", m_q, m_idx)
                                     break
+                                if miss is not None:
+                                    self._last_match_miss = miss
                     elif elapsed < paint_wait_s:
                         # Screen hasn't painted the post-click transition yet; skip OCR completely
                         waiting_for_paint = True
@@ -2612,11 +3023,17 @@ class DesktopEngine:
                         need_scan = df["changed_pct"] >= 0.10
                     if need_scan:
                         last_full_frame = cur_frame
-                        matched = self._find_any_ocr_hit(cur_frame, queries, case_sensitive=case_sensitive)
+                        matched, miss = self._find_any_ocr_match_with_meta(
+                            cur_frame, queries, case_sensitive=case_sensitive, occurrence=occ, near=near_spec, fallback_anchors=ax_anchors,
+                        )
                         if matched is not None:
                             m_idx, m_q, hit = matched
+                            if use_spatial:
+                                self._last_match_meta = self._extract_match_meta(hit)
                             found = (int(hit["center"][0]), int(hit["center"][1]), f"ocr({hit['match_type']})", m_q, m_idx)
                             break
+                        if miss is not None:
+                            self._last_match_miss = miss
 
             if time.monotonic() >= deadline:
                 break
@@ -2628,11 +3045,17 @@ class DesktopEngine:
             was_smaller = last_cur_frame is None or (last_cur_frame.logical_width < vw * 0.95 or last_cur_frame.logical_height < vh * 0.95)
             if was_smaller:
                 full_f = self._capture_screen(scope="screen", include_cursor=False)
-                matched = self._find_any_ocr_hit(full_f, queries, case_sensitive=case_sensitive)
+                matched, miss = self._find_any_ocr_match_with_meta(
+                    full_f, queries, case_sensitive=case_sensitive, occurrence=occ, near=near_spec,
+                )
                 if matched is not None:
                     m_idx, m_q, hit = matched
+                    if use_spatial:
+                        self._last_match_meta = self._extract_match_meta(hit)
                     found = (int(hit["center"][0]), int(hit["center"][1]), f"ocr-screen({hit['match_type']})", m_q, m_idx)
                     last_cur_frame = full_f
+                elif miss is not None:
+                    self._last_match_miss = miss
 
         return found, last_cur_frame
 
@@ -2646,6 +3069,8 @@ class DesktopEngine:
         poll_s: float = 0.020,
         allow_ocr: bool = True,
         case_sensitive: bool = False,
+        occurrence: int | None = None,
+        near: str | dict[str, Any] | None = None,
         retry_prev_ok: bool = False,
         independent_cursor: bool = True,
         _depth: int = 0,
@@ -2659,6 +3084,8 @@ class DesktopEngine:
             poll_s=poll_s,
             allow_ocr=allow_ocr,
             case_sensitive=case_sensitive,
+            occurrence=occurrence,
+            near=near,
             retry_prev_ok=retry_prev_ok,
             independent_cursor=independent_cursor,
             _depth=_depth,
@@ -2677,11 +3104,41 @@ class DesktopEngine:
         poll_s: float = 0.018,
         allow_ocr: bool = True,
         case_sensitive: bool = False,
+        occurrence: int | None = None,
+        near: str | dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Bbox-locked pixel-diff waiter for wait(gone=...) and assert_text(present=False)."""
+        occ = validate_occurrence(occurrence)
+        near_spec = normalize_near_spec(near)
+        use_spatial = (occ is not None) or (near_spec is not None)
         t_start = time.monotonic()
         deadline = t_start + timeout_ms / 1000.0
         step_sleep = max(0.005, min(0.5, float(poll_s)))
+
+        if use_spatial:
+            while True:
+                hit, _ = self._find_text_match(
+                    query,
+                    active_win,
+                    area=area,
+                    allow_ocr=allow_ocr,
+                    background=False,
+                    case_sensitive=case_sensitive,
+                    occurrence=occ,
+                    near=near_spec,
+                )
+                if hit is None:
+                    self._pre_step_frame = None
+                    return {"gone": True, "text": query, "waited_ms": round((time.monotonic() - t_start) * 1000.0, 1)}
+                if time.monotonic() >= deadline:
+                    return {
+                        "gone": False,
+                        "text": query,
+                        "pos": [int(hit["center"][0]), int(hit["center"][1])],
+                        "source": str(hit.get("source", "ocr")),
+                        **self._extract_match_meta(hit),
+                    }
+                time.sleep(step_sleep)
 
         # Native AX fast path: if AX currently sees it, wait until AX no longer sees it
         ax_pt = self._find_text_point(query, active_win, area=area, allow_ocr=False, case_sensitive=case_sensitive)
@@ -3197,11 +3654,12 @@ class DesktopEngine:
         extra_images: list[dict[str, Any]] = []
         if op == "click":
             pt = self.resolve_point(step, required=True, background=True)
+            match_meta = dict(self._last_match_meta or {})
             assert pt is not None
             button = _opt_str(step.get("button"), "left")
             count = 2 if _opt_bool(step.get("double"), False) else _opt_int(step.get("count"), 1)
             pos = self.background.click(pt[0], pt[1], button=button, count=count)
-            return {"pos": list(pos), "button": button, "count": count}, extra_images
+            return {"pos": list(pos), "button": button, "count": count, **match_meta}, extra_images
         if op == "click_and_type":
             t_step = dict(step)
             t_step["op"] = "type"
@@ -3217,24 +3675,37 @@ class DesktopEngine:
             timeout_ms = max(50, min(15000, _opt_int(step.get("timeout_ms"), 2500)))
             poll_s = max(0.02, min(0.5, _opt_float(step.get("poll_ms"), 50.0) / 1000.0))
             area = self._parse_area(step.get("area"), required=False)
+            case_sensitive = _opt_bool(step.get("case_sensitive"), False)
+            occ = validate_occurrence(step.get("occurrence"))
+            near_spec = normalize_near_spec(step.get("near"))
             ox = _opt_int(step.get("offset_x"), 0)
             oy = _opt_int(step.get("offset_y"), 0)
             t_start = time.monotonic()
             deadline = t_start + timeout_ms / 1000.0
-            found: tuple[int, int, str] | None = None
+            hit: dict[str, Any] | None = None
+            last_miss: dict[str, Any] | None = None
             while True:
-                found = self._find_text_point(q, area=area, allow_ocr=True, background=True)
-                if found is not None or time.monotonic() >= deadline:
+                hit, miss = self._find_text_match(
+                    q, area=area, allow_ocr=True, background=True,
+                    case_sensitive=case_sensitive, occurrence=occ, near=near_spec,
+                )
+                if miss is not None:
+                    last_miss = miss
+                if hit is not None or time.monotonic() >= deadline:
                     break
                 time.sleep(poll_s)
-            if found is None:
-                raise TimeoutError(f"wait_and_click timed out after {timeout_ms}ms waiting for {q!r}")
-            px, py, src = found[0] + ox, found[1] + oy, found[2]
+            if hit is None:
+                detail = f" ({last_miss['reason']})" if (last_miss and (occ is not None or near_spec is not None) and last_miss.get("reason")) else ""
+                raise TimeoutError(f"wait_and_click timed out after {timeout_ms}ms waiting for {q!r}{detail}")
+            px, py = int(hit["center"][0]) + ox, int(hit["center"][1]) + oy
+            src = str(hit.get("source", "ocr"))
+            match_meta = self._extract_match_meta(hit) if (occ is not None or near_spec is not None) else {}
             button = _opt_str(step.get("button"), "left")
             count = 2 if _opt_bool(step.get("double"), False) else _opt_int(step.get("count"), 1)
             self.background.click(px, py, button=button, count=count)
             out: dict[str, Any] = {
                 "pos": [px, py], "source": src, "waited_ms": round((time.monotonic() - t_start) * 1000.0, 1),
+                **match_meta,
             }
             type_val = step.get("type_text") if step.get("type_text") is not None else step.get("value")
             if type_val is not None:
@@ -3258,26 +3729,35 @@ class DesktopEngine:
             poll_s = max(0.01, min(0.5, _opt_float(step.get("poll_ms"), 20.0) / 1000.0))
             area = self._parse_area(step.get("area"), required=False)
             case_sensitive = _opt_bool(step.get("case_sensitive"), False)
+            occ = validate_occurrence(step.get("occurrence"))
+            near_spec = normalize_near_spec(step.get("near"))
             do_click = _opt_bool(step.get("click"), False)
             ox = _opt_int(step.get("offset_x"), 0)
             oy = _opt_int(step.get("offset_y"), 0)
             t_start = time.monotonic()
             deadline = t_start + timeout_ms / 1000.0
             matched: tuple[int, str, dict[str, Any]] | None = None
+            last_miss = None
             while True:
                 if self.ocr.available:
                     frame = self._capture_background(area=area)
-                    matched = self._find_any_ocr_hit(frame, queries, case_sensitive=case_sensitive)
+                    matched, miss = self._find_any_ocr_match_with_meta(
+                        frame, queries, case_sensitive=case_sensitive, occurrence=occ, near=near_spec,
+                    )
+                    if miss is not None:
+                        last_miss = miss
                     if matched is not None:
                         break
                 if time.monotonic() >= deadline:
                     break
                 time.sleep(poll_s)
             if matched is None:
-                raise TimeoutError(f"wait_any timed out after {timeout_ms}ms waiting for any of {queries!r}")
+                detail = f" ({last_miss['reason']})" if (last_miss and (occ is not None or near_spec is not None) and last_miss.get("reason")) else ""
+                raise TimeoutError(f"wait_any timed out after {timeout_ms}ms waiting for any of {queries!r}{detail}")
             m_idx, m_text, hit = matched
             px = int(hit["center"][0]) + ox
             py = int(hit["center"][1]) + oy
+            match_meta = self._extract_match_meta(hit) if (occ is not None or near_spec is not None) else {}
             out = {
                 "found": True,
                 "matched_text": m_text,
@@ -3286,6 +3766,7 @@ class DesktopEngine:
                 "source": f"ocr({hit['match_type']})",
                 "waited_ms": round((time.monotonic() - t_start) * 1000.0, 1),
                 "clicked": False,
+                **match_meta,
             }
             if do_click:
                 button = _opt_str(step.get("button"), "left")
@@ -3302,25 +3783,34 @@ class DesktopEngine:
             poll_s = max(0.01, min(0.5, _opt_float(step.get("poll_ms"), 20.0) / 1000.0))
             area = self._parse_area(step.get("area"), required=False)
             case_sensitive = _opt_bool(step.get("case_sensitive"), False)
+            occ = validate_occurrence(step.get("occurrence"))
+            near_spec = normalize_near_spec(step.get("near"))
             allow_ocr = _opt_bool(step.get("ocr"), True)
             t_start = time.monotonic()
             deadline = t_start + timeout_ms / 1000.0
             if expect_present:
                 hit = None
+                last_miss = None
                 while True:
                     if allow_ocr and self.ocr.available:
                         frame = self._capture_background(area=area)
-                        hit = self._find_ocr_hit(frame, q, case_sensitive=case_sensitive)
+                        hit, miss = self._find_ocr_match_with_meta(
+                            frame, q, case_sensitive=case_sensitive, occurrence=occ, near=near_spec,
+                        )
+                        if miss is not None:
+                            last_miss = miss
                         if hit is not None:
                             break
                     if time.monotonic() >= deadline:
                         break
                     time.sleep(poll_s)
                 if hit is None:
+                    detail = f"; {last_miss['reason']}" if (last_miss and (occ is not None or near_spec is not None) and last_miss.get("reason")) else ""
                     raise AssertionError(
-                        f"assert_text failed: expected {q!r} to be present "
+                        f"assert_text failed: expected {q!r} to be present{detail} "
                         f"(timeout_ms={timeout_ms}, area={list(area) if area else None}, case_sensitive={case_sensitive})"
                     )
+                match_meta = self._extract_match_meta(hit) if (occ is not None or near_spec is not None) else {}
                 return {
                     "text": q,
                     "expected_present": True,
@@ -3328,6 +3818,7 @@ class DesktopEngine:
                     "pos": [int(hit["center"][0]), int(hit["center"][1])],
                     "source": f"ocr({hit['match_type']})",
                     "waited_ms": round((time.monotonic() - t_start) * 1000.0, 1),
+                    **match_meta,
                 }, extra_images
             last_hit = None
             while True:
@@ -3335,7 +3826,9 @@ class DesktopEngine:
                     last_hit = None
                     break
                 frame = self._capture_background(area=area)
-                last_hit = self._find_ocr_hit(frame, q, case_sensitive=case_sensitive)
+                last_hit, _ = self._find_ocr_match_with_meta(
+                    frame, q, case_sensitive=case_sensitive, occurrence=occ, near=near_spec,
+                )
                 if last_hit is None:
                     break
                 if time.monotonic() >= deadline:
@@ -3355,9 +3848,10 @@ class DesktopEngine:
             }, extra_images
         if op in ("move", "hover"):
             pt = self.resolve_point(step, required=True, background=True)
+            match_meta = dict(self._last_match_meta or {})
             assert pt is not None
             pos = self.background.move(pt[0], pt[1])
-            return {"pos": list(pos)}, extra_images
+            return {"pos": list(pos), **match_meta}, extra_images
         if op == "drag":
             p1 = self.resolve_point(step, prefix="from_", required=True, background=True)
             p2 = self.resolve_point(step, prefix="to_", required=True, background=True)
@@ -3378,6 +3872,7 @@ class DesktopEngine:
             return {"direction": direction, "clicks": clicks}, extra_images
         if op == "type":
             pt = self.resolve_point(step, required=False, background=True)
+            match_meta = dict(self._last_match_meta or {})
             if pt is not None:
                 self.background.click(pt[0], pt[1])
                 time.sleep(0.03)
@@ -3391,7 +3886,7 @@ class DesktopEngine:
             submit_flag = _opt_bool(step.get("submit"), False)
             if submit_flag:
                 self.background.hotkey("enter")
-            return {"chars": len(text), "submitted": submit_flag}, extra_images
+            return {"chars": len(text), "submitted": submit_flag, **match_meta}, extra_images
         if op in ("key", "hotkey", "press"):
             keys = step.get("keys") if step.get("keys") is not None else step.get("key")
             if not keys:
@@ -3475,6 +3970,9 @@ class DesktopEngine:
                 }, extra_images
             if step.get("gone"):
                 q = str(step["gone"])
+                occ = validate_occurrence(step.get("occurrence"))
+                near_spec = normalize_near_spec(step.get("near"))
+                case_sensitive = _opt_bool(step.get("case_sensitive"), False)
                 t_start = time.monotonic()
                 deadline = t_start + timeout_ms / 1000.0
                 allow_ocr = _opt_bool(step.get("ocr"), True)
@@ -3482,7 +3980,10 @@ class DesktopEngine:
                     return {"gone": True, "text": q, "waited_ms": round((time.monotonic() - t_start) * 1000.0, 1)}, extra_images
                 while True:
                     frame = self._capture_background(area=area)
-                    if self.ocr.find_text(frame, q) is None:
+                    hit, _ = self._find_ocr_match_with_meta(
+                        frame, q, case_sensitive=case_sensitive, occurrence=occ, near=near_spec,
+                    )
+                    if hit is None:
                         return {
                             "gone": True,
                             "text": q,
@@ -3494,6 +3995,9 @@ class DesktopEngine:
                 return {"gone": False, "text": q}, extra_images
             if step.get("text"):
                 q = str(step["text"])
+                occ = validate_occurrence(step.get("occurrence"))
+                near_spec = normalize_near_spec(step.get("near"))
+                case_sensitive = _opt_bool(step.get("case_sensitive"), False)
                 t_start = time.monotonic()
                 deadline = t_start + timeout_ms / 1000.0
                 allow_ocr = _opt_bool(step.get("ocr"), True)
@@ -3501,13 +4005,17 @@ class DesktopEngine:
                     return {"found": False, "text": q}, extra_images
                 while True:
                     frame = self._capture_background(area=area)
-                    hit = self.ocr.find_text(frame, q)
+                    hit, _ = self._find_ocr_match_with_meta(
+                        frame, q, case_sensitive=case_sensitive, occurrence=occ, near=near_spec,
+                    )
                     if hit is not None:
+                        match_meta = self._extract_match_meta(hit) if (occ is not None or near_spec is not None) else {}
                         return {
                             "found": True,
                             "pos": [int(hit["center"][0]), int(hit["center"][1])],
                             "source": f"ocr({hit['match_type']})",
                             "waited_ms": round((time.monotonic() - t_start) * 1000.0, 1),
+                            **match_meta,
                         }, extra_images
                     if time.monotonic() >= deadline:
                         break
@@ -3554,6 +4062,9 @@ class DesktopEngine:
             poll_s = max(0.018, min(0.5, _opt_float(step.get("poll_ms"), 20.0) / 1000.0))
             area = self._parse_area(step.get("area"), required=False)
             allow_ocr = _opt_bool(step.get("ocr"), True)
+            case_sensitive = _opt_bool(step.get("case_sensitive"), False)
+            occ = validate_occurrence(step.get("occurrence"))
+            near_spec = normalize_near_spec(step.get("near"))
             ox = _opt_int(step.get("offset_x"), 0)
             oy = _opt_int(step.get("offset_y"), 0)
             t_start = time.monotonic()
@@ -3564,13 +4075,19 @@ class DesktopEngine:
                 timeout_ms=timeout_ms,
                 poll_s=poll_s,
                 allow_ocr=allow_ocr,
+                case_sensitive=case_sensitive,
+                occurrence=occ,
+                near=near_spec,
                 retry_prev_ok=_opt_bool(step.get("retry_prev"), True),
                 independent_cursor=independent_cursor,
                 _depth=_depth,
             )
             if found is None:
-                raise TimeoutError(f"wait_and_click timed out after {timeout_ms}ms waiting for {q!r}")
+                miss_info = getattr(self, "_last_match_miss", None)
+                detail = f" ({miss_info['reason']})" if (miss_info and (occ is not None or near_spec is not None) and miss_info.get("reason")) else ""
+                raise TimeoutError(f"wait_and_click timed out after {timeout_ms}ms waiting for {q!r}{detail}")
 
+            match_meta = dict(self._last_match_meta or {}) if (occ is not None or near_spec is not None) else {}
             # Store frame right before clicking so the NEXT chained wait_and_click / wait(text=...) diffs against this state!
             self._pre_step_frame = last_cur_frame
             self._last_wait_frame = None
@@ -3578,7 +4095,7 @@ class DesktopEngine:
             src = found[2]
             click_step = {
                 k: v for k, v in step.items()
-                if k not in ("text", "target", "text_target", "type_text", "value", "clear", "submit", "offset_x", "offset_y")
+                if k not in ("text", "target", "text_target", "type_text", "value", "clear", "submit", "offset_x", "offset_y", "occurrence", "near", "case_sensitive")
             }
             click_step.update({"op": "click", "x": px, "y": py})
             click_res, c_imgs, active_win = self._exec_step(
@@ -3589,6 +4106,7 @@ class DesktopEngine:
                 **click_res,
                 "source": src,
                 "waited_ms": round((time.monotonic() - t_start) * 1000.0, 1),
+                **match_meta,
             }
             type_val = step.get("type_text") if step.get("type_text") is not None else step.get("value")
             if type_val is not None:
@@ -3623,6 +4141,8 @@ class DesktopEngine:
             area = self._parse_area(step.get("area"), required=False)
             allow_ocr = _opt_bool(step.get("ocr"), True)
             case_sensitive = _opt_bool(step.get("case_sensitive"), False)
+            occ = validate_occurrence(step.get("occurrence"))
+            near_spec = normalize_near_spec(step.get("near"))
             do_click = _opt_bool(step.get("click"), False)
             ox = _opt_int(step.get("offset_x"), 0)
             oy = _opt_int(step.get("offset_y"), 0)
@@ -3635,12 +4155,17 @@ class DesktopEngine:
                 poll_s=poll_s,
                 allow_ocr=allow_ocr,
                 case_sensitive=case_sensitive,
+                occurrence=occ,
+                near=near_spec,
                 retry_prev_ok=_opt_bool(step.get("retry_prev"), False),
                 independent_cursor=independent_cursor,
                 _depth=_depth,
             )
             if found_any is None:
-                raise TimeoutError(f"wait_any timed out after {timeout_ms}ms waiting for any of {queries!r}")
+                miss_info = getattr(self, "_last_match_miss", None)
+                detail = f" ({miss_info['reason']})" if (miss_info and (occ is not None or near_spec is not None) and miss_info.get("reason")) else ""
+                raise TimeoutError(f"wait_any timed out after {timeout_ms}ms waiting for any of {queries!r}{detail}")
+            match_meta = dict(self._last_match_meta or {}) if (occ is not None or near_spec is not None) else {}
             fx, fy, src, m_text, m_idx = found_any
             self._pre_step_frame = last_cur_frame
             self._last_wait_frame = last_cur_frame if area is None else None
@@ -3653,11 +4178,12 @@ class DesktopEngine:
                 "source": src,
                 "waited_ms": round((time.monotonic() - t_start) * 1000.0, 1),
                 "clicked": False,
+                **match_meta,
             }
             if do_click:
                 click_step = {
                     k: v for k, v in step.items()
-                    if k not in ("texts", "click", "offset_x", "offset_y", "timeout_ms", "poll_ms", "area", "case_sensitive", "ocr", "retry_prev")
+                    if k not in ("texts", "click", "offset_x", "offset_y", "timeout_ms", "poll_ms", "area", "case_sensitive", "ocr", "retry_prev", "occurrence", "near")
                 }
                 click_step.update({"op": "click", "x": px, "y": py})
                 click_res, c_imgs, active_win = self._exec_step(
@@ -3677,6 +4203,8 @@ class DesktopEngine:
             area = self._parse_area(step.get("area"), required=False)
             allow_ocr = _opt_bool(step.get("ocr"), True)
             case_sensitive = _opt_bool(step.get("case_sensitive"), False)
+            occ = validate_occurrence(step.get("occurrence"))
+            near_spec = normalize_near_spec(step.get("near"))
             t_start = time.monotonic()
             if expect_present:
                 found_a, last_cur_frame = self._wait_for_text_fast(
@@ -3687,15 +4215,20 @@ class DesktopEngine:
                     poll_s=poll_s,
                     allow_ocr=allow_ocr,
                     case_sensitive=case_sensitive,
+                    occurrence=occ,
+                    near=near_spec,
                     retry_prev_ok=False,
                     independent_cursor=independent_cursor,
                     _depth=_depth,
                 )
                 if found_a is None:
+                    miss_info = getattr(self, "_last_match_miss", None)
+                    detail = f"; {miss_info['reason']}" if (miss_info and (occ is not None or near_spec is not None) and miss_info.get("reason")) else ""
                     raise AssertionError(
-                        f"assert_text failed: expected {q!r} to be present "
+                        f"assert_text failed: expected {q!r} to be present{detail} "
                         f"(timeout_ms={timeout_ms}, area={list(area) if area else None}, case_sensitive={case_sensitive})"
                     )
+                match_meta = dict(self._last_match_meta or {}) if (occ is not None or near_spec is not None) else {}
                 self._pre_step_frame = last_cur_frame
                 self._last_wait_frame = last_cur_frame if area is None else None
                 return {
@@ -3705,6 +4238,7 @@ class DesktopEngine:
                     "pos": [found_a[0], found_a[1]],
                     "source": found_a[2],
                     "waited_ms": round((time.monotonic() - t_start) * 1000.0, 1),
+                    **match_meta,
                 }, extra_images, active_win
             self._last_wait_frame = None
             res_gone = self._wait_until_text_gone_fast(
@@ -3715,6 +4249,8 @@ class DesktopEngine:
                 poll_s=poll_s,
                 allow_ocr=allow_ocr,
                 case_sensitive=case_sensitive,
+                occurrence=occ,
+                near=near_spec,
             )
             if not res_gone.get("gone"):
                 pos_hint = f" at {res_gone['pos']}" if res_gone.get("pos") else ""
@@ -3827,6 +4363,7 @@ class DesktopEngine:
 
         if op == "click":
             pt = self.resolve_point(step, active_win=active_win, required=False)
+            match_meta = dict(self._last_match_meta or {})
             button = _opt_str(step.get("button"), "left")
             count = 2 if _opt_bool(step.get("double"), False) else _opt_int(step.get("count"), 1)
             mods = step.get("modifiers")
@@ -3867,13 +4404,14 @@ class DesktopEngine:
                         self._restore_user_cursor(saved_user_pos[0], saved_user_pos[1])
                     except Exception:
                         pass
-            return {"pos": list(pos) if pos else None, "button": button, "count": count}, extra_images, active_win
+            return {"pos": list(pos) if pos else None, "button": button, "count": count, **match_meta}, extra_images, active_win
 
         if op in ("move", "hover"):
             pt = self.resolve_point(step, active_win=active_win, required=True)
+            match_meta = dict(self._last_match_meta or {})
             assert pt is not None
             self._glide_ai_cursor(pt[0], pt[1], label="Hover", smooth=smooth, duration_ms=step.get("duration_ms"), move_os_cursor=True)
-            return {"pos": [pt[0], pt[1]]}, extra_images, active_win
+            return {"pos": [pt[0], pt[1]], **match_meta}, extra_images, active_win
 
         if op == "drag":
             p1 = self.resolve_point(step, active_win=active_win, prefix="from_", required=True)
@@ -3923,6 +4461,7 @@ class DesktopEngine:
         if op == "type":
             text = _opt_str(step.get("text"), "")
             pt = self.resolve_point(step, active_win=active_win, required=False)
+            match_meta = dict(self._last_match_meta or {})
             saved_user_pos: tuple[int, int] | None = None
             if pt is not None:
                 self._glide_ai_cursor(pt[0], pt[1], label="Type", smooth=smooth, move_os_cursor=False)
@@ -3972,7 +4511,7 @@ class DesktopEngine:
                         self._restore_user_cursor(saved_user_pos[0], saved_user_pos[1])
                     except Exception:
                         pass
-            return {"chars": len(text), "method": method, "submitted": submit_flag}, extra_images, active_win
+            return {"chars": len(text), "method": method, "submitted": submit_flag, **match_meta}, extra_images, active_win
 
         if op in ("key", "hotkey", "press"):
             self._cancel_clip_restore()
@@ -4071,6 +4610,9 @@ class DesktopEngine:
             if step.get("gone"):
                 q = str(step["gone"])
                 area = self._parse_area(step.get("area"), required=False)
+                occ = validate_occurrence(step.get("occurrence"))
+                near_spec = normalize_near_spec(step.get("near"))
+                case_sensitive = _opt_bool(step.get("case_sensitive"), False)
                 self._last_wait_frame = None
                 res_gone = self._wait_until_text_gone_fast(
                     q,
@@ -4078,11 +4620,17 @@ class DesktopEngine:
                     area=area,
                     timeout_ms=timeout_ms,
                     allow_ocr=_opt_bool(step.get("ocr"), True),
+                    case_sensitive=case_sensitive,
+                    occurrence=occ,
+                    near=near_spec,
                 )
                 return res_gone, extra_images, active_win
             if step.get("text"):
                 q = str(step["text"])
                 area = self._parse_area(step.get("area"), required=False)
+                occ = validate_occurrence(step.get("occurrence"))
+                near_spec = normalize_near_spec(step.get("near"))
+                case_sensitive = _opt_bool(step.get("case_sensitive"), False)
                 t_start = time.monotonic()
                 poll_s = max(0.018, min(0.5, _opt_float(step.get("poll_ms"), 20.0) / 1000.0))
                 found, last_cur_frame = self._wait_for_text_fast(
@@ -4095,15 +4643,20 @@ class DesktopEngine:
                     retry_prev_ok=_opt_bool(step.get("retry_prev"), False),
                     independent_cursor=independent_cursor,
                     _depth=_depth,
+                    case_sensitive=case_sensitive,
+                    occurrence=occ,
+                    near=near_spec,
                 )
                 if found is not None:
                     self._pre_step_frame = last_cur_frame
                     self._last_wait_frame = last_cur_frame if area is None else None
+                    match_meta = dict(self._last_match_meta or {}) if (occ is not None or near_spec is not None) else {}
                     return {
                         "found": True,
                         "pos": [found[0], found[1]],
                         "source": found[2],
                         "waited_ms": round((time.monotonic() - t_start) * 1000.0, 1),
+                        **match_meta,
                     }, extra_images, active_win
                 self._last_wait_frame = None
                 return {"found": False, "text": q}, extra_images, active_win
@@ -4141,6 +4694,26 @@ TOOLS: list[dict[str, Any]] = [
                 "ocr": {"type": "boolean", "default": False, "description": "Run local parallel OCR and return clickable [x,y] text lines."},
                 "ocr_lines": {"type": "boolean", "default": False, "description": "Include structured JSON OCR_LINES with union bboxes and multi-column splits."},
                 "find": {"type": "string", "description": "Filter AX/OCR elements and text by substring."},
+                "occurrence": {
+                    "type": "integer",
+                    "description": "Optional non-zero 1-based match index in reading order (or negative from end) when resolving 'find'.",
+                },
+                "near": {
+                    "oneOf": [
+                        {"type": "string"},
+                        {
+                            "type": "object",
+                            "properties": {
+                                "text": {"type": "string"},
+                                "direction": {"type": "string", "enum": ["any", "right", "left", "below", "above"], "default": "any"},
+                                "max_dist": {"type": "number", "default": 400},
+                                "occurrence": {"type": "integer"},
+                            },
+                            "required": ["text"],
+                        },
+                    ],
+                    "description": "Optional spatial anchor (anchor text string or {text, direction?, max_dist?, occurrence?}) to disambiguate 'find' matches.",
+                },
                 "diff": {"oneOf": [{"type": "string", "enum": ["auto"]}, {"type": "boolean"}], "default": "auto"},
                 "screenshot": {"oneOf": [{"type": "string", "enum": ["auto"]}, {"type": "boolean"}], "default": "auto"},
                 "scope": {"type": "string", "enum": ["screen", "active", "window", "area"], "default": "screen"},
@@ -4178,7 +4751,8 @@ TOOLS: list[dict[str, Any]] = [
                     "description": (
                         "Ordered steps. Ops: click, click_and_type, wait_and_click, wait_any, assert_text, open_url, "
                         "keys, repeat, move/hover, drag, scroll, type, key/hotkey, ax_action, focus, window, launch, "
-                        "wait, screenshot."
+                        "wait, screenshot. Text targets support optional 'occurrence' (non-zero 1-based or negative index) "
+                        "and 'near' (anchor string or {text, direction?: 'any'|'right'|'left'|'below'|'above', max_dist?})."
                     ),
                     "items": {"type": "object"},
                 },
