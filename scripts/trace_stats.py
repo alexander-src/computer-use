@@ -13,11 +13,17 @@ import os
 import re
 import stat
 import sys
+from datetime import datetime, timezone
 from typing import Any, Mapping
+
+from policy import extract_command_basename
 
 _ALWAYS_REDACT_KEYS = frozenset({"value", "type_text", "clipboard", "password", "secret", "token"})
 _TEXT_REDACT_OPS = frozenset({"type", "click_and_type"})
 _REDACTED_MARKER_RE = re.compile(r"^<redacted:\d+ chars>$")
+_AUDIT_REDACTED_MARKER_RE = re.compile(r"^<(?:redacted:)?\d+ chars>$")
+_AUDIT_LONG_TEXT_LIMIT = 40
+_MAX_ROTATED_AUDIT_BACKUPS = 50
 
 
 def compute_percentile(sorted_vals: list[float], p: float) -> float | None:
@@ -751,3 +757,406 @@ def run_diff_traces(
     if fail_on_regression and report["has_regression"]:
         return 2
     return 0
+
+
+def _discover_audit_files(path: str) -> list[str]:
+    """Return rotated backup files (oldest first) followed by the active audit log path."""
+    backups: list[str] = []
+    # Skip sibling discovery if caller explicitly targeted a rotated slice like audit.jsonl.1
+    if not re.search(r"\.\d+$", path):
+        for idx in range(1, _MAX_ROTATED_AUDIT_BACKUPS + 1):
+            cand = f"{path}.{idx}"
+            try:
+                st = os.lstat(cand)
+            except OSError:
+                break
+            if stat.S_ISREG(st.st_mode):
+                backups.append(cand)
+            else:
+                break
+    backups.reverse()
+    backups.append(path)
+    return backups
+
+
+def _parse_audit_ts(raw_ts: Any) -> tuple[float | None, str | None]:
+    """Parse numeric Unix epoch or ISO-8601 timestamp into (epoch_seconds, iso_utc)."""
+    if isinstance(raw_ts, bool) or raw_ts is None:
+        return None, None
+    if isinstance(raw_ts, (int, float)):
+        val = float(raw_ts)
+        if not math.isfinite(val):
+            return None, None
+        try:
+            iso = datetime.fromtimestamp(val, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        except (OverflowError, OSError, ValueError):
+            iso = None
+        return val, iso
+    if isinstance(raw_ts, str):
+        s = raw_ts.strip()
+        if not s:
+            return None, None
+        try:
+            iso_in = s[:-1] + "+00:00" if s.endswith("Z") else s
+            dt = datetime.fromisoformat(iso_in)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            epoch = dt.timestamp()
+            iso = dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+            return epoch, iso
+        except ValueError:
+            return None, None
+    return None, None
+
+
+def _is_audit_redacted_value(val: Any) -> bool:
+    if val is None:
+        return True
+    if isinstance(val, str):
+        return bool(_AUDIT_REDACTED_MARKER_RE.match(val))
+    return False
+
+
+def _audit_walk_args(
+    obj: Any,
+    *,
+    filename: str,
+    lineno: int,
+    tool: str,
+    inherited_op: str,
+    prefix: str,
+    by_op: dict[str, int],
+    apps: set[str],
+    windows: set[str],
+    redaction_stats: dict[str, Any],
+    _depth: int = 0,
+) -> None:
+    """Recursively inspect audit args for ops, apps/windows touched, and unredacted secrets."""
+    if _depth > 16:
+        return
+    if isinstance(obj, dict):
+        raw_op = obj.get("op") if obj.get("op") is not None else obj.get("action")
+        cur_op = str(raw_op).strip().lower() if isinstance(raw_op, str) and raw_op.strip() else inherited_op
+        if isinstance(obj.get("op"), str) and obj["op"].strip():
+            op_key = obj["op"].strip().lower()
+            by_op[op_key] = by_op.get(op_key, 0) + 1
+        elif _depth == 0 and isinstance(obj.get("action"), str) and obj["action"].strip():
+            act = obj["action"].strip().lower()
+            op_key = f"{tool}:{act}" if tool and tool != "desktop_act" else act
+            by_op[op_key] = by_op.get(op_key, 0) + 1
+
+        for ak in ("app", "wait_app"):
+            av = obj.get(ak)
+            if isinstance(av, str) and av.strip():
+                apps.add(av.strip())
+        if "command" in obj and obj["command"] is not None:
+            cmd_base = extract_command_basename(obj["command"])
+            if cmd_base:
+                apps.add(cmd_base)
+        tv = obj.get("title")
+        if isinstance(tv, str) and tv.strip():
+            windows.add(tv.strip())
+        elif obj.get("window_id") is not None and str(obj["window_id"]).strip():
+            windows.add(f"id:{str(obj['window_id']).strip()}")
+
+        for k, v in obj.items():
+            kl = str(k).lower()
+            field_path = f"{prefix}.{k}" if prefix else str(k)
+            is_text_secret = (
+                kl == "text"
+                and isinstance(v, str)
+                and bool(v)
+                and (
+                    cur_op in _TEXT_REDACT_OPS
+                    or (tool == "desktop_clipboard" and cur_op == "set")
+                    or len(v) > _AUDIT_LONG_TEXT_LIMIT
+                )
+            )
+            is_sensitive = (v is not None) and (kl in _ALWAYS_REDACT_KEYS or is_text_secret)
+            if is_sensitive:
+                redaction_stats["checked_fields"] += 1
+                if _is_audit_redacted_value(v):
+                    redaction_stats["redacted_fields"] += 1
+                else:
+                    redaction_stats["unredacted_count"] += 1
+                    redaction_stats["violations"].append({
+                        "file": filename,
+                        "line": lineno,
+                        "tool": tool or "unknown",
+                        "op": cur_op or "unknown",
+                        "field": field_path,
+                    })
+            elif isinstance(v, (dict, list)):
+                _audit_walk_args(
+                    v,
+                    filename=filename,
+                    lineno=lineno,
+                    tool=tool,
+                    inherited_op=cur_op,
+                    prefix=field_path,
+                    by_op=by_op,
+                    apps=apps,
+                    windows=windows,
+                    redaction_stats=redaction_stats,
+                    _depth=_depth + 1,
+                )
+    elif isinstance(obj, list):
+        for i, item in enumerate(obj):
+            if isinstance(item, (dict, list)):
+                _audit_walk_args(
+                    item,
+                    filename=filename,
+                    lineno=lineno,
+                    tool=tool,
+                    inherited_op=inherited_op,
+                    prefix=f"{prefix}[{i}]",
+                    by_op=by_op,
+                    apps=apps,
+                    windows=windows,
+                    redaction_stats=redaction_stats,
+                    _depth=_depth + 1,
+                )
+
+
+def _audit_error_report(path: str, message: str) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "path": path,
+        "files_read": [],
+        "rotated_files_included": 0,
+        "empty": True,
+        "total_lines": 0,
+        "total_events": 0,
+        "ok_count": 0,
+        "error_count": 0,
+        "policy_denials": 0,
+        "policy_denials_by_rule": {},
+        "policy_denials_by_tool": {},
+        "errors_by_tool": {},
+        "by_tool": {},
+        "by_op": {},
+        "apps_touched": [],
+        "windows_touched": [],
+        "first_ts": None,
+        "last_ts": None,
+        "first_ts_iso": None,
+        "last_ts_iso": None,
+        "duration_ms": _summarize_durations([]),
+        "malformed_count": 0,
+        "malformed_lines": [],
+        "redaction": {
+            "ok": True,
+            "checked_fields": 0,
+            "redacted_fields": 0,
+            "unredacted_count": 0,
+            "violations": [],
+        },
+        "errors": [message],
+    }
+
+
+def analyze_audit_log(path: str, *, include_rotated: bool = True) -> dict[str, Any]:
+    """Summarize active and rotated JSONL audit logs including policy denials and redaction integrity."""
+    try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return _audit_error_report(path, f"Audit path is not a regular file: {path}")
+    except OSError as exc:
+        return _audit_error_report(path, f"Failed to read audit log: {exc}")
+
+    files = _discover_audit_files(path) if include_rotated else [path]
+
+    total_lines = 0
+    total_events = 0
+    ok_count = 0
+    error_count = 0
+    policy_denials = 0
+    policy_denials_by_rule: dict[str, int] = {}
+    policy_denials_by_tool: dict[str, int] = {}
+    errors_by_tool: dict[str, int] = {}
+    by_tool: dict[str, int] = {}
+    by_op: dict[str, int] = {}
+    apps: set[str] = set()
+    windows: set[str] = set()
+    durations: list[float] = []
+    malformed_lines: list[dict[str, Any]] = []
+    read_errors: list[str] = []
+    files_read: list[str] = []
+
+    min_epoch: float | None = None
+    max_epoch: float | None = None
+    first_ts: Any = None
+    last_ts: Any = None
+    first_ts_iso: str | None = None
+    last_ts_iso: str | None = None
+
+    redaction_stats: dict[str, Any] = {
+        "checked_fields": 0,
+        "redacted_fields": 0,
+        "unredacted_count": 0,
+        "violations": [],
+    }
+
+    for fpath in files:
+        try:
+            with open(fpath, encoding="utf-8") as fh:
+                raw_lines = fh.readlines()
+            files_read.append(fpath)
+        except OSError as exc:
+            read_errors.append(f"Failed to read {fpath}: {exc}")
+            continue
+
+        fname = os.path.basename(fpath)
+        for lineno, raw_line in enumerate(raw_lines, start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            total_lines += 1
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError as exc:
+                malformed_lines.append({"file": fname, "line": lineno, "error": f"invalid JSON: {exc.msg}"})
+                continue
+            if not isinstance(rec, dict):
+                malformed_lines.append({"file": fname, "line": lineno, "error": "record must be a JSON object"})
+                continue
+
+            total_events += 1
+            tool_raw = rec.get("tool")
+            tool = str(tool_raw).strip() if isinstance(tool_raw, str) and tool_raw.strip() else "unknown"
+            by_tool[tool] = by_tool.get(tool, 0) + 1
+
+            ev_ok = rec.get("ok")
+            if ev_ok is True:
+                ok_count += 1
+            elif ev_ok is False:
+                error_count += 1
+                errors_by_tool[tool] = errors_by_tool.get(tool, 0) + 1
+
+            err_str = str(rec.get("error") or "")
+            is_denied = (rec.get("policy_denied") is True) or ("app policy denied" in err_str.lower())
+            if is_denied:
+                policy_denials += 1
+                rule_key = str(rec.get("policy_rule") or "<allowlist>")
+                policy_denials_by_rule[rule_key] = policy_denials_by_rule.get(rule_key, 0) + 1
+                policy_denials_by_tool[tool] = policy_denials_by_tool.get(tool, 0) + 1
+
+            dur = _extract_duration_ms(rec)
+            if dur is not None:
+                durations.append(dur)
+
+            epoch, iso = _parse_audit_ts(rec.get("ts"))
+            if epoch is not None:
+                if min_epoch is None or epoch < min_epoch:
+                    min_epoch = epoch
+                    first_ts = rec.get("ts")
+                    first_ts_iso = iso
+                if max_epoch is None or epoch > max_epoch:
+                    max_epoch = epoch
+                    last_ts = rec.get("ts")
+                    last_ts_iso = iso
+
+            args_obj = rec.get("args")
+            if isinstance(args_obj, dict):
+                _audit_walk_args(
+                    args_obj,
+                    filename=fname,
+                    lineno=lineno,
+                    tool=tool,
+                    inherited_op="",
+                    prefix="args",
+                    by_op=by_op,
+                    apps=apps,
+                    windows=windows,
+                    redaction_stats=redaction_stats,
+                )
+
+    redaction_ok = redaction_stats["unredacted_count"] == 0
+    report_ok = (len(read_errors) == 0) and (len(malformed_lines) == 0) and redaction_ok
+
+    return {
+        "ok": report_ok,
+        "path": path,
+        "files_read": files_read,
+        "rotated_files_included": max(0, len(files_read) - 1),
+        "empty": total_lines == 0,
+        "total_lines": total_lines,
+        "total_events": total_events,
+        "ok_count": ok_count,
+        "error_count": error_count,
+        "policy_denials": policy_denials,
+        "policy_denials_by_rule": dict(sorted(policy_denials_by_rule.items())),
+        "policy_denials_by_tool": dict(sorted(policy_denials_by_tool.items())),
+        "errors_by_tool": dict(sorted(errors_by_tool.items())),
+        "by_tool": dict(sorted(by_tool.items())),
+        "by_op": dict(sorted(by_op.items())),
+        "apps_touched": sorted(apps),
+        "windows_touched": sorted(windows),
+        "first_ts": first_ts,
+        "last_ts": last_ts,
+        "first_ts_iso": first_ts_iso,
+        "last_ts_iso": last_ts_iso,
+        "duration_ms": _summarize_durations(durations),
+        "malformed_count": len(malformed_lines),
+        "malformed_lines": malformed_lines,
+        "redaction": {
+            "ok": redaction_ok,
+            "checked_fields": redaction_stats["checked_fields"],
+            "redacted_fields": redaction_stats["redacted_fields"],
+            "unredacted_count": redaction_stats["unredacted_count"],
+            "violations": redaction_stats["violations"],
+        },
+        "errors": read_errors,
+    }
+
+
+def format_audit_summary_text(report: Mapping[str, Any]) -> str:
+    """Format an analyze_audit_log report into concise human-readable summary lines."""
+    status = "OK" if report.get("ok") else "ISSUES"
+    rot = int(report.get("rotated_files_included", 0))
+    rot_part = f" (+{rot} rotated)" if rot > 0 else ""
+    lines = [f"Audit summary [{status}]: {report.get('path')}{rot_part}"]
+    if report.get("errors"):
+        for err in report["errors"]:
+            lines.append(f"  ERROR: {err}")
+        return "\n".join(lines)
+
+    lines.append(
+        f"  events={report['total_events']} (ok={report['ok_count']} errors={report['error_count']} "
+        f"policy_denials={report['policy_denials']}) malformed={report['malformed_count']}"
+    )
+    if report.get("first_ts_iso") or report.get("last_ts_iso"):
+        lines.append(f"  time_range: {report.get('first_ts_iso')} .. {report.get('last_ts_iso')}")
+    if report["by_tool"]:
+        lines.append("  tools: " + ", ".join(f"{k}={v}" for k, v in report["by_tool"].items()))
+    if report["by_op"]:
+        lines.append("  ops: " + ", ".join(f"{k}={v}" for k, v in report["by_op"].items()))
+    if report["policy_denials_by_rule"]:
+        lines.append("  denied_rules: " + ", ".join(f"{k}={v}" for k, v in report["policy_denials_by_rule"].items()))
+    if report["apps_touched"]:
+        lines.append("  apps_touched: " + ", ".join(report["apps_touched"]))
+    if report["windows_touched"]:
+        lines.append("  windows_touched: " + ", ".join(report["windows_touched"][:12]))
+    red = report["redaction"]
+    lines.append(
+        f"  redaction: {'OK' if red['ok'] else 'FAILED'} "
+        f"(checked={red['checked_fields']} redacted={red['redacted_fields']} unredacted={red['unredacted_count']})"
+    )
+    for bad in report["malformed_lines"][:10]:
+        lines.append(f"  MALFORMED {bad['file']}:{bad['line']}: {bad['error']}")
+    for v in red["violations"][:10]:
+        lines.append(f"  UNREDACTED {v['file']}:{v['line']} ({v['tool']}/{v['op']}): field {v['field']!r}")
+    return "\n".join(lines)
+
+
+def run_audit_summary(path: str, *, as_json: bool = False) -> int:
+    """Analyze active + rotated audit log, print text or JSON summary, and return 0 if intact else 1."""
+    report = analyze_audit_log(path)
+    if as_json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_audit_summary_text(report))
+        if report["errors"]:
+            for err in report["errors"]:
+                print(f"Error: {err}", file=sys.stderr)
+    return 0 if report["ok"] else 1
