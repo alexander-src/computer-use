@@ -34,8 +34,9 @@ from typing import Any, Callable
 import numpy as np
 
 
-def _normalize_token(s: str) -> str:
-    return "".join(ch for ch in s.lower() if ch.isalnum() or ch in ("-", "_", ".", "/"))
+def _normalize_token(s: str, *, case_sensitive: bool = False) -> str:
+    src = s if case_sensitive else s.lower()
+    return "".join(ch for ch in src if ch.isalnum() or ch in ("-", "_", ".", "/"))
 
 
 def _has_alnum(s: str) -> bool:
@@ -134,6 +135,8 @@ def _sanitize_ocr_words(words: Any) -> list[dict[str, Any]]:
 def match_ocr_phrase(
     words: list[dict[str, Any]],
     query: str,
+    *,
+    case_sensitive: bool = False,
 ) -> dict[str, Any] | None:
     """Find best exact or substring match (single word or multi-word phrase) in OCR word boxes.
 
@@ -142,13 +145,13 @@ def match_ocr_phrase(
     """
     if not isinstance(query, str):
         return None
-    q_raw = query.strip().lower()
+    q_raw = query.strip() if case_sensitive else query.strip().lower()
     if not q_raw or not words:
         return None
     clean_words = _sanitize_ocr_words(words)
     if not clean_words:
         return None
-    q_norm = [t for t in (_normalize_token(p) for p in q_raw.split()) if _has_alnum(t)]
+    q_norm = [t for t in (_normalize_token(p, case_sensitive=case_sensitive) for p in q_raw.split()) if _has_alnum(t)]
     use_raw = not q_norm
     q_tokens = q_raw.split() if use_raw else q_norm
 
@@ -200,8 +203,8 @@ def match_ocr_phrase(
 
     n_qt = len(q_tokens)
     for ln in lines:
-        norm_ln = [_normalize_token(m["text"]) for m in ln]
-        raw_ln = [m["text"].lower() for m in ln]
+        norm_ln = [_normalize_token(m["text"], case_sensitive=case_sensitive) for m in ln]
+        raw_ln = [m["text"] if case_sensitive else m["text"].lower() for m in ln]
         n = len(ln)
         if n_qt == 1:
             qt = q_tokens[0]
@@ -1189,9 +1192,9 @@ class FastOCR:
             self._cache_words = cached
             return [dict(item) for item in cached]
 
-    def find_text(self, frame, query: str) -> dict[str, Any] | None:
+    def find_text(self, frame, query: str, *, case_sensitive: bool = False) -> dict[str, Any] | None:
         words = self.scan_frame(frame)
-        return match_ocr_phrase(words, query)
+        return match_ocr_phrase(words, query, case_sensitive=case_sensitive)
 
     def scan_lines(
         self,

@@ -56,7 +56,7 @@ from doctor import (
     format_doctor_text as format_doctor_text,
     run_doctor as _run_doctor_impl,
 )
-from fast_ocr import FastOCR, format_ocr_compact, group_ocr_lines
+from fast_ocr import FastOCR, format_ocr_compact, group_ocr_lines, match_ocr_phrase
 from policy import (
     ALLOW_APPS_ENV as ALLOW_APPS_ENV,
     DENY_APPS_ENV as DENY_APPS_ENV,
@@ -67,6 +67,12 @@ from policy import (
     enforce_app_policy as enforce_app_policy,
     extract_command_basename as extract_command_basename,
     parse_policy_patterns as parse_policy_patterns,
+)
+from trace_stats import (
+    analyze_trace_file as analyze_trace_file,
+    compute_percentile as compute_percentile,
+    format_trace_stats_text as format_trace_stats_text,
+    run_trace_stats as run_trace_stats,
 )
 from uinput_driver import _split_combo_tokens
 
@@ -172,12 +178,12 @@ _AUDIT_DEFAULT_MAX_BYTES = 5 * 1024 * 1024  # 5 MiB
 _AUDIT_DEFAULT_BACKUPS = 3
 
 _FOREGROUND_ACT_OPS = frozenset({
-    "click", "click_and_type", "wait_and_click", "open_url", "keys", "repeat",
+    "click", "click_and_type", "wait_and_click", "wait_any", "assert_text", "open_url", "keys", "repeat",
     "move", "hover", "drag", "scroll", "type", "key", "hotkey", "press",
     "ax_action", "focus", "window", "launch", "wait", "screenshot",
 })
 _BACKGROUND_ACT_OPS = frozenset({
-    "click", "click_and_type", "wait_and_click", "keys", "repeat",
+    "click", "click_and_type", "wait_and_click", "wait_any", "assert_text", "keys", "repeat",
     "move", "hover", "drag", "scroll", "type", "key", "hotkey", "press",
     "launch", "wait", "screenshot",
 })
@@ -639,6 +645,44 @@ def validate_act_steps(
                     if mode not in _VALID_TYPE_MODES:
                         raise ValueError(f"Unsupported type mode: {mode!r}")
                     entry.update({"text": q, "button": btn, "count": cnt})
+                elif op == "wait_any":
+                    raw_texts = raw_step.get("texts")
+                    if not isinstance(raw_texts, list) or not raw_texts:
+                        raise ValueError("wait_any requires a non-empty 'texts' list of strings")
+                    cleaned_texts: list[str] = []
+                    for ti, item in enumerate(raw_texts):
+                        if not isinstance(item, str) or not item.strip():
+                            raise ValueError(f"wait_any texts[{ti}] must be a non-empty string")
+                        cleaned_texts.append(item.strip())
+                    if _opt_int(raw_step.get("timeout_ms"), 2500) < 0:
+                        raise ValueError("timeout_ms must be >= 0")
+                    if _opt_float(raw_step.get("poll_ms"), 20.0) < 0:
+                        raise ValueError("poll_ms must be >= 0")
+                    DesktopEngine._parse_area(raw_step.get("area"), required=False)
+                    _opt_int(raw_step.get("offset_x"), 0)
+                    _opt_int(raw_step.get("offset_y"), 0)
+                    click_flag = _opt_bool(raw_step.get("click"), False)
+                    _opt_bool(raw_step.get("case_sensitive"), False)
+                    btn = _opt_str(raw_step.get("button"), "left").lower()
+                    if btn not in _VALID_MOUSE_BUTTONS:
+                        raise ValueError(f"Unsupported button: {btn!r}")
+                    cnt = 2 if _opt_bool(raw_step.get("double"), False) else _opt_int(raw_step.get("count"), 1)
+                    if cnt < 1:
+                        raise ValueError(f"click count must be >= 1, got {cnt}")
+                    entry.update({"texts": cleaned_texts, "click": click_flag, "button": btn, "count": cnt})
+                elif op == "assert_text":
+                    raw_q = raw_step.get("text")
+                    if not isinstance(raw_q, str) or not raw_q.strip():
+                        raise ValueError("assert_text requires a non-empty 'text' string")
+                    q = raw_q.strip()
+                    present_flag = _opt_bool(raw_step.get("present"), True)
+                    if _opt_int(raw_step.get("timeout_ms"), 0) < 0:
+                        raise ValueError("timeout_ms must be >= 0")
+                    if _opt_float(raw_step.get("poll_ms"), 20.0) < 0:
+                        raise ValueError("poll_ms must be >= 0")
+                    DesktopEngine._parse_area(raw_step.get("area"), required=False)
+                    _opt_bool(raw_step.get("case_sensitive"), False)
+                    entry.update({"text": q, "present": present_flag})
                 elif op == "open_url":
                     raw_url = raw_step.get("url")
                     if not isinstance(raw_url, str) or not raw_url.strip():
@@ -1446,6 +1490,91 @@ class DesktopEngine:
             return (int(active_win["x"]), int(active_win["y"]), int(active_win["w"]), int(active_win["h"]))
         return self._virtual_bounds()
 
+    def _find_ocr_hit(self, frame: Frame, query: str, *, case_sensitive: bool = False) -> dict[str, Any] | None:
+        if not case_sensitive:
+            return self.ocr.find_text(frame, query)
+        try:
+            return self.ocr.find_text(frame, query, case_sensitive=True)
+        except TypeError:
+            scan_fn = getattr(self.ocr, "scan_frame", None)
+            if callable(scan_fn):
+                return match_ocr_phrase(scan_fn(frame), query, case_sensitive=True)
+            hit = self.ocr.find_text(frame, query)
+            if hit is not None and query.strip() in str(hit.get("text") or ""):
+                return hit
+            return None
+
+    def _find_any_ocr_hit(
+        self,
+        frame: Frame,
+        queries: list[str],
+        *,
+        case_sensitive: bool = False,
+    ) -> tuple[int, str, dict[str, Any]] | None:
+        if len(queries) == 1:
+            hit = self._find_ocr_hit(frame, queries[0], case_sensitive=case_sensitive)
+            return (0, queries[0], hit) if hit is not None else None
+        scan_fn = getattr(self.ocr, "scan_frame", None)
+        if callable(scan_fn):
+            words = scan_fn(frame)
+            for idx, q in enumerate(queries):
+                hit = match_ocr_phrase(words, q, case_sensitive=case_sensitive)
+                if hit is not None:
+                    return idx, q, hit
+            return None
+        for idx, q in enumerate(queries):
+            hit = self._find_ocr_hit(frame, q, case_sensitive=case_sensitive)
+            if hit is not None:
+                return idx, q, hit
+        return None
+
+    def _match_a11y_text(
+        self,
+        query: str,
+        *,
+        case_sensitive: bool = False,
+        area: tuple[int, int, int, int] | None = None,
+    ) -> dict[str, Any] | None:
+        def _in_area(el: dict[str, Any]) -> bool:
+            if area is None:
+                return True
+            center = el.get("center")
+            if not center or len(center) < 2:
+                return False
+            cx, cy = int(center[0]), int(center[1])
+            ax, ay, aw, ah = area
+            return ax <= cx < ax + aw and ay <= cy < ay + ah
+
+        q = query.strip()
+        if not q:
+            return None
+        if not case_sensitive:
+            el = self.a11y.find_by_text(query)
+            if el is not None and _in_area(el):
+                return el
+            return None
+        ref_map = getattr(self.a11y, "_ref_map", None)
+        if isinstance(ref_map, dict) and ref_map:
+            sub = None
+            for el in ref_map.values():
+                if not isinstance(el, dict) or not _in_area(el):
+                    continue
+                label = str(el.get("name") or el.get("text") or "").strip()
+                if not label:
+                    continue
+                if label == q:
+                    return el
+                if sub is None and q in label:
+                    sub = el
+            if sub is not None:
+                return sub
+        el = self.a11y.find_by_text(query)
+        if el is not None and _in_area(el):
+            label = str(el.get("name") or el.get("text") or "")
+            if q in label:
+                return el
+        return None
+
     def _find_text_point(
         self,
         query: str,
@@ -1454,16 +1583,17 @@ class DesktopEngine:
         area: tuple[int, int, int, int] | None = None,
         allow_ocr: bool = True,
         background: bool = False,
+        case_sensitive: bool = False,
     ) -> tuple[int, int, str] | None:
         """Resolve visible text to (x, y, source) locally: AX cache -> fresh AX -> parallel local OCR."""
         if not background:
-            el = self.a11y.find_by_text(query)
+            el = self._match_a11y_text(query, case_sensitive=case_sensitive, area=area)
             if el is not None:
                 cx, cy = el["center"]
                 return int(cx), int(cy), "ax-cache"
             if active_win is not None and self.a11y.available:
                 self._a11y_snapshot(active_win, diff=False)
-                el = self.a11y.find_by_text(query)
+                el = self._match_a11y_text(query, case_sensitive=case_sensitive, area=area)
                 if el is not None:
                     cx, cy = el["center"]
                     return int(cx), int(cy), "ax"
@@ -1472,7 +1602,7 @@ class DesktopEngine:
             try:
                 if background:
                     frame = self._capture_background(area=area)
-                    hit = self.ocr.find_text(frame, query)
+                    hit = self._find_ocr_hit(frame, query, case_sensitive=case_sensitive)
                     if hit is not None:
                         return int(hit["center"][0]), int(hit["center"][1]), f"ocr({hit['match_type']})"
                     return None
@@ -1480,7 +1610,7 @@ class DesktopEngine:
                     return None
                 if area is not None:
                     frame = self._capture_screen(scope="area", area=area, include_cursor=False)
-                    hit = self.ocr.find_text(frame, query)
+                    hit = self._find_ocr_hit(frame, query, case_sensitive=case_sensitive)
                     if hit is not None:
                         return int(hit["center"][0]), int(hit["center"][1]), f"ocr({hit['match_type']})"
                     return None
@@ -1498,14 +1628,14 @@ class DesktopEngine:
                     )
                     if aw_rect[2] < vw * 0.92 or aw_rect[3] < vh * 0.92:
                         frame = self._capture_screen(scope="area", area=aw_rect, include_cursor=False)
-                        hit = self.ocr.find_text(frame, query)
+                        hit = self._find_ocr_hit(frame, query, case_sensitive=case_sensitive)
                         if hit is not None:
                             return int(hit["center"][0]), int(hit["center"][1]), f"ocr-win({hit['match_type']})"
                     else:
                         tried_full = False
                 if not tried_full:
                     frame = self._capture_screen(scope="screen", include_cursor=False)
-                    hit = self.ocr.find_text(frame, query)
+                    hit = self._find_ocr_hit(frame, query, case_sensitive=case_sensitive)
                     if hit is not None:
                         return int(hit["center"][0]), int(hit["center"][1]), f"ocr({hit['match_type']})"
             except Exception:
@@ -1520,7 +1650,7 @@ class DesktopEngine:
             op = str(st.get("op") or st.get("action") or "").lower()
             if str(st.get("coord_scope") or "").lower() == "active":
                 return True
-            if op in ("type", "click_and_type", "wait_and_click", "screenshot"):
+            if op in ("type", "click_and_type", "wait_and_click", "wait_any", "assert_text", "screenshot"):
                 return True
             if op == "wait" and (st.get("text") or st.get("gone")):
                 return True
@@ -2375,27 +2505,23 @@ class DesktopEngine:
             )
         return self._capture_screen(scope="screen", include_cursor=False)
 
-    def _wait_for_text_fast(
+    def _wait_for_any_text_fast(
         self,
-        query: str,
+        queries: list[str],
         active_win: dict[str, Any] | None,
         *,
         area: tuple[int, int, int, int] | None = None,
         timeout_ms: int = 2500,
         poll_s: float = 0.020,
         allow_ocr: bool = True,
+        case_sensitive: bool = False,
         retry_prev_ok: bool = False,
         independent_cursor: bool = True,
         _depth: int = 0,
-    ) -> tuple[tuple[int, int, str] | None, Frame | None]:
-        """Shared diff-cropped + unchanged-frame-gated text waiter for wait_and_click and wait(text=...).
+    ) -> tuple[tuple[int, int, str, str, int] | None, Frame | None]:
+        """Shared diff-cropped + unchanged-frame-gated multi-text waiter for wait_and_click, wait_any, assert_text, and wait(text=...).
 
-        When a preceding click/key captured `self._pre_step_frame`:
-        - Skips OCR while pixels have not painted yet (<0.18% diff during the first 240 ms), preventing
-          stale pre-click text matches on the old page (e.g. matching old 'Default permissions' before
-          a newly opened role editor paints!).
-        - Diff-crops and OCRs ONLY the newly painted popup/pane (~15-45 ms instead of full window).
-        - Skips redundant full-window OCR polls whenever the frame hasn't changed since the previous scan.
+        Returns ((x, y, source, matched_text, matched_index) | None, last_cur_frame).
         """
         t_start = time.monotonic()
         deadline = t_start + timeout_ms / 1000.0
@@ -2404,12 +2530,18 @@ class DesktopEngine:
         last_crop_frame: Frame | None = None
         last_full_frame: Frame | None = None
         retried_prev = False
-        found: tuple[int, int, str] | None = None
+        found: tuple[int, int, str, str, int] | None = None
         paint_wait_s = min(0.24, (timeout_ms / 1000.0) * 0.35)
 
         while True:
             # Fast path 1: AX cache/tree (instant on native apps)
-            found = self._find_text_point(query, active_win, area=area, allow_ocr=False)
+            for idx, q in enumerate(queries):
+                ax_hit = self._find_text_point(
+                    q, active_win, area=area, allow_ocr=False, case_sensitive=case_sensitive,
+                )
+                if ax_hit is not None:
+                    found = (ax_hit[0], ax_hit[1], ax_hit[2], q, idx)
+                    break
             if found is not None:
                 break
 
@@ -2443,9 +2575,10 @@ class DesktopEngine:
                             if crop_changed:
                                 last_crop_frame = cur_frame
                                 crop = self._crop_frame_logical(cur_frame, bbox, pad=36)
-                                hit = self.ocr.find_text(crop, query)
-                                if hit is not None:
-                                    found = (int(hit["center"][0]), int(hit["center"][1]), f"ocr-popup({hit['match_type']})")
+                                matched = self._find_any_ocr_hit(crop, queries, case_sensitive=case_sensitive)
+                                if matched is not None:
+                                    m_idx, m_q, hit = matched
+                                    found = (int(hit["center"][0]), int(hit["center"][1]), f"ocr-popup({hit['match_type']})", m_q, m_idx)
                                     break
                     elif elapsed < paint_wait_s:
                         # Screen hasn't painted the post-click transition yet; skip OCR completely
@@ -2479,9 +2612,10 @@ class DesktopEngine:
                         need_scan = df["changed_pct"] >= 0.10
                     if need_scan:
                         last_full_frame = cur_frame
-                        hit = self.ocr.find_text(cur_frame, query)
-                        if hit is not None:
-                            found = (int(hit["center"][0]), int(hit["center"][1]), f"ocr({hit['match_type']})")
+                        matched = self._find_any_ocr_hit(cur_frame, queries, case_sensitive=case_sensitive)
+                        if matched is not None:
+                            m_idx, m_q, hit = matched
+                            found = (int(hit["center"][0]), int(hit["center"][1]), f"ocr({hit['match_type']})", m_q, m_idx)
                             break
 
             if time.monotonic() >= deadline:
@@ -2494,12 +2628,44 @@ class DesktopEngine:
             was_smaller = last_cur_frame is None or (last_cur_frame.logical_width < vw * 0.95 or last_cur_frame.logical_height < vh * 0.95)
             if was_smaller:
                 full_f = self._capture_screen(scope="screen", include_cursor=False)
-                hit = self.ocr.find_text(full_f, query)
-                if hit is not None:
-                    found = (int(hit["center"][0]), int(hit["center"][1]), f"ocr-screen({hit['match_type']})")
+                matched = self._find_any_ocr_hit(full_f, queries, case_sensitive=case_sensitive)
+                if matched is not None:
+                    m_idx, m_q, hit = matched
+                    found = (int(hit["center"][0]), int(hit["center"][1]), f"ocr-screen({hit['match_type']})", m_q, m_idx)
                     last_cur_frame = full_f
 
         return found, last_cur_frame
+
+    def _wait_for_text_fast(
+        self,
+        query: str,
+        active_win: dict[str, Any] | None,
+        *,
+        area: tuple[int, int, int, int] | None = None,
+        timeout_ms: int = 2500,
+        poll_s: float = 0.020,
+        allow_ocr: bool = True,
+        case_sensitive: bool = False,
+        retry_prev_ok: bool = False,
+        independent_cursor: bool = True,
+        _depth: int = 0,
+    ) -> tuple[tuple[int, int, str] | None, Frame | None]:
+        """Single-query wrapper around _wait_for_any_text_fast for wait_and_click and wait(text=...)."""
+        res, frame = self._wait_for_any_text_fast(
+            [query],
+            active_win,
+            area=area,
+            timeout_ms=timeout_ms,
+            poll_s=poll_s,
+            allow_ocr=allow_ocr,
+            case_sensitive=case_sensitive,
+            retry_prev_ok=retry_prev_ok,
+            independent_cursor=independent_cursor,
+            _depth=_depth,
+        )
+        if res is None:
+            return None, frame
+        return (res[0], res[1], res[2]), frame
 
     def _wait_until_text_gone_fast(
         self,
@@ -2508,20 +2674,24 @@ class DesktopEngine:
         *,
         area: tuple[int, int, int, int] | None = None,
         timeout_ms: int = 4000,
+        poll_s: float = 0.018,
         allow_ocr: bool = True,
+        case_sensitive: bool = False,
     ) -> dict[str, Any]:
-        """Bbox-locked pixel-diff waiter for wait(gone=...) (~0.25 ms/poll, ~4.5 ms tiny-crop verify)."""
+        """Bbox-locked pixel-diff waiter for wait(gone=...) and assert_text(present=False)."""
         t_start = time.monotonic()
         deadline = t_start + timeout_ms / 1000.0
+        step_sleep = max(0.005, min(0.5, float(poll_s)))
 
         # Native AX fast path: if AX currently sees it, wait until AX no longer sees it
-        if self._find_text_point(query, active_win, area=area, allow_ocr=False) is not None:
+        ax_pt = self._find_text_point(query, active_win, area=area, allow_ocr=False, case_sensitive=case_sensitive)
+        if ax_pt is not None:
             while time.monotonic() < deadline:
-                if self._find_text_point(query, active_win, area=area, allow_ocr=False) is None:
+                if self._find_text_point(query, active_win, area=area, allow_ocr=False, case_sensitive=case_sensitive) is None:
                     self._pre_step_frame = None
                     return {"gone": True, "text": query, "waited_ms": round((time.monotonic() - t_start) * 1000.0, 1)}
-                time.sleep(0.025)
-            return {"gone": False, "text": query}
+                time.sleep(step_sleep)
+            return {"gone": False, "text": query, "pos": [ax_pt[0], ax_pt[1]], "source": ax_pt[2]}
 
         if not (allow_ocr and self.ocr.available and self.capture.backend != "unavailable"):
             self._pre_step_frame = None
@@ -2529,10 +2699,18 @@ class DesktopEngine:
 
         # Locate query ONCE in area or active_win (never fall back to full screen behind active_win!)
         scan_frame = self._capture_wait_frame(active_win, area=area, pre_frame=None)
-        hit = self.ocr.find_text(scan_frame, query)
+        hit = self._find_ocr_hit(scan_frame, query, case_sensitive=case_sensitive)
         if hit is None:
             self._pre_step_frame = None
             return {"gone": True, "text": query, "waited_ms": round((time.monotonic() - t_start) * 1000.0, 1)}
+
+        if timeout_ms <= 0:
+            return {
+                "gone": False,
+                "text": query,
+                "pos": [int(hit["center"][0]), int(hit["center"][1])],
+                "source": f"ocr({hit['match_type']})",
+            }
 
         # Lock onto the text's tight padded bounding box (~220x60 px -> 0.2 ms capture + 4.5 ms OCR!)
         # Crop base_crop directly from scan_frame (t=0) so if the dialog already closed during the
@@ -2545,14 +2723,14 @@ class DesktopEngine:
 
         while time.monotonic() < deadline:
             if not first_poll:
-                time.sleep(0.018)
+                time.sleep(step_sleep)
             first_poll = False
             cur_crop = self._capture_screen(scope="area", area=watch_area, include_cursor=False)
             if not is_mock and cur_crop.width == base_crop.width and cur_crop.height == base_crop.height:
                 d = self.capture.diff_frames(base_crop, cur_crop, ignore_rects=self._overlay_ignore_rects())
                 if d["changed_pct"] < 0.8:
                     continue
-            still = self.ocr.find_text(cur_crop, query)
+            still = self._find_ocr_hit(cur_crop, query, case_sensitive=case_sensitive)
             if still is None:
                 self._pre_step_frame = None
                 return {"gone": True, "text": query, "waited_ms": round((time.monotonic() - t_start) * 1000.0, 1)}
@@ -2717,9 +2895,11 @@ class DesktopEngine:
                     break
 
             op = str(raw_step.get("op") or raw_step.get("action") or "").lower()
-            if op not in ("wait", "screenshot"):
+            if op not in ("wait", "assert_text", "screenshot") and not (
+                op == "wait_any" and not _opt_bool(raw_step.get("click"), False)
+            ):
                 had_mutation = True
-            # If next step is wait_and_click / wait(text=...), snapshot baseline before this click/key (~2 ms)
+            # If next step is wait_and_click / wait_any / assert_text / wait(text=...), snapshot baseline before this click/key (~2 ms)
             # so follow-up waits diff-crop ONLY the newly opened popup/pane (~15-45 ms) and never match stale text!
             if (
                 not bg
@@ -2727,7 +2907,9 @@ class DesktopEngine:
             ):
                 if idx + 1 < len(raw_steps) and isinstance(raw_steps[idx + 1], dict):
                     nxt_op = str(raw_steps[idx + 1].get("op") or raw_steps[idx + 1].get("action") or "").lower()
-                    if nxt_op == "wait_and_click" or (nxt_op == "wait" and raw_steps[idx + 1].get("text")):
+                    if nxt_op in ("wait_and_click", "wait_any", "assert_text") or (
+                        nxt_op == "wait" and raw_steps[idx + 1].get("text")
+                    ):
                         self._snapshot_pre_step(active_win)
                 elif idx == len(raw_steps) - 1 and raw_step.get("submit") and observe_opt != "none":
                     self._snapshot_pre_step(active_win)
@@ -2765,6 +2947,8 @@ class DesktopEngine:
                     err_item["policy_denied"] = True
                     err_item["policy_mode"] = exc.mode
                     err_item["policy_rule"] = exc.rule
+                elif isinstance(exc, AssertionError):
+                    err_item["assertion_failed"] = True
                 step_results.append(err_item)
                 trace_steps.append({
                     "step": idx,
@@ -3063,6 +3247,112 @@ class DesktopEngine:
                     self.background.hotkey("enter")
                 out["typed"] = len(str(type_val))
             return out, extra_images
+        if op == "wait_any":
+            raw_texts = step.get("texts")
+            if not isinstance(raw_texts, list) or not raw_texts:
+                raise ValueError("wait_any requires a non-empty 'texts' list of strings")
+            queries = [str(t).strip() for t in raw_texts if isinstance(t, str) and t.strip()]
+            if len(queries) != len(raw_texts):
+                raise ValueError("wait_any 'texts' must contain only non-empty strings")
+            timeout_ms = max(0, min(15000, _opt_int(step.get("timeout_ms"), 2500)))
+            poll_s = max(0.01, min(0.5, _opt_float(step.get("poll_ms"), 20.0) / 1000.0))
+            area = self._parse_area(step.get("area"), required=False)
+            case_sensitive = _opt_bool(step.get("case_sensitive"), False)
+            do_click = _opt_bool(step.get("click"), False)
+            ox = _opt_int(step.get("offset_x"), 0)
+            oy = _opt_int(step.get("offset_y"), 0)
+            t_start = time.monotonic()
+            deadline = t_start + timeout_ms / 1000.0
+            matched: tuple[int, str, dict[str, Any]] | None = None
+            while True:
+                if self.ocr.available:
+                    frame = self._capture_background(area=area)
+                    matched = self._find_any_ocr_hit(frame, queries, case_sensitive=case_sensitive)
+                    if matched is not None:
+                        break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(poll_s)
+            if matched is None:
+                raise TimeoutError(f"wait_any timed out after {timeout_ms}ms waiting for any of {queries!r}")
+            m_idx, m_text, hit = matched
+            px = int(hit["center"][0]) + ox
+            py = int(hit["center"][1]) + oy
+            out = {
+                "found": True,
+                "matched_text": m_text,
+                "matched_index": m_idx,
+                "pos": [px, py],
+                "source": f"ocr({hit['match_type']})",
+                "waited_ms": round((time.monotonic() - t_start) * 1000.0, 1),
+                "clicked": False,
+            }
+            if do_click:
+                button = _opt_str(step.get("button"), "left")
+                count = 2 if _opt_bool(step.get("double"), False) else _opt_int(step.get("count"), 1)
+                cpos = self.background.click(px, py, button=button, count=count)
+                out.update({"clicked": True, "pos": list(cpos), "button": button, "count": count})
+            return out, extra_images
+        if op == "assert_text":
+            q = str(step.get("text") or "").strip()
+            if not q:
+                raise ValueError("assert_text requires a non-empty 'text' string")
+            expect_present = _opt_bool(step.get("present"), True)
+            timeout_ms = max(0, min(15000, _opt_int(step.get("timeout_ms"), 0)))
+            poll_s = max(0.01, min(0.5, _opt_float(step.get("poll_ms"), 20.0) / 1000.0))
+            area = self._parse_area(step.get("area"), required=False)
+            case_sensitive = _opt_bool(step.get("case_sensitive"), False)
+            allow_ocr = _opt_bool(step.get("ocr"), True)
+            t_start = time.monotonic()
+            deadline = t_start + timeout_ms / 1000.0
+            if expect_present:
+                hit = None
+                while True:
+                    if allow_ocr and self.ocr.available:
+                        frame = self._capture_background(area=area)
+                        hit = self._find_ocr_hit(frame, q, case_sensitive=case_sensitive)
+                        if hit is not None:
+                            break
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(poll_s)
+                if hit is None:
+                    raise AssertionError(
+                        f"assert_text failed: expected {q!r} to be present "
+                        f"(timeout_ms={timeout_ms}, area={list(area) if area else None}, case_sensitive={case_sensitive})"
+                    )
+                return {
+                    "text": q,
+                    "expected_present": True,
+                    "observed_present": True,
+                    "pos": [int(hit["center"][0]), int(hit["center"][1])],
+                    "source": f"ocr({hit['match_type']})",
+                    "waited_ms": round((time.monotonic() - t_start) * 1000.0, 1),
+                }, extra_images
+            last_hit = None
+            while True:
+                if not (allow_ocr and self.ocr.available):
+                    last_hit = None
+                    break
+                frame = self._capture_background(area=area)
+                last_hit = self._find_ocr_hit(frame, q, case_sensitive=case_sensitive)
+                if last_hit is None:
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(poll_s)
+            if last_hit is not None:
+                pos_s = [int(last_hit["center"][0]), int(last_hit["center"][1])]
+                raise AssertionError(
+                    f"assert_text failed: expected {q!r} to be absent, but found at {pos_s} via ocr({last_hit['match_type']}) "
+                    f"(timeout_ms={timeout_ms}, area={list(area) if area else None}, case_sensitive={case_sensitive})"
+                )
+            return {
+                "text": q,
+                "expected_present": False,
+                "observed_present": False,
+                "waited_ms": round((time.monotonic() - t_start) * 1000.0, 1),
+            }, extra_images
         if op in ("move", "hover"):
             pt = self.resolve_point(step, required=True, background=True)
             assert pt is not None
@@ -3321,6 +3611,125 @@ class DesktopEngine:
                 out["typed"] = t_res
             return out, extra_images, active_win
 
+        if op == "wait_any":
+            raw_texts = step.get("texts")
+            if not isinstance(raw_texts, list) or not raw_texts:
+                raise ValueError("wait_any requires a non-empty 'texts' list of strings")
+            queries = [str(t).strip() for t in raw_texts if isinstance(t, str) and t.strip()]
+            if len(queries) != len(raw_texts):
+                raise ValueError("wait_any 'texts' must contain only non-empty strings")
+            timeout_ms = max(0, min(15000, _opt_int(step.get("timeout_ms"), 2500)))
+            poll_s = max(0.01, min(0.5, _opt_float(step.get("poll_ms"), 20.0) / 1000.0))
+            area = self._parse_area(step.get("area"), required=False)
+            allow_ocr = _opt_bool(step.get("ocr"), True)
+            case_sensitive = _opt_bool(step.get("case_sensitive"), False)
+            do_click = _opt_bool(step.get("click"), False)
+            ox = _opt_int(step.get("offset_x"), 0)
+            oy = _opt_int(step.get("offset_y"), 0)
+            t_start = time.monotonic()
+            found_any, last_cur_frame = self._wait_for_any_text_fast(
+                queries,
+                active_win,
+                area=area,
+                timeout_ms=timeout_ms,
+                poll_s=poll_s,
+                allow_ocr=allow_ocr,
+                case_sensitive=case_sensitive,
+                retry_prev_ok=_opt_bool(step.get("retry_prev"), False),
+                independent_cursor=independent_cursor,
+                _depth=_depth,
+            )
+            if found_any is None:
+                raise TimeoutError(f"wait_any timed out after {timeout_ms}ms waiting for any of {queries!r}")
+            fx, fy, src, m_text, m_idx = found_any
+            self._pre_step_frame = last_cur_frame
+            self._last_wait_frame = last_cur_frame if area is None else None
+            px, py = self._clamp_screen(fx + ox, fy + oy)
+            out = {
+                "found": True,
+                "matched_text": m_text,
+                "matched_index": m_idx,
+                "pos": [px, py],
+                "source": src,
+                "waited_ms": round((time.monotonic() - t_start) * 1000.0, 1),
+                "clicked": False,
+            }
+            if do_click:
+                click_step = {
+                    k: v for k, v in step.items()
+                    if k not in ("texts", "click", "offset_x", "offset_y", "timeout_ms", "poll_ms", "area", "case_sensitive", "ocr", "retry_prev")
+                }
+                click_step.update({"op": "click", "x": px, "y": py})
+                click_res, c_imgs, active_win = self._exec_step(
+                    "click", click_step, active_win, smooth=smooth, independent_cursor=independent_cursor, _depth=_depth,
+                )
+                extra_images.extend(c_imgs)
+                out.update({**click_res, "clicked": True})
+            return out, extra_images, active_win
+
+        if op == "assert_text":
+            q = str(step.get("text") or "").strip()
+            if not q:
+                raise ValueError("assert_text requires a non-empty 'text' string")
+            expect_present = _opt_bool(step.get("present"), True)
+            timeout_ms = max(0, min(15000, _opt_int(step.get("timeout_ms"), 0)))
+            poll_s = max(0.01, min(0.5, _opt_float(step.get("poll_ms"), 20.0) / 1000.0))
+            area = self._parse_area(step.get("area"), required=False)
+            allow_ocr = _opt_bool(step.get("ocr"), True)
+            case_sensitive = _opt_bool(step.get("case_sensitive"), False)
+            t_start = time.monotonic()
+            if expect_present:
+                found_a, last_cur_frame = self._wait_for_text_fast(
+                    q,
+                    active_win,
+                    area=area,
+                    timeout_ms=timeout_ms,
+                    poll_s=poll_s,
+                    allow_ocr=allow_ocr,
+                    case_sensitive=case_sensitive,
+                    retry_prev_ok=False,
+                    independent_cursor=independent_cursor,
+                    _depth=_depth,
+                )
+                if found_a is None:
+                    raise AssertionError(
+                        f"assert_text failed: expected {q!r} to be present "
+                        f"(timeout_ms={timeout_ms}, area={list(area) if area else None}, case_sensitive={case_sensitive})"
+                    )
+                self._pre_step_frame = last_cur_frame
+                self._last_wait_frame = last_cur_frame if area is None else None
+                return {
+                    "text": q,
+                    "expected_present": True,
+                    "observed_present": True,
+                    "pos": [found_a[0], found_a[1]],
+                    "source": found_a[2],
+                    "waited_ms": round((time.monotonic() - t_start) * 1000.0, 1),
+                }, extra_images, active_win
+            self._last_wait_frame = None
+            res_gone = self._wait_until_text_gone_fast(
+                q,
+                active_win,
+                area=area,
+                timeout_ms=timeout_ms,
+                poll_s=poll_s,
+                allow_ocr=allow_ocr,
+                case_sensitive=case_sensitive,
+            )
+            if not res_gone.get("gone"):
+                pos_hint = f" at {res_gone['pos']}" if res_gone.get("pos") else ""
+                src_hint = f" via {res_gone['source']}" if res_gone.get("source") else ""
+                raise AssertionError(
+                    f"assert_text failed: expected {q!r} to be absent, but found{pos_hint}{src_hint} "
+                    f"(timeout_ms={timeout_ms}, area={list(area) if area else None}, case_sensitive={case_sensitive})"
+                )
+            return {
+                "text": q,
+                "expected_present": False,
+                "observed_present": False,
+                "waited_ms": res_gone.get("waited_ms", round((time.monotonic() - t_start) * 1000.0, 1)),
+            }, extra_images, active_win
+
         if op == "open_url":
             url = str(step.get("url") or "").strip()
             if not url:
@@ -3397,7 +3806,9 @@ class DesktopEngine:
                         and isinstance(inner[s_idx + 1], dict)
                     ):
                         nxt_op = str(inner[s_idx + 1].get("op") or inner[s_idx + 1].get("action") or "").lower()
-                        if nxt_op == "wait_and_click" or (nxt_op == "wait" and inner[s_idx + 1].get("text")):
+                        if nxt_op in ("wait_and_click", "wait_any", "assert_text") or (
+                            nxt_op == "wait" and inner[s_idx + 1].get("text")
+                        ):
                             self._snapshot_pre_step(active_win)
                     sub_res, sub_imgs, active_win = self._exec_step(
                         sub_op, sub, active_win,
@@ -3756,8 +4167,8 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Execute batched desktop actions with a non-blocking 120Hz cyan AI cursor + click ripples (preserving "
             "your physical mouse). Chain full workflows in ONE call using launch, focus, open_url, wait_and_click, "
-            "click_and_type, click(text=...), keys, repeat, and wait(change=true, timeout_ms=800). Text targets "
-            "resolve locally via AX + 8-thread parallel OCR; pass observe='none' on intermediate bursts."
+            "wait_any, assert_text, click_and_type, click(text=...), keys, repeat, and wait(change=true, timeout_ms=800). "
+            "Text targets resolve locally via AX + 8-thread parallel OCR; pass observe='none' on intermediate bursts."
         ),
         "inputSchema": {
             "type": "object",
@@ -3765,8 +4176,9 @@ TOOLS: list[dict[str, Any]] = [
                 "steps": {
                     "type": "array",
                     "description": (
-                        "Ordered steps. Ops: click, click_and_type, wait_and_click, open_url, keys, repeat, "
-                        "move/hover, drag, scroll, type, key/hotkey, ax_action, focus, window, launch, wait, screenshot."
+                        "Ordered steps. Ops: click, click_and_type, wait_and_click, wait_any, assert_text, open_url, "
+                        "keys, repeat, move/hover, drag, scroll, type, key/hotkey, ax_action, focus, window, launch, "
+                        "wait, screenshot."
                     ),
                     "items": {"type": "object"},
                 },
@@ -4027,7 +4439,7 @@ class MCPServer:
             import importlib.util
 
             for mod_name in (
-                "policy", "doctor", "capture", "fast_ocr", "cursor_overlay", "windows", "a11y",
+                "policy", "doctor", "trace_stats", "capture", "fast_ocr", "cursor_overlay", "windows", "a11y",
                 "clipboard", "uinput_driver", "win32_backend", "macos_backend", "linux_bg",
             ):
                 if mod_name in sys.modules:
@@ -4390,20 +4802,26 @@ def main() -> None:
     parser.add_argument("--selftest", action="store_true", help="Run non-destructive protocol and backend checks")
     parser.add_argument("--doctor", action="store_true", help="Run non-destructive host environment and dependency diagnostics")
     parser.add_argument("--schema", action="store_true", help="Export MCP server and tool JSON Schema matching tools/list")
-    parser.add_argument("--json", action="store_true", help="Emit structured JSON output for --selftest, --bench, --doctor, or --replay-dry-run")
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON output for --selftest, --bench, --doctor, --replay-dry-run, or --trace-stats")
     parser.add_argument("--bench", action="store_true", help="Run non-destructive latency benchmarks")
     parser.add_argument("--replay-dry-run", metavar="TRACE_JSONL", default=None, help="Validate a recorded JSONL action trace file without executing actions")
+    parser.add_argument("--trace-stats", metavar="TRACE_JSONL", default=None, help="Analyze a JSONL trace file for per-op counts, error rate, p50/p95/max duration_ms, malformed lines, and redaction integrity")
     parser.add_argument("--demo-cursor", action="store_true", help="Preview the smooth custom AI cursor and click ripples (no real clicks)")
     parser.add_argument("--runs", type=int, default=5, help="Iterations per benchmark")
     args = parser.parse_args()
 
-    json_modes = sum(bool(x) for x in (args.selftest, args.bench, args.doctor, args.replay_dry_run is not None))
+    json_modes = sum(
+        bool(x)
+        for x in (args.selftest, args.bench, args.doctor, args.replay_dry_run is not None, args.trace_stats is not None)
+    )
     if args.json and json_modes == 0 and not args.schema:
-        parser.error("--json requires --selftest, --bench, --doctor, or --replay-dry-run")
+        parser.error("--json requires --selftest, --bench, --doctor, --replay-dry-run, or --trace-stats")
     if args.json and (json_modes + (1 if args.schema else 0)) > 1:
-        parser.error("--json cannot combine --selftest, --bench, --doctor, and --replay-dry-run")
+        parser.error("--json cannot combine --selftest, --bench, --doctor, --replay-dry-run, and --trace-stats")
 
-    if (args.schema or args.doctor or args.replay_dry_run is not None) and not (args.selftest or args.bench or args.demo_cursor):
+    if (args.schema or args.doctor or args.replay_dry_run is not None or args.trace_stats is not None) and not (
+        args.selftest or args.bench or args.demo_cursor
+    ):
         try:
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
             sys.stderr.reconfigure(encoding="utf-8", errors="replace")
@@ -4416,9 +4834,11 @@ def main() -> None:
             rc |= run_doctor(as_json=args.json)
         if args.replay_dry_run is not None:
             rc |= run_replay_dry_run(args.replay_dry_run, as_json=args.json)
+        if args.trace_stats is not None:
+            rc |= run_trace_stats(args.trace_stats, as_json=args.json)
         sys.exit(rc)
 
-    if args.selftest or args.bench or args.demo_cursor or args.schema or args.doctor or args.replay_dry_run is not None:
+    if args.selftest or args.bench or args.demo_cursor or args.schema or args.doctor or args.replay_dry_run is not None or args.trace_stats is not None:
         # Prevent Windows cp1252 UnicodeEncodeError when printing non-ASCII window titles
         try:
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -4432,6 +4852,8 @@ def main() -> None:
             rc |= run_doctor(as_json=args.json)
         if args.replay_dry_run is not None:
             rc |= run_replay_dry_run(args.replay_dry_run, as_json=args.json)
+        if args.trace_stats is not None:
+            rc |= run_trace_stats(args.trace_stats, as_json=args.json)
         if args.selftest or args.bench or args.demo_cursor:
             server = MCPServer()
             try:
