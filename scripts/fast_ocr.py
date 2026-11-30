@@ -27,7 +27,7 @@ import threading
 import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -525,6 +525,7 @@ class FastOCR:
                     pass
 
         atexit.register(_cleanup)
+        self._atexit_cb: Callable[[], None] | None = _cleanup
 
     def _find_lib(self) -> str | None:
         if sys.platform == "win32":
@@ -743,6 +744,10 @@ class FastOCR:
                     pass
 
     def close(self) -> None:
+        cb = getattr(self, "_atexit_cb", None)
+        if cb is not None:
+            self._atexit_cb = None
+            atexit.unregister(cb)
         with self._scan_lock:
             with self._lock:
                 teardown = self._close_locked()

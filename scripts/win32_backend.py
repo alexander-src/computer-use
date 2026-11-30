@@ -138,7 +138,7 @@ def blit_pill_digits_bgra(
         cx += 6
 
 
-def _register_weak_atexit(obj: Any, method_name: str) -> None:
+def _register_weak_atexit(obj: Any, method_name: str) -> Callable[[], None]:
     """Register an atexit cleanup callback via weakref so instances are never pinned in memory."""
     ref = weakref.ref(obj)
 
@@ -151,6 +151,7 @@ def _register_weak_atexit(obj: Any, method_name: str) -> None:
                 pass
 
     atexit.register(_cleanup)
+    return _cleanup
 
 
 def parse_win_key_combo(keys: str | list[str]) -> list[tuple[str, int]]:
@@ -1006,6 +1007,7 @@ class WinScreenCapture:
         self._kernel32 = ctypes.windll.kernel32
         self._gdiplus = ctypes.windll.gdiplus
         self._gdip_token = _ULONG_PTR(0)
+        self._atexit_cb: Callable[[], None] | None = None
         self._last_thumb: np.ndarray | None = None
         self._last_frame_rect: tuple[int, int, int, int] | None = None
         self._tj = TurboJpegEncoder()
@@ -1090,15 +1092,30 @@ class WinScreenCapture:
         rc = self._gdiplus.GdiplusStartup(ctypes.byref(self._gdip_token), ctypes.byref(si), None)
         if rc != 0:
             raise RuntimeError(f"GdiplusStartup failed with status {rc}")
-        _register_weak_atexit(self, "_shutdown_gdiplus")
+        self._atexit_cb = _register_weak_atexit(self, "_shutdown_gdiplus")
 
     def _shutdown_gdiplus(self) -> None:
+        cb = getattr(self, "_atexit_cb", None)
+        if cb is not None:
+            self._atexit_cb = None
+            atexit.unregister(cb)
         if self._gdip_token.value:
             try:
                 self._gdiplus.GdiplusShutdown(self._gdip_token)
             except Exception:
                 pass
             self._gdip_token = _ULONG_PTR(0)
+
+    def close(self) -> None:
+        tj = getattr(self, "_tj", None)
+        if tj is not None:
+            try:
+                tj.close()
+            except Exception:
+                pass
+        self._shutdown_gdiplus()
+        self._last_thumb = None
+        self._last_frame_rect = None
 
     @property
     def backend(self) -> str:
@@ -1556,7 +1573,7 @@ class WinA11yTree:
         self._last_window_key = ""
         self._last_lines: dict[int, str] = {}
         self._available = self._init_com()
-        _register_weak_atexit(self, "close")
+        self._atexit_cb = _register_weak_atexit(self, "close")
 
     def _init_com(self) -> bool:
         try:
@@ -1598,6 +1615,10 @@ class WinA11yTree:
         self._ref_ptrs.clear()
 
     def close(self) -> None:
+        cb = getattr(self, "_atexit_cb", None)
+        if cb is not None:
+            self._atexit_cb = None
+            atexit.unregister(cb)
         self._available = False
         self._clear_ref_ptrs()
         _com_release(self._walker)

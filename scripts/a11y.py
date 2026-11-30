@@ -5,7 +5,24 @@ from __future__ import annotations
 import atexit
 import os
 import time
-from typing import Any
+import weakref
+from typing import Any, Callable
+
+
+def _register_weak_atexit(obj: Any, method_name: str) -> Callable[[], None]:
+    """Register an atexit cleanup callback via weakref so instances are never pinned in memory."""
+    ref = weakref.ref(obj)
+
+    def _cleanup() -> None:
+        inst = ref()
+        if inst is not None:
+            try:
+                getattr(inst, method_name)()
+            except Exception:
+                pass
+
+    atexit.register(_cleanup)
+    return _cleanup
 
 INTERACTIVE_ROLES = {
     "push button", "toggle button", "check box", "radio button", "menu item",
@@ -41,6 +58,8 @@ SHORT_ROLE = {
 class A11yTree:
     """Walks AT-SPI2 with strict time/node caps, Wayland global-coord offset calibration, stable [ref] IDs, and diffs."""
 
+    _SPARSE_TTL_S = 4.0
+
     def __init__(self, session_bus=None):
         self._bus = session_bus
         self._atspi = None
@@ -57,7 +76,14 @@ class A11yTree:
         self._last_lines: dict[int, str] = {}
         self._sparse_cache: dict[str, float] = {}
         self._available = self._init_atspi()
-        atexit.register(self.close)
+        self._atexit_cb: Callable[[], None] | None = _register_weak_atexit(self, "close")
+
+    def _prune_sparse_cache(self, now: float) -> None:
+        if not self._sparse_cache:
+            return
+        expired = [k for k, ts in self._sparse_cache.items() if (now - ts) >= self._SPARSE_TTL_S]
+        for k in expired:
+            self._sparse_cache.pop(k, None)
 
     def _init_atspi(self) -> bool:
         # Avoid libatspi g_error() SIGABRT on headless Linux sessions with no display or AT-SPI bus
@@ -121,6 +147,10 @@ class A11yTree:
 
     def close(self) -> None:
         """Restore any modified org.a11y.Status flags on clean exit."""
+        cb = getattr(self, "_atexit_cb", None)
+        if cb is not None:
+            self._atexit_cb = None
+            atexit.unregister(cb)
         if self._orig_is_enabled is None and self._orig_sr_enabled is None:
             return
         try:
@@ -231,10 +261,11 @@ class A11yTree:
                 "available": False, "window_key": win_key, "elements": [], "text_lines": [],
                 "formatted": "(AT-SPI2 unavailable)", "is_diff": False, "elapsed_ms": 0.0,
             }
+        self._prune_sparse_cache(t0)
         # Skip repeated AT-SPI2 DBus walks on known sparse/empty windows (e.g. Brave/Chrome/Electron/games) for 4s
         if find is None and diff != False:
             sparse_ts = self._sparse_cache.get(win_key)
-            if sparse_ts is not None and (t0 - sparse_ts) < 4.0:
+            if sparse_ts is not None and (t0 - sparse_ts) < self._SPARSE_TTL_S:
                 self._last_window_key = win_key
                 return {
                     "available": True, "window_key": win_key, "elements": [], "text_lines": [],
@@ -252,7 +283,9 @@ class A11yTree:
             self._ref_objs.clear()
             self._last_lines.clear()
             self._last_window_key = win_key
-            self._sparse_cache[win_key] = time.perf_counter()
+            now = time.perf_counter()
+            self._prune_sparse_cache(now)
+            self._sparse_cache[win_key] = now
             return {
                 "available": True, "window_key": win_key, "elements": [], "text_lines": [],
                 "formatted": "(no AT-SPI2 tree for active window; using visual screenshot + grid)",
@@ -349,7 +382,9 @@ class A11yTree:
         self._ref_objs = new_ref_objs
         if find is None:
             if len(elements) < 5:
-                self._sparse_cache[win_key] = time.perf_counter()
+                now = time.perf_counter()
+                self._prune_sparse_cache(now)
+                self._sparse_cache[win_key] = now
             else:
                 self._sparse_cache.pop(win_key, None)
 
