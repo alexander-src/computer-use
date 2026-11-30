@@ -119,7 +119,7 @@ Pass `background: true` (after `desktop_background`) to automate apps without mo
 | Tool | Purpose |
 | --- | --- |
 | `desktop_observe` | 1-call window list + active or targeted window AT-SPI2/UIA/`AXUIElement` `[ref]` tree (`AX_DIFF` on repeat calls) + inline `[x,y]` `OCR_TEXT` (with opt-in `ocr_lines: true` multi-column line JSON, `find` + `occurrence` / `near` spatial disambiguation) + `scope: "window" | "area"` and `area: [x, y, w, h]` ROI cropping (reporting `ROI: [x,y,wxh]` with full-screen OCR coordinates) + `DIFF_REGIONS` (`changed_regions`) and `896px` JPEG fallback when OCR has <5 words or `mode: "vision"` is requested. |
-| `desktop_act` | Execute batched steps (`launch`, `open_url`, `wait_and_click`, `wait_any`, `assert_text`, `assert_gone`, `assert_window`, `click_and_type`, `keys`, `repeat`, `click`, `move`/`hover`, `drag`, `scroll`, `type`, `key`/`hotkey`, `ax_action`, `focus`, `window`, `wait`, `screenshot`) with pre-execution validation, `dry_run: true` plan inspection, app policy enforcement, per-step `optional: true` and bounded `retry` (up to 5 attempts, never bypassing policy), optional sanitized JSONL `trace: true` export, clustered `changed_regions` in `PIXEL_DIFF`, non-blocking 120Hz cyan cursor glide, local AX+OCR text targeting (with `occurrence` and directional `near` spatial anchors), and `observe: "none"` fast bursts. Supports `background: true`. |
+| `desktop_act` | Execute batched steps (`launch`, `open_url`, `wait_and_click`, `wait_any`, `assert_text`, `assert_gone`, `assert_window`, `assert_clipboard`, `click_and_type`, `keys`, `repeat`, `click`, `move`/`hover`, `drag`, `scroll`, `type`, `key`/`hotkey`, `ax_action`, `focus`, `window`, `wait`, `screenshot`) with pre-execution validation, `dry_run: true` plan inspection, app policy enforcement, per-step `optional: true` and bounded `retry` (up to 5 attempts, never bypassing policy), optional sanitized JSONL `trace: true` export, clustered `changed_regions` in `PIXEL_DIFF`, non-blocking 120Hz cyan cursor glide, local AX+OCR text targeting (with `occurrence` and directional `near` spatial anchors), and `observe: "none"` fast bursts. Supports `background: true`. |
 | `desktop_background` | Start, attach, launch into, inspect, or stop a background session (`Xvfb` on Linux, `PrintWindow` + `PostMessageW` on Windows, `CGWindowList` + `AXPress`/`CGEventPostToPid` on macOS). |
 | `desktop_screenshot` | Capture `screen`, `active`, `window`, `area`, `ref`, or `background` with optional Set-of-Marks `[ref]` badges, `0..1000` coordinate grid, and `diff_from_last` (including clustered `changed_regions`). |
 | `desktop_windows` | List, focus, minimize, maximize, unmaximize, move/resize, close, or launch desktop windows with unified cross-OS matching and ranking (`window_id`, exact > prefix > word-boundary > substring, visible/active/area tie-breakers) and app policy enforcement. |
@@ -150,6 +150,9 @@ python3 scripts/computer_use_mcp.py --audit-summary /path/to/audit.jsonl --json
 
 # Export a validated replayable JSON workflow from a recorded trace (stdout or atomic --out)
 python3 scripts/computer_use_mcp.py --export-steps /path/to/trace.jsonl --out workflow.json
+
+# Filter a recorded JSONL trace by op/tool, errors, or latency (JSONL stdout, --json summary, or atomic --out)
+python3 scripts/computer_use_mcp.py --filter-trace /path/to/trace.jsonl --op click,type --errors-only --min-ms 25 --out filtered.jsonl
 
 # Non-destructive MCP protocol and live desktop backend check (human-readable or JSON)
 python3 scripts/computer_use_mcp.py --selftest
