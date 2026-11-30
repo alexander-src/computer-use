@@ -1849,7 +1849,7 @@ class TestCLIAndSelftest(unittest.TestCase):
 
         r_help = subprocess.run([sys.executable, script, "--help"], capture_output=True, text=True, timeout=15)
         self.assertEqual(r_help.returncode, 0, msg=r_help.stderr)
-        for token in ("--version", "--selftest", "--doctor", "--json", "--bench", "--replay-dry-run"):
+        for token in ("--version", "--selftest", "--doctor", "--schema", "--json", "--bench", "--replay-dry-run"):
             self.assertIn(token, r_help.stdout)
 
         r_bad = subprocess.run([sys.executable, script, "--json"], capture_output=True, text=True, timeout=15)

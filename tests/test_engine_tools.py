@@ -793,7 +793,7 @@ class TestDesktopScreenshotAndObserve(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unsupported observe mode"):
             eng_hr.tool_observe({"mode": "invalid"})
         with self.assertRaisesRegex(ValueError, "Unsupported observe scope"):
-            eng_hr.tool_observe({"scope": "window"})
+            eng_hr.tool_observe({"scope": "monitor"})
 
 
 class TestDesktopActAndCoordResolution(unittest.TestCase):

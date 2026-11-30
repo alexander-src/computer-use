@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import copy
 from datetime import datetime, timezone
 import importlib
 import json
@@ -2139,12 +2140,15 @@ class DesktopEngine:
 
     def tool_observe(self, args: dict[str, Any]) -> list[dict[str, Any]]:
         if _opt_bool(args.get("background"), False):
-            return self.tool_screenshot({
+            ss_args: dict[str, Any] = {
                 "background": True,
                 "grid": _opt_bool(args.get("grid"), True),
                 "max_width": _opt_int(args.get("max_width"), 896),
                 "quality": _opt_int(args.get("quality"), 62),
-            })
+            }
+            if args.get("area") is not None:
+                ss_args["area"] = args.get("area")
+            return self.tool_screenshot(ss_args)
 
         t0 = time.perf_counter()
         mode = _opt_str(args.get("mode"), "hybrid").lower() or "hybrid"
@@ -2154,13 +2158,29 @@ class DesktopEngine:
         diff_opt = args.get("diff") if args.get("diff") is not None else "auto"
         ss_opt = args.get("screenshot") if args.get("screenshot") is not None else "auto"
         scope = _opt_str(args.get("scope"), "screen").lower() or "screen"
-        if scope not in ("screen", "active"):
+        if scope not in ("screen", "active", "window", "area"):
             raise ValueError(f"Unsupported observe scope: {scope!r}")
+        area = self._parse_area(args.get("area"), required=(scope == "area"))
         max_elements = _opt_int(args.get("max_elements"), 100)
         max_width = _opt_int(args.get("max_width"), 896)
         quality = _opt_int(args.get("quality"), 62)
         want_ocr_lines = _opt_bool(args.get("ocr_lines"), False)
         want_ocr = _opt_bool(args.get("ocr"), False) or want_ocr_lines or (mode == "ocr")
+
+        # Window observation is read-only (consistent with desktop_windows(list) and desktop_screenshot(window)).
+        target_win: dict[str, Any] | None = None
+        win_rect: tuple[int, int, int, int] | None = None
+        if scope == "window":
+            target_win = self.windows.find_window(
+                window_id=args.get("window_id"),
+                app=args.get("app"),
+                title=args.get("title"),
+            )
+            if target_win is None:
+                raise ValueError("Target window not found for scope='window'")
+            win_rect = (int(target_win["x"]), int(target_win["y"]), int(target_win["w"]), int(target_win["h"]))
+            if win_rect[2] <= 0 or win_rect[3] <= 0:
+                raise ValueError(f"Target window {target_win.get('app')!r} has degenerate bounds {win_rect!r}")
 
         st = self.windows.state()
         win_ms = (time.perf_counter() - t0) * 1000.0
@@ -2185,8 +2205,9 @@ class DesktopEngine:
             lines.append(f"OPEN_APPS ({len(st['windows'])}): {summary}")
 
         ax_res: dict[str, Any] | None = None
+        a11y_target = target_win if target_win is not None else active
         if mode in ("hybrid", "ax"):
-            ax_res = self._a11y_snapshot(active, find=find_q, max_elements=max_elements, diff=diff_opt)
+            ax_res = self._a11y_snapshot(a11y_target, find=find_q, max_elements=max_elements, diff=diff_opt)
             kind = "AX_DIFF (prior [ref] IDs still valid)" if ax_res["is_diff"] else f"AX_REFS ({len(ax_res['elements'])})"
             lines.append(f"{kind} | AX_MS: {ax_res['elapsed_ms']}")
             lines.append(ax_res["formatted"])
@@ -2209,12 +2230,44 @@ class DesktopEngine:
         else:
             want_ss = (mode == "vision") or (mode == "hybrid" and n_ax < 5 and not auto_ocr)
 
+        has_roi = (area is not None) or (scope in ("window", "area"))
         content: list[dict[str, Any]] = []
         frame: Frame | None = None
         if want_ss or want_ocr:
-            active_rect = (int(active["x"]), int(active["y"]), int(active["w"]), int(active["h"])) if (scope == "active" and active) else None
             if self.capture.backend != "unavailable":
-                frame = self._capture_screen(scope=scope, active_rect=active_rect, include_cursor=want_ss)
+                if scope == "window":
+                    assert target_win is not None and win_rect is not None
+                    frame = self._capture_screen(
+                        scope="window",
+                        window_id=target_win["id"],
+                        active_rect=win_rect,
+                        include_cursor=want_ss,
+                    )
+                    if (frame.origin_x, frame.origin_y, frame.logical_width, frame.logical_height) != win_rect:
+                        frame = crop_frame_logical(frame, win_rect, pad=0)
+                    if area is not None and (frame.origin_x, frame.origin_y, frame.logical_width, frame.logical_height) != area:
+                        frame = crop_frame_logical(frame, area, pad=0)
+                elif area is not None:
+                    frame = self._capture_screen(scope="area", area=area, include_cursor=want_ss)
+                    if (frame.origin_x, frame.origin_y, frame.logical_width, frame.logical_height) != area:
+                        frame = crop_frame_logical(frame, area, pad=0)
+                else:
+                    active_rect = (int(active["x"]), int(active["y"]), int(active["w"]), int(active["h"])) if (scope == "active" and active) else None
+                    frame = self._capture_screen(scope=scope, active_rect=active_rect, include_cursor=want_ss)
+
+        if has_roi:
+            if frame is not None:
+                rx, ry, rw, rh = frame.origin_x, frame.origin_y, frame.logical_width, frame.logical_height
+            elif area is not None:
+                rx, ry, rw, rh = area
+            elif win_rect is not None:
+                rx, ry, rw, rh = win_rect
+            else:
+                rx, ry, rw, rh = vx, vy, sw, sh
+            roi_line = f"ROI: [{rx},{ry},{rw}x{rh}]"
+            if target_win is not None:
+                roi_line += f" | TARGET_WINDOW: {target_win['app']} {target_win['title'][:60]!r} (id={target_win['id']})"
+            lines.append(roi_line)
 
         ocr_word_count = 0
         if want_ocr and frame is not None:
@@ -3679,7 +3732,17 @@ TOOLS: list[dict[str, Any]] = [
                 "find": {"type": "string", "description": "Filter AX/OCR elements and text by substring."},
                 "diff": {"oneOf": [{"type": "string", "enum": ["auto"]}, {"type": "boolean"}], "default": "auto"},
                 "screenshot": {"oneOf": [{"type": "string", "enum": ["auto"]}, {"type": "boolean"}], "default": "auto"},
-                "scope": {"type": "string", "enum": ["screen", "active"], "default": "screen"},
+                "scope": {"type": "string", "enum": ["screen", "active", "window", "area"], "default": "screen"},
+                "area": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "minItems": 4,
+                    "maxItems": 4,
+                    "description": "Optional logical screen ROI [x, y, w, h] to crop before OCR/screenshot; OCR coordinates remain in full logical screen space.",
+                },
+                "window_id": {"type": "string", "description": "Target window ID when scope='window' (read-only observation)."},
+                "app": {"type": "string", "description": "Target application name substring when scope='window' (read-only observation)."},
+                "title": {"type": "string", "description": "Target window title substring when scope='window' (read-only observation)."},
                 "annotate": {"type": "boolean", "description": "Draw Set-of-Marks [ref] badges on screenshot."},
                 "grid": {"type": "boolean", "description": "Draw 0..1000 normalized coordinate grid on screenshot."},
                 "max_elements": {"type": "integer", "default": 100},
@@ -4291,6 +4354,23 @@ def run_replay_dry_run(path: str, *, as_json: bool = False) -> int:
     return 0 if report["ok"] else 1
 
 
+def export_mcp_schema() -> dict[str, Any]:
+    """Return the machine-readable MCP server and tool schema payload matching tools/list."""
+    return {
+        "server": SERVER_NAME,
+        "version": SERVER_VERSION,
+        "protocol_version": PROTOCOL_VERSION,
+        "tool_count": len(TOOLS),
+        "tools": copy.deepcopy(TOOLS),
+    }
+
+
+def run_schema() -> int:
+    """Print the MCP tool schema JSON non-destructively without initializing desktop backends."""
+    print(json.dumps(export_mcp_schema(), indent=2))
+    return 0
+
+
 def run_doctor(*, as_json: bool = False, **kwargs: Any) -> int:
     """Run non-destructive host diagnostics and return 0 when core runtime checks pass."""
     return _run_doctor_impl(
@@ -4309,6 +4389,7 @@ def main() -> None:
     parser.add_argument("-V", "--version", action="version", version=f"{SERVER_NAME} {SERVER_VERSION}")
     parser.add_argument("--selftest", action="store_true", help="Run non-destructive protocol and backend checks")
     parser.add_argument("--doctor", action="store_true", help="Run non-destructive host environment and dependency diagnostics")
+    parser.add_argument("--schema", action="store_true", help="Export MCP server and tool JSON Schema matching tools/list")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output for --selftest, --bench, --doctor, or --replay-dry-run")
     parser.add_argument("--bench", action="store_true", help="Run non-destructive latency benchmarks")
     parser.add_argument("--replay-dry-run", metavar="TRACE_JSONL", default=None, help="Validate a recorded JSONL action trace file without executing actions")
@@ -4317,25 +4398,27 @@ def main() -> None:
     args = parser.parse_args()
 
     json_modes = sum(bool(x) for x in (args.selftest, args.bench, args.doctor, args.replay_dry_run is not None))
-    if args.json and json_modes == 0:
+    if args.json and json_modes == 0 and not args.schema:
         parser.error("--json requires --selftest, --bench, --doctor, or --replay-dry-run")
-    if args.json and json_modes > 1:
+    if args.json and (json_modes + (1 if args.schema else 0)) > 1:
         parser.error("--json cannot combine --selftest, --bench, --doctor, and --replay-dry-run")
 
-    if (args.doctor or args.replay_dry_run is not None) and not (args.selftest or args.bench or args.demo_cursor):
+    if (args.schema or args.doctor or args.replay_dry_run is not None) and not (args.selftest or args.bench or args.demo_cursor):
         try:
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
             sys.stderr.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
         rc = 0
+        if args.schema:
+            rc |= run_schema()
         if args.doctor:
             rc |= run_doctor(as_json=args.json)
         if args.replay_dry_run is not None:
             rc |= run_replay_dry_run(args.replay_dry_run, as_json=args.json)
         sys.exit(rc)
 
-    if args.selftest or args.bench or args.demo_cursor or args.doctor or args.replay_dry_run is not None:
+    if args.selftest or args.bench or args.demo_cursor or args.schema or args.doctor or args.replay_dry_run is not None:
         # Prevent Windows cp1252 UnicodeEncodeError when printing non-ASCII window titles
         try:
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -4343,6 +4426,8 @@ def main() -> None:
         except Exception:
             pass
         rc = 0
+        if args.schema:
+            rc |= run_schema()
         if args.doctor:
             rc |= run_doctor(as_json=args.json)
         if args.replay_dry_run is not None:
