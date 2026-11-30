@@ -129,7 +129,7 @@ Pass `background: true` (after `desktop_background`) to automate apps without mo
 ## Testing and Diagnostics
 
 ```bash
-# Print server name and version (e.g. computer-use 2.14.0)
+# Print server name and version (e.g. computer-use 2.15.0)
 python3 scripts/computer_use_mcp.py --version
 
 # Non-destructive host dependency, OCR, permission, and config diagnostics (text or JSON)
@@ -186,7 +186,7 @@ python3 scripts/computer_use_mcp.py --demo-cursor
 python3 -m unittest discover -s tests -v
 ```
 
-See [CHANGELOG.md](CHANGELOG.md) for release history (current release: `v2.14.0`). Set `COMPUTER_USE_ALLOW_APPS` and `COMPUTER_USE_DENY_APPS` (comma-separated case-insensitive glob or substring patterns; deny rules always take precedence over allow rules) to restrict which apps and commands can be launched, focused, attached, or controlled. Set `COMPUTER_USE_AUDIT_LOG=/path/to/audit.jsonl` to log tool calls, policy denials, and latency (bounded by `COMPUTER_USE_AUDIT_MAX_BYTES`, default 5 MiB, and `COMPUTER_USE_AUDIT_BACKUPS`, default 3). Set `COMPUTER_USE_TRACE_FILE=/path/to/trace.jsonl` (or pass `trace: true` on `desktop_act`) to append redacted JSONL action traces. Set `COMPUTER_USE_MAX_CLIPBOARD_BYTES` (default 4 MiB) to adjust the clipboard write cap. Set `COMPUTER_USE_OVERLAY=0` or `COMPUTER_USE_SMOOTH_CURSOR=0` to disable the custom cursor overlay or smooth glide. Set `COMPUTER_USE_HOT_RELOAD=0` to disable automatic in-process script reload on disk updates. Set `COMPUTER_USE_ENABLE_SCREENREADER=1` on Linux only if you want `org.a11y.Status.ScreenReaderEnabled` toggled on for Chromium/Electron AT-SPI2 trees (restored on exit).
+See [CHANGELOG.md](CHANGELOG.md) for release history (current release: `v2.15.0`). Set `COMPUTER_USE_ALLOW_APPS` and `COMPUTER_USE_DENY_APPS` (comma-separated case-insensitive glob or substring patterns; deny rules always take precedence over allow rules) to restrict which apps and commands can be launched, focused, attached, or controlled. Set `COMPUTER_USE_AUDIT_LOG=/path/to/audit.jsonl` to log tool calls, policy denials, and latency (bounded by `COMPUTER_USE_AUDIT_MAX_BYTES`, default 5 MiB, and `COMPUTER_USE_AUDIT_BACKUPS`, default 3). Set `COMPUTER_USE_TRACE_FILE=/path/to/trace.jsonl` (or pass `trace: true` on `desktop_act`) to append redacted JSONL action traces. Set `COMPUTER_USE_MAX_CLIPBOARD_BYTES` (default 4 MiB) to adjust the clipboard write cap. Set `COMPUTER_USE_OVERLAY=0` or `COMPUTER_USE_SMOOTH_CURSOR=0` to disable the custom cursor overlay or smooth glide. Set `COMPUTER_USE_HOT_RELOAD=0` to disable automatic in-process script reload on disk updates. Set `COMPUTER_USE_ENABLE_SCREENREADER=1` on Linux only if you want `org.a11y.Status.ScreenReaderEnabled` toggled on for Chromium/Electron AT-SPI2 trees (restored on exit).
 
 ## Limitations
 
