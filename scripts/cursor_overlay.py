@@ -192,6 +192,9 @@ class _WaylandLayerOverlay:
         self._sock: socket.socket | None = None
         self._rx_buf = b""
         self._next_id = 2
+        self._reg_id = 0
+        self._sync_id = 0
+        self._sync_done = False
         self._globals: dict[str, tuple[int, int]] = {}
         self._shm_id = 0
         self._surface_id = 0
@@ -239,7 +242,11 @@ class _WaylandLayerOverlay:
             return
         first = True
         while not self._closed:
-            r, _, _ = select.select([self._sock], [], [], timeout if first else 0.0)
+            try:
+                r, _, _ = select.select([self._sock], [], [], timeout if first else 0.0)
+            except (OSError, ValueError):
+                self._closed = True
+                return
             first = False
             if not r:
                 break
@@ -266,21 +273,32 @@ class _WaylandLayerOverlay:
                 payload = buf[off + 8 : off + sz]
                 off += sz
                 self._handle_event(oid, op, payload)
+                if self._closed:
+                    return
             self._rx_buf = buf[off:]
 
     def _handle_event(self, oid: int, op: int, payload: bytes) -> None:
         if oid == 1 and op == 0:  # wl_display.error
             self._closed = True
             return
-        if oid == self._reg_id and op == 0:  # wl_registry.global
+        if self._reg_id and oid == self._reg_id and op == 0:  # wl_registry.global
+            if len(payload) < 8:
+                self._closed = True
+                return
             name, slen = struct.unpack_from("<II", payload, 0)
-            iface = payload[8 : 8 + slen - 1].decode("utf-8", "replace")
             pad = (slen + 3) & ~3
+            if slen == 0 or 8 + pad + 4 > len(payload):
+                self._closed = True
+                return
+            iface = payload[8 : 8 + slen - 1].decode("utf-8", "replace")
             ver = struct.unpack_from("<I", payload, 8 + pad)[0]
             self._globals[iface] = (name, ver)
-        elif oid == self._sync_id and op == 0:
+        elif self._sync_id and oid == self._sync_id and op == 0:
             self._sync_done = True
-        elif oid == self._layer_id and op == 0:  # zwlr_layer_surface_v1.configure
+        elif self._layer_id and oid == self._layer_id and op == 0:  # zwlr_layer_surface_v1.configure
+            if len(payload) < 12:
+                self._closed = True
+                return
             serial, cw, ch = struct.unpack_from("<III", payload, 0)
             if cw > 0 and ch > 0 and (cw != self._w or ch != self._h):
                 self._w, self._h = cw, ch
@@ -288,7 +306,7 @@ class _WaylandLayerOverlay:
                     self._needs_realloc = True
             self._send(_wl_msg(self._layer_id, 6, struct.pack("<I", serial)))  # ack_configure
             self._configured = True
-        elif oid == self._layer_id and op == 1:  # closed
+        elif self._layer_id and oid == self._layer_id and op == 1:  # closed
             self._closed = True
         elif oid in self._buffers and op == 0:  # wl_buffer.release
             self._buf_busy[self._buffers.index(oid)] = False
@@ -336,27 +354,35 @@ class _WaylandLayerOverlay:
         stride = w * 4
         self._frame_size = stride * h
         total = self._frame_size * 2
-        self._memfd = os.memfd_create("agcu_overlay", os.MFD_CLOEXEC)
-        os.ftruncate(self._memfd, total)
-        self._mm = mmap.mmap(self._memfd, total, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+        try:
+            self._memfd = os.memfd_create("agcu_overlay", os.MFD_CLOEXEC)
+            os.ftruncate(self._memfd, total)
+            self._mm = mmap.mmap(self._memfd, total, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
 
-        self._pool_id = self._alloc_id()
-        self._send(_wl_msg(self._shm_id, 0, struct.pack("<Ii", self._pool_id, total)), fds=[self._memfd])
-        if self._closed:
+            self._pool_id = self._alloc_id()
+            self._send(_wl_msg(self._shm_id, 0, struct.pack("<Ii", self._pool_id, total)), fds=[self._memfd])
+            if self._closed:
+                self._destroy_shm()
+                return False
+
+            for idx in range(2):
+                bid = self._alloc_id()
+                offset = idx * self._frame_size
+                self._send(_wl_msg(self._pool_id, 0, struct.pack("<IiiiiI", bid, offset, w, h, stride, 0)))
+                if self._closed:
+                    self._destroy_shm()
+                    return False
+                self._buffers.append(bid)
+                view = memoryview(self._mm)[offset : offset + self._frame_size]
+                self._views.append(view)
+                self._surfaces.append(cairo.ImageSurface.create_for_data(view, cairo.FORMAT_ARGB32, w, h, stride))
+                del view
+            self._buf_w, self._buf_h = w, h
+            self._needs_realloc = False
+            return True
+        except Exception:
+            self._destroy_shm()
             return False
-
-        for idx in range(2):
-            bid = self._alloc_id()
-            offset = idx * self._frame_size
-            self._send(_wl_msg(self._pool_id, 0, struct.pack("<IiiiiI", bid, offset, w, h, stride, 0)))
-            self._buffers.append(bid)
-            view = memoryview(self._mm)[offset : offset + self._frame_size]
-            self._views.append(view)
-            self._surfaces.append(cairo.ImageSurface.create_for_data(view, cairo.FORMAT_ARGB32, w, h, stride))
-            del view
-        self._buf_w, self._buf_h = w, h
-        self._needs_realloc = False
-        return True
 
     def _connect(self) -> bool:
         try:
@@ -924,13 +950,16 @@ class _MacAppKitOverlayProxy:
 
     SIZE = _WIN_OV_SIZE
 
-    def __init__(self) -> None:
+    def __init__(self, stop_event: threading.Event | None = None) -> None:
         self.ready = False
         self._proc: subprocess.Popen | None = None
+        self._stop_event = stop_event
         self._init()
 
     def _init(self) -> None:
         if sys.platform != "darwin":
+            return
+        if self._stop_event is not None and self._stop_event.is_set():
             return
         try:
             env = os.environ.copy()
@@ -947,9 +976,13 @@ class _MacAppKitOverlayProxy:
                 return
             deadline = time.monotonic() + 4.0
             while time.monotonic() < deadline:
+                if self._stop_event is not None and self._stop_event.is_set():
+                    break
                 if self._proc.poll() is not None:
                     break
                 r, _, _ = select.select([self._proc.stdout], [], [], 0.05)
+                if self._stop_event is not None and self._stop_event.is_set():
+                    break
                 if r:
                     raw_line = self._proc.stdout.readline()
                     if not raw_line:
@@ -1307,6 +1340,7 @@ class CursorOverlay:
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._stop = threading.Event()
+        self._closing = False
         self._thread: threading.Thread | None = None
         self._backend_name = "disabled" if not self._enabled else "lazy"
         self._cx = 0.0
@@ -1333,14 +1367,18 @@ class CursorOverlay:
             return self._active_rect
 
     def _ensure_started(self) -> None:
-        if not self._enabled or self._thread is not None:
-            return
-        if sys.platform not in ("win32", "darwin") and not os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("DISPLAY"):
-            self._backend_name = "headless"
-            return
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._run_loop, name="agcu-cursor-overlay", daemon=True)
-        self._thread.start()
+        with self._lock:
+            if not self._enabled or self._closing or self._thread is not None:
+                return
+            if sys.platform not in ("win32", "darwin") and not os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("DISPLAY"):
+                self._backend_name = "headless"
+                return
+            stop_ev = threading.Event()
+            self._stop = stop_ev
+            self._wake.clear()
+            t = threading.Thread(target=self._run_loop, args=(stop_ev,), name="agcu-cursor-overlay", daemon=True)
+            self._thread = t
+            t.start()
 
     def show_move(self, x: float, y: float, label: str = "AI") -> None:
         if not self._enabled:
@@ -1353,7 +1391,7 @@ class CursorOverlay:
             self._label = label
             self._last_active = time.monotonic()
             self._active_rect = (int(x) - 28, int(y) - 28, 190, 90)
-        self._wake.set()
+            self._wake.set()
 
     def glide_to(self, x: float, y: float, *, label: str = "AI", duration_ms: int = 50, from_pos: tuple[float, float] | None = None) -> None:
         """Non-blocking (~0.005 ms) smooth curved cursor glide interpolated at 120Hz in the overlay thread."""
@@ -1370,18 +1408,21 @@ class CursorOverlay:
             else:
                 sx, sy = tx, ty
             dist = math.hypot(tx - sx, ty - sy)
+            dest_rect = (int(tx) - 36, int(ty) - 36, 200, 100)
             if duration_ms <= 0 or dist < 6.0:
                 self._cx, self._cy = tx, ty
                 self._anim_dur = 0.0
+                self._active_rect = dest_rect
             else:
                 self._anim_sx, self._anim_sy = sx, sy
                 self._anim_tx, self._anim_ty = tx, ty
                 self._anim_t0 = now
                 self._anim_dur = max(0.018, min(0.18, float(duration_ms) / 1000.0))
+                start_rect = (int(sx) - 36, int(sy) - 36, 200, 100)
+                self._active_rect = _rect_union(start_rect, dest_rect)
             self._label = label
             self._last_active = now
-            self._active_rect = (int(tx) - 36, int(ty) - 36, 200, 100)
-        self._wake.set()
+            self._wake.set()
 
     def show_click(self, x: float, y: float, *, button: str = "left", double: bool = False) -> None:
         if not self._enabled:
@@ -1407,27 +1448,35 @@ class CursorOverlay:
             self._last_active = now
             self._ripples.append(_Ripple(x=float(x), y=float(y), started_at=now, color=color_map.get(button, color_map["left"]), double=double))
             self._ripples = self._ripples[-6:]
-            self._active_rect = (int(x) - 52, int(y) - 52, 210, 120)
-        self._wake.set()
+            click_rect = (int(x) - 52, int(y) - 52, 210, 120)
+            self._active_rect = _rect_union(self._active_rect, click_rect) if self._anim_dur > 0 else click_rect
+            self._wake.set()
 
     def hide(self) -> None:
         with self._lock:
             self._last_active = 0.0
             self._ripples.clear()
             self._active_rect = None
-        self._wake.set()
+            self._wake.set()
 
     def close(self) -> None:
-        self._stop.set()
-        self._wake.set()
-        t = self._thread
-        if t is not None and t.is_alive():
-            t.join(timeout=0.5)
-        self._thread = None
         with self._lock:
+            self._closing = True
+            self._stop.set()
+            self._wake.set()
             self._active_rect = None
+            t = self._thread
+        if t is not None and t is not threading.current_thread() and t.is_alive():
+            t.join(timeout=2.0)
+        with self._lock:
+            if self._thread is t and (t is None or not t.is_alive()):
+                self._thread = None
+            self._closing = False
 
     def _create_backend(self):
+        stop_ev = self._stop
+        if stop_ev.is_set():
+            return None
         if sys.platform == "win32":
             b = _Win32LayeredOverlay()
             if b.ready:
@@ -1436,7 +1485,7 @@ class CursorOverlay:
             self._backend_name = "unavailable"
             return None
         if sys.platform == "darwin":
-            b = _MacAppKitOverlayProxy()
+            b = _MacAppKitOverlayProxy(stop_event=stop_ev)
             if b.ready:
                 self._backend_name = "macos-appkit-overlay"
                 return b
@@ -1450,16 +1499,19 @@ class CursorOverlay:
         self._backend_name = "unavailable"
         return None
 
-    def _run_loop(self) -> None:
-        backend = self._create_backend()
-        if backend is None:
-            return
+    def _run_loop(self, stop_ev: threading.Event | None = None) -> None:
+        stop_event = stop_ev if stop_ev is not None else self._stop
+        backend = None
         try:
+            backend = self._create_backend()
+            if backend is None:
+                return
             was_visible = False
-            while not self._stop.is_set():
+            while not stop_event.is_set():
                 now = time.monotonic()
                 gliding = False
                 with self._lock:
+                    self._wake.clear()
                     if self._anim_dur > 0.0:
                         t = (now - self._anim_t0) / self._anim_dur
                         if t >= 1.0:
@@ -1496,20 +1548,28 @@ class CursorOverlay:
                 if is_visible or was_visible:
                     rect = backend.render(cx, cy, alpha, label, ripples, now)
                     with self._lock:
-                        self._active_rect = rect
+                        if not self._wake.is_set():
+                            self._active_rect = rect
                     was_visible = is_visible
 
+                if stop_event.is_set():
+                    break
                 if gliding or ripples or (0.0 < alpha < 1.0):
                     self._wake.wait(timeout=0.008)
-                    self._wake.clear()
                 elif is_visible:
                     self._wake.wait(timeout=0.04)
-                    self._wake.clear()
                 else:
                     self._wake.wait(timeout=1.0)
-                    self._wake.clear()
         finally:
-            backend.close()
+            if backend is not None:
+                try:
+                    backend.close()
+                except Exception:
+                    pass
+            if stop_event.is_set():
+                with self._lock:
+                    if self._thread is threading.current_thread():
+                        self._thread = None
 
 
 if __name__ == "__main__":
