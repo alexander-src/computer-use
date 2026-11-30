@@ -29,6 +29,7 @@ import struct
 import subprocess
 import sys
 import time
+import weakref
 from typing import Any, Callable
 
 import numpy as np
@@ -137,18 +138,37 @@ def blit_pill_digits_bgra(
         cx += 6
 
 
+def _register_weak_atexit(obj: Any, method_name: str) -> None:
+    """Register an atexit cleanup callback via weakref so instances are never pinned in memory."""
+    ref = weakref.ref(obj)
+
+    def _cleanup() -> None:
+        inst = ref()
+        if inst is not None:
+            try:
+                getattr(inst, method_name)()
+            except Exception:
+                pass
+
+    atexit.register(_cleanup)
+
+
 def parse_win_key_combo(keys: str | list[str]) -> list[tuple[str, int]]:
-    """Parse 'ctrl+shift+t', 'ctrl++', or ['win', 'r'] into [(name, vk_code), ...]."""
+    """Parse 'ctrl+shift+t', 'ctrl++', or ['win', 'r'] into deduplicated [(name, vk_code), ...]."""
     from uinput_driver import _split_combo_tokens
 
     raw = _split_combo_tokens(keys)
     if not raw:
         raise ValueError("Empty key specification")
     out: list[tuple[str, int]] = []
+    seen_vks: set[int] = set()
     for tok in raw:
         low = tok.lower()
         if low in WIN_VK_CODES:
-            out.append((low, WIN_VK_CODES[low]))
+            vk = WIN_VK_CODES[low]
+            if vk not in seen_vks:
+                out.append((low, vk))
+                seen_vks.add(vk)
         else:
             raise ValueError(f"Unknown Windows key name: {tok!r}")
     return out
@@ -493,21 +513,34 @@ class WinWindowManager:
 
     def find_window(self, *, window_id: str | None = None, app: str | None = None, title: str | None = None) -> dict[str, Any] | None:
         wins = self.state()["windows"]
-        if window_id:
+        if window_id is not None and str(window_id) != "":
+            wid = str(window_id)
             for w in wins:
-                if w["id"] == str(window_id):
+                if w["id"] == wid:
                     return w
-        if app:
-            q = app.lower()
-            for w in wins:
-                if q in w["app"].lower():
-                    return w
-        if title:
-            q = title.lower()
-            for w in wins:
-                if q in w["title"].lower():
-                    return w
-        return None
+            return None
+        app_q = app.strip().lower() if app else ""
+        title_q = title.strip().lower() if title else ""
+        if not app_q and not title_q:
+            return None
+        matches: list[tuple[int, dict[str, Any]]] = []
+        for w in wins:
+            w_app = (w.get("app") or "").lower()
+            w_title = (w.get("title") or "").lower()
+            if app_q and app_q not in w_app:
+                continue
+            if title_q and title_q not in w_title:
+                continue
+            score = 0
+            if app_q and w_app == app_q:
+                score += 2
+            if title_q and w_title == title_q:
+                score += 2
+            matches.append((score, w))
+        if not matches:
+            return None
+        matches.sort(key=lambda item: item[0], reverse=True)
+        return matches[0][1]
 
     def control(
         self,
@@ -687,11 +720,14 @@ class WinInputDriver:
         if x is not None and y is not None:
             pos = self.move(x, y)
             time.sleep(0.006)
-        mod_vks = [WIN_VK_CODES[m.lower()] for m in (modifiers or []) if m.lower() in WIN_VK_CODES]
-        if mod_vks:
-            self._send([self._key_inp(vk, False) for vk in mod_vks])
-            time.sleep(0.006)
+        mod_vks = list(dict.fromkeys(WIN_VK_CODES[m.lower()] for m in (modifiers or []) if m.lower() in WIN_VK_CODES))
+        pressed_mods: list[int] = []
         try:
+            if mod_vks:
+                for vk in mod_vks:
+                    self._send([self._key_inp(vk, False)])
+                    pressed_mods.append(vk)
+                time.sleep(0.006)
             for i in range(max(1, int(count))):
                 self._send([INPUT(type=self.INPUT_MOUSE, mi=MOUSEINPUT(0, 0, 0, down_f, 0, 0))])
                 time.sleep(0.008)
@@ -699,9 +735,9 @@ class WinInputDriver:
                 if i + 1 < count:
                     time.sleep(0.040)
         finally:
-            if mod_vks:
+            if pressed_mods:
                 time.sleep(0.005)
-                self._send([self._key_inp(vk, True) for vk in reversed(mod_vks)])
+                self._send([self._key_inp(vk, True) for vk in reversed(pressed_mods)])
         return pos
 
     def drag(
@@ -717,21 +753,24 @@ class WinInputDriver:
         on_step: Callable[[int, int], None] | None = None,
     ) -> tuple[tuple[int, int], tuple[int, int]]:
         b = button.lower()
-        down_f, up_f = {
+        btn_flags = {
             "left": (self.MOUSEEVENTF_LEFTDOWN, self.MOUSEEVENTF_LEFTUP),
             "right": (self.MOUSEEVENTF_RIGHTDOWN, self.MOUSEEVENTF_RIGHTUP),
             "middle": (self.MOUSEEVENTF_MIDDLEDOWN, self.MOUSEEVENTF_MIDDLEUP),
-        }.get(b, (self.MOUSEEVENTF_LEFTDOWN, self.MOUSEEVENTF_LEFTUP))
+        }
+        if b not in btn_flags:
+            raise ValueError(f"Unsupported button: {button!r}")
+        down_f, up_f = btn_flags[b]
         start = self.move(x1, y1)
         if on_step:
             on_step(start[0], start[1])
         time.sleep(0.012)
         self._send([INPUT(type=self.INPUT_MOUSE, mi=MOUSEINPUT(0, 0, 0, down_f, 0, 0))])
-        time.sleep(0.014)
         steps = max(2, min(60, int(steps)))
         dt = max(0.004, (duration_ms / 1000.0) / steps)
         end = start
         try:
+            time.sleep(0.014)
             for i in range(1, steps + 1):
                 t = 0.5 - 0.5 * math.cos(math.pi * i / steps)
                 ix = int(round(x1 + (x2 - x1) * t))
@@ -746,9 +785,6 @@ class WinInputDriver:
         return start, end
 
     def scroll(self, direction: str = "down", clicks: int = 5, *, x: int | None = None, y: int | None = None) -> None:
-        if x is not None and y is not None:
-            self.move(x, y)
-            time.sleep(0.006)
         d = direction.lower()
         n = max(1, min(100, int(clicks)))
         delta = 120 * n
@@ -762,6 +798,9 @@ class WinInputDriver:
             flag, data = self.MOUSEEVENTF_HWHEEL, (-delta) & 0xFFFFFFFF
         else:
             raise ValueError(f"Invalid scroll direction: {direction!r}")
+        if x is not None and y is not None:
+            self.move(x, y)
+            time.sleep(0.006)
         self._send([INPUT(type=self.INPUT_MOUSE, mi=MOUSEINPUT(0, 0, data, flag, 0, 0))])
 
     def _key_inp(self, vk: int, up: bool) -> INPUT:
@@ -773,9 +812,15 @@ class WinInputDriver:
         parsed = parse_win_key_combo(keys)
         vks = [vk for _, vk in parsed]
         for i in range(max(1, int(count))):
-            self._send([self._key_inp(vk, False) for vk in vks])
-            time.sleep(0.008)
-            self._send([self._key_inp(vk, True) for vk in reversed(vks)])
+            pressed: list[int] = []
+            try:
+                for vk in vks:
+                    self._send([self._key_inp(vk, False)])
+                    pressed.append(vk)
+                time.sleep(0.008)
+            finally:
+                if pressed:
+                    self._send([self._key_inp(vk, True) for vk in reversed(pressed)])
             if i + 1 < count:
                 time.sleep(0.025)
 
@@ -1045,7 +1090,7 @@ class WinScreenCapture:
         rc = self._gdiplus.GdiplusStartup(ctypes.byref(self._gdip_token), ctypes.byref(si), None)
         if rc != 0:
             raise RuntimeError(f"GdiplusStartup failed with status {rc}")
-        atexit.register(self._shutdown_gdiplus)
+        _register_weak_atexit(self, "_shutdown_gdiplus")
 
     def _shutdown_gdiplus(self) -> None:
         if self._gdip_token.value:
@@ -1092,18 +1137,30 @@ class WinScreenCapture:
         hdc_scr = self._user32.GetDC(None)
         if not hdc_scr:
             raise RuntimeError("GetDC(None) failed")
-        hdc_mem = self._gdi32.CreateCompatibleDC(hdc_scr)
-        hbmp = self._gdi32.CreateCompatibleBitmap(hdc_scr, w, h)
-        old = self._gdi32.SelectObject(hdc_mem, hbmp)
+        hdc_mem = None
+        hbmp = None
+        old = None
         try:
+            hdc_mem = self._gdi32.CreateCompatibleDC(hdc_scr)
+            if not hdc_mem:
+                raise RuntimeError("CreateCompatibleDC failed")
+            hbmp = self._gdi32.CreateCompatibleBitmap(hdc_scr, w, h)
+            if not hbmp:
+                raise RuntimeError(f"CreateCompatibleBitmap({w}x{h}) failed")
+            old = self._gdi32.SelectObject(hdc_mem, hbmp)
+            if not old:
+                raise RuntimeError("SelectObject failed")
             PW_RENDERFULLCONTENT = 2
             if not self._user32.PrintWindow(hwnd, hdc_mem, PW_RENDERFULLCONTENT):
                 self._user32.PrintWindow(hwnd, hdc_mem, 0)
             rgba = self._read_dib_rgba(hdc_mem, hbmp, w, h)
         finally:
-            self._gdi32.SelectObject(hdc_mem, old)
-            self._gdi32.DeleteObject(hbmp)
-            self._gdi32.DeleteDC(hdc_mem)
+            if hdc_mem and old:
+                self._gdi32.SelectObject(hdc_mem, old)
+            if hbmp:
+                self._gdi32.DeleteObject(hbmp)
+            if hdc_mem:
+                self._gdi32.DeleteDC(hdc_mem)
             self._user32.ReleaseDC(None, hdc_scr)
         return Frame(rgba=rgba, origin_x=rc.left, origin_y=rc.top, width=w, height=h, scale=1.0,
                      backend="win32-printwindow", capture_ms=(time.perf_counter() - t0) * 1000.0)
@@ -1132,10 +1189,19 @@ class WinScreenCapture:
         hdc_scr = self._user32.GetDC(None)
         if not hdc_scr:
             raise RuntimeError("GetDC(None) failed")
-        hdc_mem = self._gdi32.CreateCompatibleDC(hdc_scr)
-        hbmp = self._gdi32.CreateCompatibleBitmap(hdc_scr, w, h)
-        old = self._gdi32.SelectObject(hdc_mem, hbmp)
+        hdc_mem = None
+        hbmp = None
+        old = None
         try:
+            hdc_mem = self._gdi32.CreateCompatibleDC(hdc_scr)
+            if not hdc_mem:
+                raise RuntimeError("CreateCompatibleDC failed")
+            hbmp = self._gdi32.CreateCompatibleBitmap(hdc_scr, w, h)
+            if not hbmp:
+                raise RuntimeError(f"CreateCompatibleBitmap({w}x{h}) failed")
+            old = self._gdi32.SelectObject(hdc_mem, hbmp)
+            if not old:
+                raise RuntimeError("SelectObject failed")
             SRCCOPY_CAPTUREBLT = 0x00CC0020 | 0x40000000
             ok = bool(self._gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_scr, ox, oy, SRCCOPY_CAPTUREBLT))
             if not ok:
@@ -1144,9 +1210,12 @@ class WinScreenCapture:
                 raise RuntimeError("Win32 BitBlt failed (desktop locked or Session 0)")
             rgba = self._read_dib_rgba(hdc_mem, hbmp, w, h)
         finally:
-            self._gdi32.SelectObject(hdc_mem, old)
-            self._gdi32.DeleteObject(hbmp)
-            self._gdi32.DeleteDC(hdc_mem)
+            if hdc_mem and old:
+                self._gdi32.SelectObject(hdc_mem, old)
+            if hbmp:
+                self._gdi32.DeleteObject(hbmp)
+            if hdc_mem:
+                self._gdi32.DeleteDC(hdc_mem)
             self._user32.ReleaseDC(None, hdc_scr)
 
         return Frame(rgba=rgba, origin_x=ox, origin_y=oy, width=w, height=h, scale=1.0,
@@ -1157,8 +1226,8 @@ class WinScreenCapture:
         return frame.rgba[::step, ::step, :3].astype(np.int16, copy=False)
 
     def diff_frames(self, before: Frame, after: Frame, *, ignore_rects: list[tuple[int, int, int, int]] | None = None) -> dict[str, Any]:
-        if before.width != after.width or before.height != after.height:
-            return {"changed_pct": 100.0, "changed_bbox": [after.origin_x, after.origin_y, after.width, after.height]}
+        if before.width != after.width or before.height != after.height or before.rgba.shape[:2] != after.rgba.shape[:2]:
+            return {"changed_pct": 100.0, "changed_bbox": [after.origin_x, after.origin_y, after.logical_width, after.logical_height]}
         step = max(1, min(after.width, after.height) // 180)
         a = before.rgba[::step, ::step, :3].astype(np.int16)
         b = after.rgba[::step, ::step, :3].astype(np.int16)
@@ -1168,10 +1237,11 @@ class WinScreenCapture:
         if changed == 0:
             return {"changed_pct": 0.0, "changed_bbox": None}
         ys, xs = np.nonzero(diff)
-        x0 = after.origin_x + int(xs.min()) * step
-        y0 = after.origin_y + int(ys.min()) * step
-        x1 = after.origin_x + min(after.width, int(xs.max() + 1) * step)
-        y1 = after.origin_y + min(after.height, int(ys.max() + 1) * step)
+        sc = after.scale if after.scale > 0 else 1.0
+        x0 = after.origin_x + int(round((int(xs.min()) * step) / sc))
+        y0 = after.origin_y + int(round((int(ys.min()) * step) / sc))
+        x1 = after.origin_x + int(round(min(after.width, int(xs.max() + 1) * step) / sc))
+        y1 = after.origin_y + int(round(min(after.height, int(ys.max() + 1) * step) / sc))
         return {"changed_pct": round(100.0 * changed / max(1, diff.size), 2), "changed_bbox": [x0, y0, max(1, x1 - x0), max(1, y1 - y0)]}
 
     def diff_from_last(self, frame: Frame, *, ignore_rects: list[tuple[int, int, int, int]] | None = None) -> dict[str, Any] | None:
@@ -1186,11 +1256,12 @@ class WinScreenCapture:
             pct = round(100.0 * changed / max(1, diff.size), 2)
             bbox = None
             if changed > 0:
+                sc = frame.scale if frame.scale > 0 else 1.0
                 ys, xs = np.nonzero(diff)
-                x0 = frame.origin_x + int(xs.min()) * step
-                y0 = frame.origin_y + int(ys.min()) * step
-                x1 = frame.origin_x + min(frame.width, int(xs.max() + 1) * step)
-                y1 = frame.origin_y + min(frame.height, int(ys.max() + 1) * step)
+                x0 = frame.origin_x + int(round((int(xs.min()) * step) / sc))
+                y0 = frame.origin_y + int(round((int(ys.min()) * step) / sc))
+                x1 = frame.origin_x + int(round(min(frame.width, int(xs.max() + 1) * step) / sc))
+                y1 = frame.origin_y + int(round(min(frame.height, int(ys.max() + 1) * step) / sc))
                 bbox = [x0, y0, max(1, x1 - x0), max(1, y1 - y0)]
             res = {"changed_pct": pct, "changed_bbox": bbox}
         self._last_thumb = thumb
@@ -1475,6 +1546,7 @@ class WinA11yTree:
         self._last_window_key = ""
         self._last_lines: dict[int, str] = {}
         self._available = self._init_com()
+        _register_weak_atexit(self, "close")
 
     def _init_com(self) -> bool:
         try:
@@ -1499,14 +1571,15 @@ class WinA11yTree:
                 ctypes.byref(self._IID_IUIAutomation), ctypes.byref(self._uia),
             )
             if hr != 0 or not self._uia.value:
+                self.close()
                 return False
             hr = _com_call(self._uia, 14, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(self._walker))
             if hr != 0 or not self._walker.value:
-                _com_release(self._uia)
-                self._uia = ctypes.c_void_p()
+                self.close()
                 return False
             return True
         except Exception:
+            self.close()
             return False
 
     def _clear_ref_ptrs(self) -> None:
@@ -1944,50 +2017,59 @@ class WinBackgroundSession:
         self._user32.PostMessageW(tgt, self.WM_MOUSEMOVE, 0, lp)
         return int(x), int(y)
 
+    _BG_BUTTON_MSGS = {
+        "left": (WM_LBUTTONDOWN, WM_LBUTTONUP, 0x0001),
+        "right": (WM_RBUTTONDOWN, WM_RBUTTONUP, 0x0002),
+        "middle": (WM_MBUTTONDOWN, WM_MBUTTONUP, 0x0010),
+    }
+
     def click(self, x: int, y: int, *, button: str = "left", count: int = 1) -> tuple[int, int]:
-        tgt, lp = self._resolve_child_and_lparam(x, y)
         b = button.lower()
-        msg_map = {
-            "left": (self.WM_LBUTTONDOWN, self.WM_LBUTTONUP, 0x0001),
-            "right": (self.WM_RBUTTONDOWN, self.WM_RBUTTONUP, 0x0002),
-            "middle": (self.WM_MBUTTONDOWN, self.WM_MBUTTONUP, 0x0010),
-        }
-        down_m, up_m, mk = msg_map.get(b, msg_map["left"])
+        if b not in self._BG_BUTTON_MSGS:
+            raise ValueError(f"Unsupported button: {button!r}")
+        down_m, up_m, mk = self._BG_BUTTON_MSGS[b]
+        tgt, lp = self._resolve_child_and_lparam(x, y)
         self._user32.PostMessageW(tgt, self.WM_MOUSEMOVE, 0, lp)
         for i in range(max(1, int(count))):
             use_down = self.WM_LBUTTONDBLCLK if (b == "left" and i == 1) else down_m
             self._user32.PostMessageW(tgt, use_down, mk, lp)
-            time.sleep(0.01)
-            self._user32.PostMessageW(tgt, up_m, 0, lp)
+            try:
+                time.sleep(0.01)
+            finally:
+                self._user32.PostMessageW(tgt, up_m, 0, lp)
             if i + 1 < count:
                 time.sleep(0.03)
         return int(x), int(y)
 
     def drag(self, x1: int, y1: int, x2: int, y2: int, *, button: str = "left", duration_ms: int = 120, steps: int = 10) -> tuple[tuple[int, int], tuple[int, int]]:
+        b = button.lower()
+        if b not in self._BG_BUTTON_MSGS:
+            raise ValueError(f"Unsupported button: {button!r}")
+        down_m, up_m, mk = self._BG_BUTTON_MSGS[b]
         tgt, lp1 = self._resolve_child_and_lparam(x1, y1)
-        self._user32.PostMessageW(tgt, self.WM_LBUTTONDOWN, 0x0001, lp1)
+        self._user32.PostMessageW(tgt, down_m, mk, lp1)
         steps = max(2, min(40, int(steps)))
         dt = max(0.004, (duration_ms / 1000.0) / steps)
-        for i in range(1, steps + 1):
-            t = i / steps
-            ix = int(round(x1 + (x2 - x1) * t))
-            iy = int(round(y1 + (y2 - y1) * t))
-            pt = _POINT(ix, iy)
-            self._user32.ScreenToClient(tgt, ctypes.byref(pt))
-            lp = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
-            self._user32.PostMessageW(tgt, self.WM_MOUSEMOVE, 0x0001, lp)
-            time.sleep(dt)
-        pt2 = _POINT(int(x2), int(y2))
-        self._user32.ScreenToClient(tgt, ctypes.byref(pt2))
-        lp2 = ((pt2.y & 0xFFFF) << 16) | (pt2.x & 0xFFFF)
-        self._user32.PostMessageW(tgt, self.WM_LBUTTONUP, 0, lp2)
+        last_lp = lp1
+        try:
+            for i in range(1, steps + 1):
+                t = i / steps
+                ix = int(round(x1 + (x2 - x1) * t))
+                iy = int(round(y1 + (y2 - y1) * t))
+                pt = _POINT(ix, iy)
+                self._user32.ScreenToClient(tgt, ctypes.byref(pt))
+                lp = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
+                last_lp = lp
+                self._user32.PostMessageW(tgt, self.WM_MOUSEMOVE, mk, lp)
+                time.sleep(dt)
+            pt2 = _POINT(int(x2), int(y2))
+            self._user32.ScreenToClient(tgt, ctypes.byref(pt2))
+            last_lp = ((pt2.y & 0xFFFF) << 16) | (pt2.x & 0xFFFF)
+        finally:
+            self._user32.PostMessageW(tgt, up_m, 0, last_lp)
         return (int(x1), int(y1)), (int(x2), int(y2))
 
     def scroll(self, direction: str = "down", clicks: int = 5, *, x: int | None = None, y: int | None = None) -> None:
-        wx, wy, ww, wh = self.window_rect()
-        sx = wx + ww // 2 if x is None else int(x)
-        sy = wy + wh // 2 if y is None else int(y)
-        tgt, _ = self._resolve_child_and_lparam(sx, sy)
         d = direction.lower()
         n = max(1, min(100, int(clicks)))
         if d in ("up", "down"):
@@ -1998,6 +2080,10 @@ class WinBackgroundSession:
             delta = (120 * n) if d == "right" else (-120 * n)
         else:
             raise ValueError(f"Invalid scroll direction: {direction!r}")
+        wx, wy, ww, wh = self.window_rect()
+        sx = wx + ww // 2 if x is None else int(x)
+        sy = wy + wh // 2 if y is None else int(y)
+        tgt, _ = self._resolve_child_and_lparam(sx, sy)
         wp = (delta & 0xFFFF) << 16
         # WM_MOUSEWHEEL / WM_MOUSEHWHEEL lParam uses SCREEN coordinates!
         lp = ((sy & 0xFFFF) << 16) | (sx & 0xFFFF)
@@ -2022,11 +2108,15 @@ class WinBackgroundSession:
                 self._user32.PostMessageW(tgt, self.WM_CHAR, u, 1)
 
     def hotkey(self, keys: str | list[str], *, count: int = 1) -> None:
-        tgt = self._kbd_target()
         vks = [vk for _, vk in parse_win_key_combo(keys)]
+        tgt = self._kbd_target()
         for _ in range(max(1, int(count))):
-            for vk in vks:
-                self._user32.PostMessageW(tgt, self.WM_KEYDOWN, vk, self._key_lparam(vk, False))
-            time.sleep(0.008)
-            for vk in reversed(vks):
-                self._user32.PostMessageW(tgt, self.WM_KEYUP, vk, self._key_lparam(vk, True))
+            pressed: list[int] = []
+            try:
+                for vk in vks:
+                    self._user32.PostMessageW(tgt, self.WM_KEYDOWN, vk, self._key_lparam(vk, False))
+                    pressed.append(vk)
+                time.sleep(0.008)
+            finally:
+                for vk in reversed(pressed):
+                    self._user32.PostMessageW(tgt, self.WM_KEYUP, vk, self._key_lparam(vk, True))
