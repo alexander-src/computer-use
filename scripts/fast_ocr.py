@@ -15,13 +15,17 @@ from __future__ import annotations
 import atexit
 import ctypes
 import ctypes.util
+import hashlib
+import io
 import json
 import mmap
 import os
+import select
 import subprocess
 import sys
 import threading
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -30,6 +34,10 @@ import numpy as np
 
 def _normalize_token(s: str) -> str:
     return "".join(ch for ch in s.lower() if ch.isalnum() or ch in ("-", "_", ".", "/"))
+
+
+def _has_alnum(s: str) -> bool:
+    return any(ch.isalnum() for ch in s)
 
 
 def _omp_is_clean() -> bool:
@@ -93,9 +101,9 @@ def match_ocr_phrase(
     q_raw = query.strip().lower()
     if not q_raw or not words:
         return None
-    q_tokens = [t for t in (_normalize_token(p) for p in q_raw.split()) if t]
-    if not q_tokens:
-        q_tokens = q_raw.split()
+    q_norm = [t for t in (_normalize_token(p) for p in q_raw.split()) if _has_alnum(t)]
+    use_raw = not q_norm
+    q_tokens = q_raw.split() if use_raw else q_norm
 
     # Group words into visual lines (words whose vertical centers lie within ~0.7 * median height)
     sorted_w = sorted(words, key=lambda w: (w["y"], w["x"]))
@@ -152,28 +160,45 @@ def match_ocr_phrase(
             qt = q_tokens[0]
             for i in range(n):
                 iso_bonus = 5.0 if _is_isolated(ln, i, i + 1) else 0.0
-                if raw_ln[i] == q_raw or norm_ln[i] == qt:
+                cand = raw_ln[i] if use_raw else norm_ln[i]
+                if raw_ln[i] == q_raw or (cand and cand == qt):
                     consider(100.0 + iso_bonus, [ln[i]], "exact")
-                elif qt and qt in norm_ln[i]:
-                    ratio = len(qt) / max(1, len(norm_ln[i]))
+                elif qt and cand and qt in cand:
+                    ratio = len(qt) / max(1, len(cand))
                     consider(60.0 + ratio * 25.0 + iso_bonus * 0.5, [ln[i]], "substring")
         else:
-            for i in range(0, n - n_qt + 1):
-                window = ln[i:i + n_qt]
+            if use_raw:
+                filtered = [(i, raw_ln[i]) for i in range(n) if raw_ln[i]]
+            else:
+                filtered = [(i, norm_ln[i]) for i in range(n) if _has_alnum(norm_ln[i])]
+            n_f = len(filtered)
+            for i in range(0, n_f - n_qt + 1):
+                matched_indices = [filtered[k][0] for k in range(i, i + n_qt)]
+                orig_start = matched_indices[0]
+                orig_end = matched_indices[-1] + 1
+                span_words = ln[orig_start:orig_end]
                 too_far = False
                 for j in range(n_qt - 1):
-                    gap = window[j + 1]["x"] - (window[j]["x"] + window[j]["w"])
-                    if gap > max(160, window[j]["h"] * 8):
+                    w_a = ln[matched_indices[j]]
+                    w_b = ln[matched_indices[j + 1]]
+                    gap = w_b["x"] - (w_a["x"] + w_a["w"])
+                    if gap > max(160, max(w_a["h"], w_b["h"]) * 8):
                         too_far = True
                         break
+                if not too_far:
+                    for j in range(len(span_words) - 1):
+                        gap = span_words[j + 1]["x"] - (span_words[j]["x"] + span_words[j]["w"])
+                        if gap > max(160, span_words[j]["h"] * 8):
+                            too_far = True
+                            break
                 if too_far:
                     continue
-                wn = norm_ln[i:i + n_qt]
-                iso_bonus = 5.0 if _is_isolated(ln, i, i + n_qt) else 0.0
+                wn = [filtered[k][1] for k in range(i, i + n_qt)]
+                iso_bonus = 5.0 if _is_isolated(ln, orig_start, orig_end) else 0.0
                 if wn == q_tokens:
-                    consider(110.0 + iso_bonus, window, "phrase_exact")
+                    consider(110.0 + iso_bonus, span_words, "phrase_exact")
                 elif all(q_tokens[j] in wn[j] for j in range(n_qt)):
-                    consider(80.0 + iso_bonus * 0.5, window, "phrase_sub")
+                    consider(80.0 + iso_bonus * 0.5, span_words, "phrase_sub")
 
     return best[1] if best else None
 
@@ -230,14 +255,87 @@ class _IsolatedOCRClient:
     OMP_THREAD_LIMIT=1, restoring full 5-15x parallel OCR throughput without restarting the host.
     """
 
-    def __init__(self, workers: int) -> None:
+    def __init__(
+        self,
+        workers: int,
+        *,
+        start_timeout_s: float = 10.0,
+        scan_timeout_s: float = 15.0,
+    ) -> None:
         self._workers = workers
+        self._start_timeout_s = max(0.05, float(start_timeout_s))
+        self._scan_timeout_s = max(0.05, float(scan_timeout_s))
         self._lock = threading.Lock()
-        self._proc: subprocess.Popen[str] | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
         self._fd: int | None = None
         self._mm: mmap.mmap | None = None
         self._buf_size = 0
+        self._rx_buf = bytearray()
         self.tessdata_fast = False
+
+    def _readline_with_timeout_locked(self, stream: Any, timeout_s: float) -> str | None:
+        """Read one newline-terminated UTF-8 line within timeout_s; returns '' on EOF or None on timeout."""
+        deadline = time.monotonic() + max(0.01, float(timeout_s))
+        nl = self._rx_buf.find(b"\n")
+        if nl >= 0:
+            raw = bytes(self._rx_buf[: nl + 1])
+            del self._rx_buf[: nl + 1]
+            return raw.decode("utf-8", errors="replace")
+
+        fd: int | None = None
+        if os.name == "posix" and hasattr(stream, "fileno"):
+            try:
+                cand_fd = stream.fileno()
+                if isinstance(cand_fd, int) and cand_fd >= 0:
+                    fd = cand_fd
+            except (OSError, ValueError, io.UnsupportedOperation):
+                fd = None
+
+        if fd is not None:
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return None
+                ready, _, _ = select.select([fd], [], [], rem)
+                if not ready:
+                    return None
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    if self._rx_buf:
+                        raw = bytes(self._rx_buf)
+                        self._rx_buf.clear()
+                        return raw.decode("utf-8", errors="replace")
+                    return ""
+                self._rx_buf.extend(chunk)
+                nl = self._rx_buf.find(b"\n")
+                if nl >= 0:
+                    raw = bytes(self._rx_buf[: nl + 1])
+                    del self._rx_buf[: nl + 1]
+                    return raw.decode("utf-8", errors="replace")
+
+        # Cross-platform fallback (Windows pipes or mocked streams without a selectable fd)
+        box: list[Any] = []
+        err_box: list[BaseException] = []
+
+        def _reader() -> None:
+            try:
+                box.append(stream.readline())
+            except BaseException as exc:
+                err_box.append(exc)
+
+        t = threading.Thread(target=_reader, daemon=True, name="agcu-ocr-ipc-read")
+        t.start()
+        t.join(timeout=max(0.01, float(timeout_s)))
+        if t.is_alive():
+            return None
+        if err_box:
+            raise err_box[0]
+        if not box:
+            return ""
+        val = box[0]
+        if isinstance(val, bytes):
+            return val.decode("utf-8", errors="replace")
+        return str(val)
 
     def start(self) -> bool:
         with self._lock:
@@ -266,26 +364,23 @@ class _IsolatedOCRClient:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
                     pass_fds=(fd,),
-                    text=True,
                     env=env,
-                    bufsize=1,
+                    bufsize=0,
                 )
+                self._proc = proc
                 assert proc.stdout is not None
-                line = proc.stdout.readline()
+                line = self._readline_with_timeout_locked(proc.stdout, self._start_timeout_s)
                 if not line:
-                    proc.terminate()
-                    self._close_locked()
+                    self._close_locked(force_kill=(line is None))
                     return False
                 meta = json.loads(line)
                 if not meta.get("ready"):
-                    proc.terminate()
-                    self._close_locked()
+                    self._close_locked(force_kill=True)
                     return False
-                self._proc = proc
                 self.tessdata_fast = bool(meta.get("tessdata_fast"))
                 return True
             except Exception:
-                self._close_locked()
+                self._close_locked(force_kill=True)
                 return False
 
     def _ensure_buf_locked(self, nbytes: int) -> int:
@@ -329,21 +424,23 @@ class _IsolatedOCRClient:
                     "sc": scale,
                     "mc": min_conf,
                 }
-                self._proc.stdin.write(json.dumps(req, separators=(",", ":")) + "\n")
+                payload = (json.dumps(req, separators=(",", ":")) + "\n").encode("utf-8")
+                self._proc.stdin.write(payload)
                 self._proc.stdin.flush()
-                line = self._proc.stdout.readline()
+                line = self._readline_with_timeout_locked(self._proc.stdout, self._scan_timeout_s)
                 if not line:
-                    self._close_locked()
+                    self._close_locked(force_kill=(line is None))
                     return None
                 resp = json.loads(line)
                 if resp.get("ok"):
                     return resp.get("words", [])
                 return None
             except Exception:
-                self._close_locked()
+                self._close_locked(force_kill=True)
                 return None
 
-    def _close_locked(self) -> None:
+    def _close_locked(self, *, force_kill: bool = False) -> None:
+        self._rx_buf.clear()
         proc = self._proc
         self._proc = None
         if proc is not None:
@@ -357,13 +454,28 @@ class _IsolatedOCRClient:
                     proc.stdout.close()
             except Exception:
                 pass
-            try:
-                proc.wait(timeout=0.5)
-            except Exception:
+            if force_kill:
                 try:
                     proc.kill()
                 except Exception:
                     pass
+                try:
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    pass
+            else:
+                try:
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=0.3)
+                    except Exception:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=0.5)
+                        except Exception:
+                            pass
         mm = self._mm
         self._mm = None
         self._buf_size = 0
@@ -389,6 +501,7 @@ class FastOCR:
     """Parallel libtesseract OCR engine with lazy pool init, OMP isolation fallback, and frame caching."""
 
     def __init__(self, workers: int | None = None) -> None:
+        self._scan_lock = threading.Lock()
         self._lock = threading.Lock()
         self._workers = workers or max(2, min(8, os.cpu_count() or 4))
         self._lib = None
@@ -401,7 +514,17 @@ class FastOCR:
         self._cache_fp: bytes | None = None
         self._cache_rect: tuple[int, int, int, int, float, float] | None = None
         self._cache_words: list[dict[str, Any]] = []
-        atexit.register(self.close)
+        ref = weakref.ref(self)
+
+        def _cleanup() -> None:
+            inst = ref()
+            if inst is not None:
+                try:
+                    inst.close()
+                except Exception:
+                    pass
+
+        atexit.register(_cleanup)
 
     def _find_lib(self) -> str | None:
         if sys.platform == "win32":
@@ -455,6 +578,77 @@ class FastOCR:
         t = threading.Thread(target=self._ensure_init, daemon=True, name="agcu-ocr-prewarm")
         t.start()
 
+    def _init_inprocess_locked(
+        self,
+    ) -> tuple[bool, tuple[_IsolatedOCRClient | None, ThreadPoolExecutor | None, Any, list[int]] | None]:
+        """Initialize in-process libtesseract handles while holding self._lock."""
+        os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+        lib = None
+        apis: list[int] = []
+        try:
+            _silence_leptonica()
+            path = self._find_lib()
+            if not path:
+                self._available = False
+                return False, None
+            lib = ctypes.CDLL(path)
+            lib.TessBaseAPICreate.argtypes = []
+            lib.TessBaseAPICreate.restype = ctypes.c_void_p
+            lib.TessBaseAPIInit3.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+            lib.TessBaseAPIInit3.restype = ctypes.c_int
+            lib.TessBaseAPISetVariable.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+            lib.TessBaseAPISetVariable.restype = ctypes.c_bool
+            lib.TessBaseAPISetPageSegMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib.TessBaseAPISetPageSegMode.restype = None
+            lib.TessBaseAPISetImage.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ]
+            lib.TessBaseAPISetImage.restype = None
+            lib.TessBaseAPISetSourceResolution.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib.TessBaseAPISetSourceResolution.restype = None
+            lib.TessBaseAPIGetTsvText.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib.TessBaseAPIGetTsvText.restype = ctypes.c_void_p
+            lib.TessDeleteText.argtypes = [ctypes.c_void_p]
+            lib.TessDeleteText.restype = None
+            lib.TessBaseAPIDelete.argtypes = [ctypes.c_void_p]
+            lib.TessBaseAPIDelete.restype = None
+
+            tessdata_dir = self._find_tessdata_dir()
+            for _ in range(self._workers):
+                a = lib.TessBaseAPICreate()
+                if not a:
+                    continue
+                a_int = int(a)
+                apis.append(a_int)
+                rc = int(lib.TessBaseAPIInit3(a, tessdata_dir, b"eng"))
+                if rc != 0 and tessdata_dir is not None:
+                    rc = int(lib.TessBaseAPIInit3(a, None, b"eng"))
+                if rc != 0:
+                    apis.pop()
+                    lib.TessBaseAPIDelete(a)
+                    continue
+                lib.TessBaseAPISetPageSegMode(a, 11)  # PSM_SPARSE_TEXT (ideal for UI labels & buttons)
+                lib.TessBaseAPISetVariable(a, b"tessedit_do_invert", b"0")
+                # Skip dictionary/DAWG beam search overhead on UI labels and reject photo texture noise
+                lib.TessBaseAPISetVariable(a, b"load_system_dawg", b"0")
+                lib.TessBaseAPISetVariable(a, b"load_freq_dawg", b"0")
+                lib.TessBaseAPISetVariable(a, b"tessedit_enable_dict_correction", b"0")
+                lib.TessBaseAPISetVariable(a, b"textord_heavy_nr", b"1")
+                lib.TessBaseAPISetVariable(a, b"debug_file", b"NUL" if sys.platform == "win32" else b"/dev/null")
+            if not apis:
+                self._available = False
+                return False, None
+            pool = ThreadPoolExecutor(max_workers=len(apis), thread_name_prefix="agcu-ocr")
+            self._lib = lib
+            self._apis = apis
+            self._tessdata_fast = tessdata_dir is not None
+            self._pool = pool
+            self._available = True
+            return True, None
+        except Exception:
+            teardown = self._close_locked(extra_lib=lib, extra_apis=apis)
+            return False, teardown
+
     def _ensure_init(self) -> bool:
         if self._init_done:
             return self._available
@@ -473,70 +667,8 @@ class FastOCR:
                     self._available = True
                     self._init_done = True
                     return True
-            os.environ.setdefault("OMP_THREAD_LIMIT", "1")
-            lib = None
-            apis: list[int] = []
             try:
-                _silence_leptonica()
-                path = self._find_lib()
-                if not path:
-                    return False
-                lib = ctypes.CDLL(path)
-                lib.TessBaseAPICreate.argtypes = []
-                lib.TessBaseAPICreate.restype = ctypes.c_void_p
-                lib.TessBaseAPIInit3.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
-                lib.TessBaseAPIInit3.restype = ctypes.c_int
-                lib.TessBaseAPISetVariable.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
-                lib.TessBaseAPISetVariable.restype = ctypes.c_bool
-                lib.TessBaseAPISetPageSegMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
-                lib.TessBaseAPISetPageSegMode.restype = None
-                lib.TessBaseAPISetImage.argtypes = [
-                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-                ]
-                lib.TessBaseAPISetImage.restype = None
-                lib.TessBaseAPISetSourceResolution.argtypes = [ctypes.c_void_p, ctypes.c_int]
-                lib.TessBaseAPISetSourceResolution.restype = None
-                lib.TessBaseAPIGetTsvText.argtypes = [ctypes.c_void_p, ctypes.c_int]
-                lib.TessBaseAPIGetTsvText.restype = ctypes.c_void_p
-                lib.TessDeleteText.argtypes = [ctypes.c_void_p]
-                lib.TessDeleteText.restype = None
-                lib.TessBaseAPIDelete.argtypes = [ctypes.c_void_p]
-                lib.TessBaseAPIDelete.restype = None
-
-                tessdata_dir = self._find_tessdata_dir()
-                for _ in range(self._workers):
-                    a = lib.TessBaseAPICreate()
-                    if not a:
-                        continue
-                    a_int = int(a)
-                    apis.append(a_int)
-                    rc = int(lib.TessBaseAPIInit3(a, tessdata_dir, b"eng"))
-                    if rc != 0 and tessdata_dir is not None:
-                        rc = int(lib.TessBaseAPIInit3(a, None, b"eng"))
-                    if rc != 0:
-                        apis.pop()
-                        lib.TessBaseAPIDelete(a)
-                        continue
-                    lib.TessBaseAPISetPageSegMode(a, 11)  # PSM_SPARSE_TEXT (ideal for UI labels & buttons)
-                    lib.TessBaseAPISetVariable(a, b"tessedit_do_invert", b"0")
-                    # Skip dictionary/DAWG beam search overhead on UI labels and reject photo texture noise
-                    lib.TessBaseAPISetVariable(a, b"load_system_dawg", b"0")
-                    lib.TessBaseAPISetVariable(a, b"load_freq_dawg", b"0")
-                    lib.TessBaseAPISetVariable(a, b"tessedit_enable_dict_correction", b"0")
-                    lib.TessBaseAPISetVariable(a, b"textord_heavy_nr", b"1")
-                    lib.TessBaseAPISetVariable(a, b"debug_file", b"NUL" if sys.platform == "win32" else b"/dev/null")
-                if not apis:
-                    return False
-                pool = ThreadPoolExecutor(max_workers=len(apis), thread_name_prefix="agcu-ocr")
-                self._lib = lib
-                self._apis = apis
-                self._tessdata_fast = tessdata_dir is not None
-                self._pool = pool
-                self._available = True
-                result = True
-            except Exception:
-                teardown = self._close_locked(extra_lib=lib, extra_apis=apis)
-                result = False
+                result, teardown = self._init_inprocess_locked()
             finally:
                 self._init_done = True
         if teardown is not None:
@@ -573,6 +705,9 @@ class FastOCR:
         lib = self._lib
         self._lib = None
         self._available = False
+        self._cache_fp = None
+        self._cache_rect = None
+        self._cache_words = []
         if extra_apis:
             seen = set(apis)
             for a in extra_apis:
@@ -608,8 +743,9 @@ class FastOCR:
                     pass
 
     def close(self) -> None:
-        with self._lock:
-            teardown = self._close_locked()
+        with self._scan_lock:
+            with self._lock:
+                teardown = self._close_locked()
         self._teardown_resources(*teardown)
 
     @staticmethod
@@ -644,6 +780,26 @@ class FastOCR:
         inv_boost = np.clip(255.0 - delta * (255.0 / np.maximum(48.0, (255.0 - bg) * 0.35)), 0.0, 255.0)
         return np.ascontiguousarray(np.where(dark, inv_boost, g_f).astype(np.uint8))
 
+    @staticmethod
+    def _frame_fingerprint(
+        rgba: np.ndarray,
+        origin_x: int,
+        origin_y: int,
+        scale: float,
+        min_conf: float,
+    ) -> bytes:
+        """Compute a ~0.1 ms blake2b digest over a dense ~160x90 RGB grid plus frame metadata."""
+        h, w = rgba.shape[:2]
+        step_x = max(1, w // 160)
+        step_y = max(1, h // 90)
+        hasher = hashlib.blake2b(digest_size=16)
+        hasher.update(
+            f"{int(origin_x)},{int(origin_y)},{w},{h},{round(float(scale), 3)},{round(float(min_conf), 2)}|".encode("ascii")
+        )
+        sample = np.ascontiguousarray(rgba[::step_y, ::step_x, :3] if rgba.ndim == 3 else rgba[::step_y, ::step_x])
+        hasher.update(memoryview(sample))
+        return hasher.digest()
+
     def _scan_green_inprocess(
         self,
         green_u8: np.ndarray,
@@ -653,13 +809,15 @@ class FastOCR:
         min_conf: float,
     ) -> list[dict[str, Any]]:
         h, w = green_u8.shape
+        sc = float(sc) if sc and float(sc) > 0 else 1.0
         gray = self._normalize_dark_light_gray(green_u8)
         n_workers = min(len(self._apis), max(1, h // 48))
         lib = self._lib
         apis = self._apis
+        overlap = max(20, int(round(20 * sc)))
+        source_dpi = max(72, int(round(96 * sc)))
 
         def run_strip(idx: int) -> list[dict[str, Any]]:
-            overlap = 20
             y0 = max(0, (idx * h) // n_workers - (overlap if idx > 0 else 0))
             y1 = min(h, ((idx + 1) * h) // n_workers + (overlap if idx < n_workers - 1 else 0))
             if y1 - y0 < 6:
@@ -670,7 +828,7 @@ class FastOCR:
                 return []
             a = apis[idx]
             lib.TessBaseAPISetImage(a, sub.ctypes.data, w, y1 - y0, 1, w)
-            lib.TessBaseAPISetSourceResolution(a, 96)
+            lib.TessBaseAPISetSourceResolution(a, source_dpi)
             ptr = lib.TessBaseAPIGetTsvText(a, 0)
             txt = ctypes.string_at(ptr).decode("utf-8", errors="replace") if ptr else ""
             if ptr:
@@ -716,41 +874,57 @@ class FastOCR:
 
     def scan_frame(self, frame, *, min_conf: float = 35.0) -> list[dict[str, Any]]:
         """Extract all UI word boxes from a Frame in screen logical coordinates (cached per unchanged frame)."""
-        if not self._ensure_init():
-            return []
-        rgba = frame.rgba
-        h, w = rgba.shape[:2]
-        if w < 8 or h < 8:
-            return []
-
-        step_x = max(1, w // 48)
-        step_y = max(1, h // 27)
-        fp = rgba[::step_y, ::step_x, 1].tobytes()
-        rect_sig = (frame.origin_x, frame.origin_y, w, h, round(frame.scale, 3), round(float(min_conf), 2))
-        if fp == self._cache_fp and rect_sig == self._cache_rect:
-            return self._cache_words
-
-        green_u8 = np.ascontiguousarray(rgba[:, :, 1])
-        sc = frame.scale if frame.scale > 0 else 1.0
-        ox, oy = frame.origin_x, frame.origin_y
-
-        words: list[dict[str, Any]] | None = None
-        if self._isolated is not None:
-            words = self._isolated.scan_gray(green_u8, ox, oy, sc, min_conf)
-            if words is None:
-                # Worker died unexpectedly; re-init cleanly once
-                self._isolated.close()
-                if self._isolated.start():
-                    words = self._isolated.scan_gray(green_u8, ox, oy, sc, min_conf)
-        if words is None:
-            if self._lib is None or not self._apis:
+        with self._scan_lock:
+            if not self._ensure_init():
                 return []
-            words = self._scan_green_inprocess(green_u8, ox, oy, sc, min_conf)
+            rgba = frame.rgba
+            h, w = rgba.shape[:2]
+            if w < 8 or h < 8:
+                return []
 
-        self._cache_fp = fp
-        self._cache_rect = rect_sig
-        self._cache_words = words
-        return words
+            sc = frame.scale if frame.scale > 0 else 1.0
+            ox, oy = frame.origin_x, frame.origin_y
+            fp = self._frame_fingerprint(rgba, ox, oy, sc, min_conf)
+            rect_sig = (ox, oy, w, h, round(sc, 3), round(float(min_conf), 2))
+            if fp == self._cache_fp and rect_sig == self._cache_rect:
+                return [dict(item) for item in self._cache_words]
+
+            green_u8 = np.ascontiguousarray(rgba[:, :, 1])
+
+            words: list[dict[str, Any]] | None = None
+            iso = self._isolated
+            if iso is not None:
+                words = iso.scan_gray(green_u8, ox, oy, sc, min_conf)
+                if words is None:
+                    # Worker died or timed out; attempt one clean restart
+                    iso.close()
+                    if iso.start():
+                        words = iso.scan_gray(green_u8, ox, oy, sc, min_conf)
+                if words is None:
+                    # Isolated worker permanently failed; clear broken client and try in-process fallback
+                    iso.close()
+                    teardown: tuple[_IsolatedOCRClient | None, ThreadPoolExecutor | None, Any, list[int]] | None = None
+                    with self._lock:
+                        if self._isolated is iso:
+                            self._isolated = None
+                        if self._lib is None or not self._apis:
+                            fallback_ok, teardown = self._init_inprocess_locked()
+                            if not fallback_ok:
+                                self._available = False
+                                self._init_done = True
+                    if teardown is not None:
+                        self._teardown_resources(*teardown)
+
+            if words is None:
+                if self._lib is None or not self._apis:
+                    return []
+                words = self._scan_green_inprocess(green_u8, ox, oy, sc, min_conf)
+
+            cached = [dict(item) for item in words]
+            self._cache_fp = fp
+            self._cache_rect = rect_sig
+            self._cache_words = cached
+            return [dict(item) for item in cached]
 
     def find_text(self, frame, query: str) -> dict[str, Any] | None:
         words = self.scan_frame(frame)
