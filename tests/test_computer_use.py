@@ -1849,19 +1849,19 @@ class TestCLIAndSelftest(unittest.TestCase):
 
         r_help = subprocess.run([sys.executable, script, "--help"], capture_output=True, text=True, timeout=15)
         self.assertEqual(r_help.returncode, 0, msg=r_help.stderr)
-        for token in ("--version", "--selftest", "--doctor", "--schema", "--check-policy", "--kind", "--validate-steps", "--audit-summary", "--export-steps", "--filter-trace", "--op", "--errors-only", "--min-ms", "--out", "--json", "--bench", "--replay-dry-run", "--trace-stats", "--diff-traces", "--fail-on-regression", "--latency-threshold-pct"):
+        for token in ("--version", "--selftest", "--doctor", "--schema", "--check-policy", "--kind", "--validate-steps", "--audit-summary", "--export-steps", "--filter-trace", "--trace-timeline", "--format", "--merge-traces", "--dedupe", "--op", "--errors-only", "--min-ms", "--out", "--output", "--json", "--bench", "--replay-dry-run", "--trace-stats", "--diff-traces", "--fail-on-regression", "--latency-threshold-pct"):
             self.assertIn(token, r_help.stdout)
 
         r_bad = subprocess.run([sys.executable, script, "--json"], capture_output=True, text=True, timeout=15)
         self.assertNotEqual(r_bad.returncode, 0)
-        self.assertIn("--json requires --selftest, --bench, --doctor, --check-policy, --validate-steps, --audit-summary, --export-steps, --filter-trace, --replay-dry-run, --trace-stats, or --diff-traces", r_bad.stderr)
+        self.assertIn("--json requires --selftest, --bench, --doctor, --check-policy, --validate-steps, --audit-summary, --export-steps, --filter-trace, --trace-timeline, --merge-traces, --replay-dry-run, --trace-stats, or --diff-traces", r_bad.stderr)
 
         r_both = subprocess.run(
             [sys.executable, script, "--selftest", "--bench", "--json"],
             capture_output=True, text=True, timeout=15,
         )
         self.assertNotEqual(r_both.returncode, 0)
-        self.assertIn("--json cannot combine --selftest, --bench, --doctor, --check-policy, --validate-steps, --audit-summary, --export-steps, --filter-trace, --replay-dry-run, --trace-stats, and --diff-traces", r_both.stderr)
+        self.assertIn("--json cannot combine --selftest, --bench, --doctor, --check-policy, --validate-steps, --audit-summary, --export-steps, --filter-trace, --trace-timeline, --merge-traces, --replay-dry-run, --trace-stats, and --diff-traces", r_both.stderr)
 
     def test_run_bench_json_and_uncached_ocr(self):
         class _CachingMockOCR:

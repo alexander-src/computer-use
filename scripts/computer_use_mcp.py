@@ -87,8 +87,10 @@ from policy import (
 from trace_stats import (
     DEFAULT_LATENCY_THRESHOLD_PCT as DEFAULT_LATENCY_THRESHOLD_PCT,
     MAX_EXPORT_TRACE_BYTES as MAX_EXPORT_TRACE_BYTES,
+    VALID_TIMELINE_FORMATS as VALID_TIMELINE_FORMATS,
     analyze_audit_log as analyze_audit_log,
     analyze_trace_file as analyze_trace_file,
+    build_trace_timeline as build_trace_timeline,
     compute_percentile as compute_percentile,
     diff_trace_files as diff_trace_files,
     extract_steps_from_trace as extract_steps_from_trace,
@@ -96,11 +98,16 @@ from trace_stats import (
     format_audit_summary_text as format_audit_summary_text,
     format_trace_diff_text as format_trace_diff_text,
     format_trace_stats_text as format_trace_stats_text,
+    format_trace_timeline_html as format_trace_timeline_html,
+    format_trace_timeline_text as format_trace_timeline_text,
+    merge_trace_files as merge_trace_files,
     parse_op_filter as parse_op_filter,
     run_audit_summary as run_audit_summary,
     run_diff_traces as run_diff_traces,
     run_filter_trace as run_filter_trace,
+    run_merge_traces as run_merge_traces,
     run_trace_stats as run_trace_stats,
+    run_trace_timeline as run_trace_timeline,
     write_json_atomic as write_json_atomic,
     write_jsonl_atomic as write_jsonl_atomic,
 )
@@ -6531,8 +6538,12 @@ def main() -> None:
     parser.add_argument("--op", action="append", default=None, metavar="OP", help="Filter --filter-trace records by op or tool name (repeatable or comma-separated)")
     parser.add_argument("--errors-only", action="store_true", help="Keep only failed/error records in --filter-trace")
     parser.add_argument("--min-ms", type=float, default=None, metavar="MS", help="Keep only records with elapsed_ms >= MS in --filter-trace")
-    parser.add_argument("--out", metavar="PATH", default=None, help="Output file path for --export-steps or --filter-trace (atomic write; defaults to stdout)")
-    parser.add_argument("--json", action="store_true", help="Emit structured JSON output for --selftest, --bench, --doctor, --check-policy, --validate-steps, --audit-summary, --export-steps, --filter-trace, --replay-dry-run, --trace-stats, or --diff-traces")
+    parser.add_argument("--trace-timeline", metavar="TRACE_JSONL", default=None, help="Render a deterministic waterfall timeline for a JSONL trace (text, html, or json) without booting MCPServer")
+    parser.add_argument("--format", choices=VALID_TIMELINE_FORMATS, default=None, help="Output format for --trace-timeline (text, html, or json; default: text)")
+    parser.add_argument("--merge-traces", nargs="+", metavar="TRACE_JSONL", default=None, help="Merge two or more JSONL trace files in chronological order without booting MCPServer")
+    parser.add_argument("--dedupe", action="store_true", help="Drop exact duplicate (ts, op, step, status, elapsed_ms) records in --merge-traces")
+    parser.add_argument("--out", "--output", dest="out", metavar="PATH", default=None, help="Output file path for --export-steps, --filter-trace, --trace-timeline, or --merge-traces (atomic write; defaults to stdout)")
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON output for --selftest, --bench, --doctor, --check-policy, --validate-steps, --audit-summary, --export-steps, --filter-trace, --trace-timeline, --merge-traces, --replay-dry-run, --trace-stats, or --diff-traces")
     parser.add_argument("--bench", action="store_true", help="Run non-destructive latency benchmarks")
     parser.add_argument("--replay-dry-run", metavar="TRACE_JSONL", default=None, help="Validate a recorded JSONL action trace file without executing actions")
     parser.add_argument("--trace-stats", metavar="TRACE_JSONL", default=None, help="Analyze a JSONL trace file for per-op counts, error rate, p50/p95/max duration_ms, malformed lines, and redaction integrity")
@@ -6545,8 +6556,16 @@ def main() -> None:
 
     if args.kind is not None and args.check_policy is None:
         parser.error("--kind requires --check-policy")
-    if args.out is not None and args.export_steps is None and args.filter_trace is None:
-        parser.error("--out requires --export-steps or --filter-trace")
+    if args.out is not None and args.export_steps is None and args.filter_trace is None and args.trace_timeline is None and args.merge_traces is None:
+        parser.error("--out requires --export-steps, --filter-trace, --trace-timeline, or --merge-traces")
+    if args.format is not None and args.trace_timeline is None:
+        parser.error("--format requires --trace-timeline")
+    if args.trace_timeline is not None and args.json and args.format is not None and args.format != "json":
+        parser.error("--json conflicts with --format " + args.format)
+    if args.merge_traces is not None and len(args.merge_traces) < 2:
+        parser.error("--merge-traces requires at least 2 trace files")
+    if args.dedupe and args.merge_traces is None:
+        parser.error("--dedupe requires --merge-traces")
     if args.op is not None:
         if args.filter_trace is None:
             parser.error("--op requires --filter-trace")
@@ -6578,17 +6597,20 @@ def main() -> None:
             args.audit_summary is not None,
             args.export_steps is not None,
             args.filter_trace is not None,
+            args.trace_timeline is not None,
+            args.merge_traces is not None,
             args.replay_dry_run is not None,
             args.trace_stats is not None,
             args.diff_traces is not None,
         )
     )
     if args.json and json_modes == 0 and not args.schema:
-        parser.error("--json requires --selftest, --bench, --doctor, --check-policy, --validate-steps, --audit-summary, --export-steps, --filter-trace, --replay-dry-run, --trace-stats, or --diff-traces")
+        parser.error("--json requires --selftest, --bench, --doctor, --check-policy, --validate-steps, --audit-summary, --export-steps, --filter-trace, --trace-timeline, --merge-traces, --replay-dry-run, --trace-stats, or --diff-traces")
     if args.json and (json_modes + (1 if args.schema else 0)) > 1:
-        parser.error("--json cannot combine --selftest, --bench, --doctor, --check-policy, --validate-steps, --audit-summary, --export-steps, --filter-trace, --replay-dry-run, --trace-stats, and --diff-traces")
+        parser.error("--json cannot combine --selftest, --bench, --doctor, --check-policy, --validate-steps, --audit-summary, --export-steps, --filter-trace, --trace-timeline, --merge-traces, --replay-dry-run, --trace-stats, and --diff-traces")
 
     diff_threshold = DEFAULT_LATENCY_THRESHOLD_PCT if args.latency_threshold_pct is None else args.latency_threshold_pct
+    timeline_fmt = "json" if (args.json and args.format is None) else (args.format or "text")
 
     has_fast_cli = (
         args.schema
@@ -6598,6 +6620,8 @@ def main() -> None:
         or args.audit_summary is not None
         or args.export_steps is not None
         or args.filter_trace is not None
+        or args.trace_timeline is not None
+        or args.merge_traces is not None
         or args.replay_dry_run is not None
         or args.trace_stats is not None
         or args.diff_traces is not None
@@ -6630,6 +6654,10 @@ def main() -> None:
                 out_path=args.out,
                 as_json=args.json,
             )
+        if args.trace_timeline is not None:
+            rc |= run_trace_timeline(args.trace_timeline, fmt=timeline_fmt, out_path=args.out)
+        if args.merge_traces is not None:
+            rc |= run_merge_traces(args.merge_traces, dedupe=args.dedupe, out_path=args.out, as_json=args.json)
         if args.replay_dry_run is not None:
             rc |= run_replay_dry_run(args.replay_dry_run, as_json=args.json)
         if args.trace_stats is not None:
@@ -6673,6 +6701,10 @@ def main() -> None:
                 out_path=args.out,
                 as_json=args.json,
             )
+        if args.trace_timeline is not None:
+            rc |= run_trace_timeline(args.trace_timeline, fmt=timeline_fmt, out_path=args.out)
+        if args.merge_traces is not None:
+            rc |= run_merge_traces(args.merge_traces, dedupe=args.dedupe, out_path=args.out, as_json=args.json)
         if args.replay_dry_run is not None:
             rc |= run_replay_dry_run(args.replay_dry_run, as_json=args.json)
         if args.trace_stats is not None:
