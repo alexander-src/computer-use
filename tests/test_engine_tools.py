@@ -1468,5 +1468,336 @@ class TestLifecycleHotReloadAndCleanup(unittest.TestCase):
         self.assertIn("Expected integer", r_bad_step["content"][0]["text"])
 
 
+class TestAuditRotationStepValidationAndDryRun(unittest.TestCase):
+    def test_audit_log_rotation_retention_permissions_concurrency_and_resilience(self):
+        import stat
+
+        # 1. Env var config parsing & invalid fallback
+        with mock.patch.dict(
+            os.environ,
+            {"COMPUTER_USE_AUDIT_MAX_BYTES": "4096", "COMPUTER_USE_AUDIT_BACKUPS": "5"},
+        ):
+            eng_env, *_ = _build_engine()
+            self.assertEqual(eng_env._audit_max_bytes, 4096)
+            self.assertEqual(eng_env._audit_backups, 5)
+        with mock.patch.dict(
+            os.environ,
+            {"COMPUTER_USE_AUDIT_MAX_BYTES": "not-an-int", "COMPUTER_USE_AUDIT_BACKUPS": "-9"},
+        ):
+            eng_bad, *_ = _build_engine()
+            self.assertEqual(eng_bad._audit_max_bytes, mcp._AUDIT_DEFAULT_MAX_BYTES)
+            self.assertEqual(eng_bad._audit_backups, 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            # 2. Size-based rotation + backup retention cap + POSIX 0o600 permissions
+            log_path = os.path.join(td, "nested", "audit.jsonl")
+            eng, *_ = _build_engine()
+            eng._audit_path = log_path
+            eng._audit_max_bytes = 220
+            eng._audit_backups = 2
+
+            for i in range(12):
+                eng.audit("desktop_act", {"idx": i, "note": f"entry-{i:02d}"}, True, 1.5)
+
+            self.assertTrue(os.path.isfile(log_path))
+            self.assertTrue(os.path.isfile(f"{log_path}.1"))
+            self.assertTrue(os.path.isfile(f"{log_path}.2"))
+            self.assertFalse(os.path.exists(f"{log_path}.3"))
+            self.assertLessEqual(os.path.getsize(log_path), 220)
+
+            for p in (log_path, f"{log_path}.1", f"{log_path}.2"):
+                lines = Path(p).read_text(encoding="utf-8").splitlines()
+                self.assertGreaterEqual(len(lines), 1)
+                for ln in lines:
+                    rec = json.loads(ln)
+                    self.assertEqual(rec["tool"], "desktop_act")
+                if sys.platform != "win32":
+                    mode = stat.S_IMODE(os.stat(p).st_mode)
+                    self.assertEqual(mode, 0o600, msg=f"{p} mode={oct(mode)}")
+
+            # 3. Pre-existing loose 0o644 file is tightened to 0o600 on POSIX
+            if sys.platform != "win32":
+                loose_path = os.path.join(td, "loose.jsonl")
+                Path(loose_path).write_text("", encoding="utf-8")
+                os.chmod(loose_path, 0o644)
+                eng._audit_path = loose_path
+                eng._audit_max_bytes = 1024 * 1024
+                eng.audit("desktop_status", {}, True, 0.5)
+                self.assertEqual(stat.S_IMODE(os.stat(loose_path).st_mode), 0o600)
+
+            # 4. Symlink at audit path is rejected via O_NOFOLLOW without crashing or modifying target
+            if hasattr(os, "O_NOFOLLOW") and hasattr(os, "symlink"):
+                victim = os.path.join(td, "victim.txt")
+                Path(victim).write_text("untouched", encoding="utf-8")
+                link = os.path.join(td, "symlink.jsonl")
+                os.symlink(victim, link)
+                eng._audit_path = link
+                eng.audit("desktop_status", {}, True, 0.2)
+                self.assertEqual(Path(victim).read_text(encoding="utf-8"), "untouched")
+
+            # 5. backups=0 replaces active log cleanly without leaving .1 backups
+            zero_path = os.path.join(td, "zero.jsonl")
+            eng._audit_path = zero_path
+            eng._audit_max_bytes = 180
+            eng._audit_backups = 0
+            for i in range(6):
+                eng.audit("desktop_status", {"n": i}, True, 0.3)
+            self.assertTrue(os.path.isfile(zero_path))
+            self.assertFalse(os.path.exists(f"{zero_path}.1"))
+
+            # 6. Thread-safe concurrent writes + rotations produce valid JSONL with zero exceptions
+            conc_path = os.path.join(td, "concurrent.jsonl")
+            eng._audit_path = conc_path
+            eng._audit_max_bytes = 260
+            eng._audit_backups = 3
+            errs: list[Exception] = []
+
+            def _worker(tid: int) -> None:
+                try:
+                    for j in range(15):
+                        eng.audit("desktop_act", {"t": tid, "j": j}, True, 0.4)
+                except Exception as exc:
+                    errs.append(exc)
+
+            threads = [threading.Thread(target=_worker, args=(t,)) for t in range(4)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=5.0)
+            self.assertEqual(errs, [])
+            for p in (conc_path, f"{conc_path}.1", f"{conc_path}.2", f"{conc_path}.3"):
+                if os.path.isfile(p):
+                    for ln in Path(p).read_text(encoding="utf-8").splitlines():
+                        self.assertIn("tool", json.loads(ln))
+
+            # 7. Unwritable path (existing directory) never crashes audit() or renames the directory
+            bad_dir = os.path.join(td, "not-a-file")
+            os.mkdir(bad_dir)
+            eng._audit_path = bad_dir
+            eng.audit("desktop_status", {}, True, 0.1)
+            self.assertTrue(os.path.isdir(bad_dir))
+            self.assertFalse(os.path.exists(f"{bad_dir}.1"))
+
+    def test_validate_act_steps_all_valid_and_malformed_cases(self):
+        # 1. Valid foreground batch covering all ops including nested repeat
+        fg_steps = [
+            {"op": "click", "x": 100, "y": 200, "button": "right", "count": 2},
+            {"op": "click", "nx": 0, "ny": 1000, "coord_scope": "screen"},
+            {"op": "click_and_type", "target": "Search", "value": "rust"},
+            {"op": "wait_and_click", "text": "Accept", "timeout_ms": 1000, "poll_ms": 20},
+            {"op": "open_url", "url": "https://example.com", "new_tab": True},
+            {"op": "move", "x": 50, "y": 60},
+            {"op": "hover", "ref": 1},
+            {"op": "drag", "from_x": 10, "from_y": 20, "to_nx": 500, "to_ny": 500, "steps": 8},
+            {"op": "scroll", "direction": "up", "clicks": 4},
+            {"op": "type", "text": "hello", "mode": "keys"},
+            {"op": "key", "keys": "ctrl+s", "count": 1},
+            {"op": "hotkey", "keys": ["ctrl", " "]},
+            {"op": "press", "key": "enter"},
+            {"op": "keys", "sequence": ["ctrl+a", "ctrl+c"], "delay_ms": 5},
+            {"op": "ax_action", "ref": 3},
+            {"op": "focus", "app": "kate"},
+            {"op": "window", "window_action": "move_resize", "x": 0, "y": 0, "w": 800, "h": 600},
+            {"op": "launch", "command": "kate"},
+            {"op": "wait", "ms": 0},
+            {"op": "screenshot", "scope": "area", "area": [0, 0, 100, 100], "format": "png"},
+            {
+                "op": "repeat",
+                "count": 3,
+                "steps": [
+                    {"op": "repeat", "count": 2, "steps": [{"op": "key", "keys": "down"}]},
+                    {"op": "wait", "ms": 0},
+                ],
+            },
+        ]
+        plan = mcp.validate_act_steps(fg_steps, background=False)
+        self.assertTrue(plan["ok"])
+        self.assertFalse(plan["background"])
+        self.assertEqual(plan["step_count"], len(fg_steps))
+        # 20 non-repeat steps + 3 * (2 * 1 + 1) = 29 expanded steps
+        self.assertEqual(plan["expanded_steps"], 29)
+        self.assertEqual(len(plan["ops"]), len(fg_steps))
+
+        # 2. Valid background batch
+        bg_plan = mcp.validate_act_steps(
+            [
+                {"op": "move", "x": 10, "y": 20},
+                {"op": "click", "x": 10, "y": 20},
+                {"op": "type", "text": "bg"},
+                {"op": "repeat", "count": 2, "steps": [{"op": "key", "keys": "enter"}]},
+            ],
+            background=True,
+        )
+        self.assertTrue(bg_plan["ok"])
+        self.assertTrue(bg_plan["background"])
+        self.assertEqual(bg_plan["expanded_steps"], 5)
+
+        # 3. Malformed cases raise StepValidationError with accurate step[i] path
+        bad_cases: list[tuple[list[Any], bool, str]] = [
+            (["not-a-dict"], False, r"step\[0\]: Step must be an object"),
+            ([{"op": "teleport"}], False, r"step\[0\]: Unknown desktop_act op"),
+            ([{"op": "focus", "app": "kate"}], True, r"step\[0\]: Unsupported background op"),
+            ([{"op": "click", "x": 10, "y": 20, "button": "side"}], False, r"step\[0\]: Unsupported button"),
+            ([{"op": "click", "x": 10, "y": 20, "count": 0}], False, r"step\[0\]: click count must be >= 1"),
+            ([{"op": "click", "x": 10, "y": 20, "count": -2}], False, r"step\[0\]: click count must be >= 1"),
+            ([{"op": "click", "nx": -1, "ny": 500}], False, r"step\[0\]: nx/ny must be within \[0, 1000\]"),
+            ([{"op": "click", "nx": 500, "ny": 1001}], False, r"step\[0\]: nx/ny must be within \[0, 1000\]"),
+            ([{"op": "click", "nx": 500}], False, r"step\[0\]: Both 'nx' and 'ny' must be provided together"),
+            ([{"op": "click", "x": 100}], False, r"step\[0\]: Both 'x' and 'y' must be provided together"),
+            ([{"op": "click", "nx": 500, "ny": 500, "coord_scope": "monitor"}], False, r"step\[0\]: Unsupported coord_scope"),
+            ([{"op": "click"}], True, r"step\[0\]: Missing target"),
+            ([{"op": "move"}], False, r"step\[0\]: Missing target"),
+            ([{"op": "drag", "from_x": 1, "from_y": 2}], False, r"step\[0\]: Missing target"),
+            ([{"op": "scroll", "direction": "diagonal"}], False, r"step\[0\]: Invalid scroll direction"),
+            ([{"op": "scroll", "clicks": 0}], False, r"step\[0\]: scroll clicks must be >= 1"),
+            ([{"op": "type"}], False, r"step\[0\]: op='type' requires 'text'"),
+            ([{"op": "type", "text": "hi", "mode": "telepathy"}], False, r"step\[0\]: Unsupported type mode"),
+            ([{"op": "click_and_type", "target": "Search"}], False, r"step\[0\]: op='click_and_type' requires 'text' or 'value'"),
+            ([{"op": "keys", "sequence": []}], False, r"step\[0\]: op='keys' requires a non-empty 'sequence' list"),
+            ([{"op": "keys", "sequence": ["ctrl+a", ""]}], False, r"step\[0\]: op='keys' sequence\[1\]"),
+            ([{"op": "repeat", "count": 0, "steps": [{"op": "wait", "ms": 0}]}], False, r"step\[0\]: repeat count must be >= 1"),
+            ([{"op": "repeat", "count": 201, "steps": [{"op": "wait", "ms": 0}]}], False, r"step\[0\]: repeat count exceeds maximum"),
+            ([{"op": "repeat", "count": 2}], False, r"step\[0\]: op='repeat' requires non-empty 'steps'"),
+            (
+                [{"op": "repeat", "count": 2, "steps": [{"op": "wait", "ms": 0}, {"op": "scroll", "direction": "sideways"}]}],
+                False,
+                r"step\[0\]\.repeat\.step\[1\]: Invalid scroll direction",
+            ),
+            (
+                [{
+                    "op": "repeat",
+                    "count": 20,
+                    "steps": [{
+                        "op": "repeat",
+                        "count": 20,
+                        "steps": [{"op": "key", "keys": "a"}, {"op": "key", "keys": "b"}, {"op": "key", "keys": "c"}],
+                    }],
+                }],
+                False,
+                r"step\[0\]: Expanded step count \(1200\) exceeds maximum \(1000\)",
+            ),
+        ]
+        for steps, is_bg, pattern in bad_cases:
+            with self.assertRaisesRegex(mcp.StepValidationError, pattern, msg=f"steps={steps!r}"):
+                mcp.validate_act_steps(steps, background=is_bg)
+
+    def test_tool_act_fail_fast_never_mutates_earlier_steps_on_later_invalid_step(self):
+        invalid_step_3_cases = [
+            {"op": "bogus_op"},
+            {"op": "click", "x": 10, "y": 20, "button": "extra"},
+            {"op": "click", "nx": 1500, "ny": 500},
+            {"op": "type"},
+            {"op": "repeat", "count": 0, "steps": [{"op": "wait", "ms": 0}]},
+            {"op": "repeat", "count": 2, "steps": [{"op": "key"}]},
+        ]
+        for bad_step in invalid_step_3_cases:
+            eng, wm, cap, ax, clip, inp, ov, bg, ocr = _build_engine()
+            res = eng.tool_act({
+                "observe": "none",
+                "settle": "none",
+                "steps": [
+                    {"op": "click", "x": 100, "y": 100, "smooth": False},
+                    {"op": "type", "text": "must-not-run"},
+                    {"op": "key", "keys": "enter"},
+                    bad_step,
+                    {"op": "wait", "ms": 0},
+                ],
+            })
+            txt = res[0]["text"]
+            self.assertIn("0/5 ok", txt, msg=f"bad_step={bad_step!r}")
+            self.assertIn("VALIDATION_FAILED", txt, msg=f"bad_step={bad_step!r}")
+            self.assertIn("step[3]", txt, msg=f"bad_step={bad_step!r}")
+            self.assertEqual(inp.events, [], msg=f"Earlier input executed despite invalid step[3]: {bad_step!r}")
+            self.assertEqual(ov.moves, [])
+            self.assertEqual(ov.clicks, [])
+            self.assertEqual(cap.capture_calls, [])
+
+        # Background batch also fails fast before executing earlier background steps
+        eng_bg, _, _, _, _, inp_bg, _, bg_rec, _ = _build_engine()
+        res_bg = eng_bg.tool_act({
+            "background": True,
+            "observe": "none",
+            "settle": "none",
+            "steps": [
+                {"op": "move", "x": 50, "y": 50},
+                {"op": "click", "x": 50, "y": 50},
+                {"op": "focus", "app": "kate"},
+                {"op": "wait", "ms": 0},
+            ],
+        })
+        self.assertIn("BG_ACT: 0/4 ok", res_bg[0]["text"])
+        self.assertIn("step[2]: Unsupported background op", res_bg[0]["text"])
+        self.assertEqual(bg_rec.events, [])
+        self.assertEqual(inp_bg.events, [])
+
+    def test_desktop_act_dry_run_returns_plan_with_zero_side_effects(self):
+        # Verify dry_run is exposed in desktop_act MCP tool schema
+        act_schema = next(t for t in mcp.TOOLS if t["name"] == "desktop_act")
+        self.assertIn("dry_run", act_schema["inputSchema"]["properties"])
+
+        eng, wm, cap, ax, clip, inp, ov, bg, ocr = _build_engine()
+        srv = mcp.MCPServer(engine=eng)
+
+        resp = srv.handle_request({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_act",
+                "arguments": {
+                    "dry_run": True,
+                    "steps": [
+                        {"op": "click", "x": 120, "y": 240},
+                        {"op": "type", "text": "hello"},
+                        {"op": "repeat", "count": 4, "steps": [{"op": "key", "keys": "down"}]},
+                    ],
+                },
+            },
+        })
+        assert resp is not None
+        self.assertFalse(resp["result"]["isError"])
+        plan = json.loads(resp["result"]["content"][0]["text"])
+        self.assertTrue(plan["dry_run"])
+        self.assertTrue(plan["ok"])
+        self.assertFalse(plan["background"])
+        self.assertEqual(plan["step_count"], 3)
+        self.assertEqual(plan["expanded_steps"], 6)
+        self.assertEqual(plan["ops"], ["click", "type", "repeat"])
+        self.assertEqual(inp.events, [])
+        self.assertEqual(ov.moves, [])
+        self.assertEqual(ov.clicks, [])
+        self.assertEqual(cap.capture_calls, [])
+        self.assertEqual(wm.controls, [])
+        self.assertEqual(bg.events, [])
+
+        # Single-step shorthand dry_run works too
+        r_short = eng.tool_act({"op": "click", "x": 10, "y": 20, "dry_run": True})
+        short_plan = json.loads(r_short[0]["text"])
+        self.assertTrue(short_plan["dry_run"])
+        self.assertEqual(short_plan["ops"], ["click"])
+        self.assertEqual(inp.events, [])
+
+        # Invalid dry_run reports isError=True with exact step[i] message and zero side effects
+        resp_bad = srv.handle_request({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_act",
+                "arguments": {
+                    "dry_run": True,
+                    "steps": [
+                        {"op": "click", "x": 10, "y": 20},
+                        {"op": "scroll", "direction": "up", "clicks": -5},
+                    ],
+                },
+            },
+        })
+        assert resp_bad is not None
+        self.assertTrue(resp_bad["result"]["isError"])
+        self.assertIn("step[1]: scroll clicks must be >= 1", resp_bad["result"]["content"][0]["text"])
+        self.assertEqual(inp.events, [])
+
+
 if __name__ == "__main__":
     unittest.main()
