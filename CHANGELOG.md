@@ -2,6 +2,26 @@
 
 All notable changes to `computer-use` are documented here.
 
+## [2.11.0] - 2026-11-30
+
+### Multi-region visual diff bounding boxes and spatial OCR line grouping (#22)
+
+- Added `extract_changed_regions()` and `diff_frame_regions()` in `scripts/capture.py` to cluster changed pixels into 8-connected tiles, tighten bounds to changed pixels, project to clamped HiDPI and negative-origin logical coordinates, merge nearby boxes transitively within `merge_gap`, filter tile noise via `min_tile_pixels`, and return area-sorted `changed_regions` capped by `max_regions`.
+- Wired `changed_regions` into `diff_frames()` and `diff_from_last()` across Linux, Windows, and macOS backends and surfaced region summaries in `desktop_observe` (`DIFF_REGIONS`), `desktop_screenshot` (`DIFF:`), and `desktop_act` (`PIXEL_DIFF:`) without altering unchanged or geometry-mismatch payloads.
+- Added `group_ocr_lines()`, `find_ocr_line()`, `format_ocr_lines()`, `FastOCR.scan_lines()`, and `FastOCR.find_line()` in `scripts/fast_ocr.py` supporting dict and sequence word boxes, baseline jitter tolerance, multi-column gap splits, and exact, prefix, substring, and fuzzy (`difflib.SequenceMatcher`) line matching; refactored `format_ocr_compact()` onto `group_ocr_lines()` and added opt-in `ocr_lines: true` on `desktop_observe`.
+
+### App allow/deny policy guard and `--doctor` host diagnostics (#23)
+
+- Added `AppPolicy`, `check_app_policy()`, `enforce_app_policy()`, `extract_command_basename()`, and `PolicyViolationError` in `scripts/policy.py` controlled by comma-separated case-insensitive glob and substring rules in `COMPUTER_USE_ALLOW_APPS` and `COMPUTER_USE_DENY_APPS` (permissive when unset, deny precedence over allow, POSIX/Windows/macOS `.app`/launcher unwrapping, and shell-wrapper deny checks without allowing arguments or wrappers to bypass allowlists).
+- Enforced policy across `desktop_windows` (`launch` and all window control actions, including runtime `window_id` resolution), `desktop_background` (`start` with command, `attach`, `launch`), and `desktop_act` (`launch`, `focus`, `window`, `open_url` with `app`, plus `validate_act_steps()` and `dry_run: true`), recording policy denials once in `COMPUTER_USE_AUDIT_LOG` with `policy_denied`, `policy_mode`, and `policy_rule`, and exposing the active policy summary in `desktop_status`.
+- Added `--doctor` and `--doctor --json` via `scripts/doctor.py` to run read-only, target-platform-aware checks across Python version (`>= 3.10`), `numpy`, `ctypes`, optional `PIL`, `libtesseract`/`tessdata`, Linux (`DISPLAY`/`WAYLAND_DISPLAY`, `/dev/uinput` R/W, `Xvfb`, `libatspi`/AT-SPI2), macOS (Quartz/CoreGraphics and `AXUIElement` permissions), Windows (`user32` and DPI awareness APIs), and redacted audit/policy configuration status with actionable remediation hints.
+
+### Window and area ROI scoping on `desktop_observe` and `--schema` CLI export (#24)
+
+- Extended `desktop_observe` schema and implementation with `scope: "window" | "area"`, `area: [x, y, w, h]`, `window_id`, `app`, and `title` (read-only observation), routing accessibility snapshots to the targeted window, cropping via `crop_frame_logical()` before OCR or encoding so negative-origin and HiDPI OCR coordinates stay in full logical screen space, and printing `ROI: [x,y,wxh]` in output.
+- Added `--schema` (`export_mcp_schema()`, `run_schema()`) to print machine-readable JSON (`server`, `version`, `protocol_version`, `tool_count`, `tools`) matching `tools/list` 1:1 without booting desktop backends.
+- Expanded the cross-platform test suite to 175 tests passing with zero warnings under `python3 -W error`.
+
 ## [2.10.0] - 2026-11-30
 
 ### Audit log rotation, pre-execution validation, and dry-run plans (#17)
