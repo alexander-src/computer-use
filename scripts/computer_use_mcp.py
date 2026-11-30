@@ -206,13 +206,15 @@ class DesktopEngine:
         self._smooth_default = os.environ.get("COMPUTER_USE_SMOOTH_CURSOR", "1").strip().lower() not in ("0", "false", "off")
         self._independent_cursor_default = os.environ.get("COMPUTER_USE_INDEPENDENT_CURSOR", "1").strip().lower() not in ("0", "false", "off")
         self._audit_path = os.environ.get("COMPUTER_USE_AUDIT_LOG", "").strip() or None
+        self._quick_screenshot_path: str | None = None
 
     def shutdown(self) -> None:
         self._flush_clip_restore()
         for fn in (
-            self.overlay.close,
-            self.ocr.close,
-            self.input.close,
+            getattr(self.overlay, "close", None),
+            getattr(self.ocr, "close", None),
+            getattr(self.input, "close", None),
+            getattr(self.capture, "close", None),
             getattr(self.a11y, "close", None),
             (self.background.stop if (self.background and self.background.active) else None),
         ):
@@ -221,6 +223,13 @@ class DesktopEngine:
                     fn()
                 except Exception:
                     pass
+        ss_path = self._quick_screenshot_path
+        if ss_path:
+            self._quick_screenshot_path = None
+            try:
+                os.unlink(ss_path)
+            except OSError:
+                pass
 
     def _virtual_bounds(self) -> tuple[int, int, int, int]:
         if hasattr(self.windows, "virtual_bounds"):
@@ -705,18 +714,26 @@ class DesktopEngine:
             )
             raw = base64.b64decode(enc["data_b64"])
             uid_tag = str(os.getuid()) if hasattr(os, "getuid") else "user"
-            dst = os.path.join(tempfile.gettempdir(), f"computer-use-last-{uid_tag}.jpg")
-            tmp = f"{dst}.{os.getpid()}.tmp"
-            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+            dst = os.path.join(tempfile.gettempdir(), f"computer-use-last-{uid_tag}-{os.getpid()}.jpg")
+            tmp = f"{dst}.tmp"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
             fd = os.open(tmp, flags, 0o600)
             try:
-                f = os.fdopen(fd, "wb")
+                try:
+                    f = os.fdopen(fd, "wb")
+                except Exception:
+                    os.close(fd)
+                    raise
+                with f:
+                    f.write(raw)
+                os.replace(tmp, dst)
             except Exception:
-                os.close(fd)
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
                 raise
-            with f:
-                f.write(raw)
-            os.replace(tmp, dst)
+            self._quick_screenshot_path = dst
             self.last_image_rect = (frame.origin_x, frame.origin_y, frame.logical_width, frame.logical_height)
             vx, vy, vw, vh = self._virtual_bounds()
             is_full = (frame.origin_x == vx and frame.origin_y == vy and frame.logical_width == vw and frame.logical_height == vh)
@@ -2592,6 +2609,17 @@ class MCPServer:
         cur = self._script_mtimes()
         if not cur or cur == mtimes:
             return self, mtimes
+        # Pre-validate changed .py files BEFORE shutting down the live engine so transient
+        # mid-save syntax errors never kill the running server or advance mtimes.
+        changed_files = [name for name, mt in cur.items() if mtimes.get(name) != mt]
+        for name in changed_files:
+            path = os.path.join(_SCRIPT_DIR, name)
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    src = fh.read()
+                compile(src, path, "exec")
+            except Exception:
+                return self, mtimes
         try:
             self.engine.shutdown()
             import importlib.util
@@ -2609,7 +2637,7 @@ class MCPServer:
                 return mod.MCPServer(), cur
         except Exception:
             pass
-        return self, cur
+        return self, mtimes
 
     def serve_stdio(self) -> None:
         try:

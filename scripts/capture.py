@@ -22,10 +22,27 @@ import subprocess
 import sys
 import tempfile
 import time
+import weakref
 from dataclasses import dataclass
 from typing import Any, Callable
 
 import numpy as np
+
+
+def _register_weak_atexit(obj: Any, method_name: str) -> Callable[[], None]:
+    """Register an atexit cleanup callback via weakref so instances are never pinned in memory."""
+    ref = weakref.ref(obj)
+
+    def _cleanup() -> None:
+        inst = ref()
+        if inst is not None:
+            try:
+                getattr(inst, method_name)()
+            except Exception:
+                pass
+
+    atexit.register(_cleanup)
+    return _cleanup
 
 
 @dataclass
@@ -69,6 +86,7 @@ class TurboJpegEncoder:
     def __init__(self) -> None:
         self._lib = None
         self._handle = None
+        self._atexit_cb: Callable[[], None] | None = None
         self._init()
 
     def _init(self) -> None:
@@ -112,7 +130,7 @@ class TurboJpegEncoder:
                 if handle:
                     self._lib = lib
                     self._handle = handle
-                    atexit.register(self.close)
+                    self._atexit_cb = _register_weak_atexit(self, "close")
                     return
             except Exception:
                 continue
@@ -152,6 +170,10 @@ class TurboJpegEncoder:
             self._lib.tjFree(buf)
 
     def close(self) -> None:
+        cb = getattr(self, "_atexit_cb", None)
+        if cb is not None:
+            self._atexit_cb = None
+            atexit.unregister(cb)
         if self._lib is not None and self._handle is not None:
             try:
                 self._lib.tjDestroy(self._handle)
@@ -368,6 +390,17 @@ class ScreenCapture:
     def backend(self) -> str:
         enc = "+turbojpeg" if self._tj.available else ""
         return f"{self._backend}{enc}" if self._backend != "unavailable" else "unavailable"
+
+    def close(self) -> None:
+        tj = getattr(self, "_tj", None)
+        if tj is not None:
+            try:
+                tj.close()
+            except Exception:
+                pass
+        self._last_thumb = None
+        self._last_frame_rect = None
+        self._kwin_ss = None
 
     def _workspace_origin(self) -> tuple[int, int]:
         if self._virtual_bounds_fn is not None:

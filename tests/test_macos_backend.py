@@ -342,6 +342,33 @@ class TestMacA11yTree(unittest.TestCase):
         self.assertEqual(s3["window_key"], "200:w2")
         ax.close()
 
+    def test_snapshot_with_find_preserves_other_live_refs_in_ref_map(self):
+        fw = _FakeMacA11yFW()
+        fw.app_windows[10100] = 2300
+        fw.register_node(5001, {"AXRole": "AXButton", "AXTitle": "Save", "AXSize": (60, 24), "AXPosition": (10, 10)})
+        fw.register_node(5002, {"AXRole": "AXButton", "AXTitle": "Cancel", "AXSize": (60, 24), "AXPosition": (80, 10)})
+        fw.register_node(5003, {"AXRole": "AXButton", "AXTitle": "Export", "AXSize": (60, 24), "AXPosition": (150, 10)})
+        fw.register_node(2300, {"AXRole": "AXWindow"}, children=[5001, 5002, 5003])
+
+        ax = self._make_a11y(fw)
+        full = ax.snapshot(app_hint="TextEdit", pid_hint=100, window_id="w1")
+        self.assertEqual(len(full["elements"]), 3)
+        by_name = {e["name"]: e["ref"] for e in full["elements"]}
+
+        # Filtered snapshot returns only "Save" in elements, yet preserves all 3 live refs in _ref_map and _ref_to_elem
+        filtered = ax.snapshot(app_hint="TextEdit", pid_hint=100, window_id="w1", find="Save")
+        self.assertEqual([e["name"] for e in filtered["elements"]], ["Save"])
+        self.assertEqual(len(ax._ref_map), 3)
+        self.assertIsNotNone(ax.get_ref(by_name["Cancel"]))
+        self.assertIsNotNone(ax.get_ref(by_name["Export"]))
+        self.assertIn(by_name["Cancel"], ax._ref_to_elem)
+        self.assertIn(by_name["Export"], ax._ref_to_elem)
+
+        # Closing releases every retained CF reference cleanly with zero leaks
+        ax.close()
+        for ptr, rc in fw.refcounts.items():
+            self.assertEqual(rc, 0, f"CF refcount leak on ptr {ptr}: {rc}")
+
 
 class TestMacScreenCapture(unittest.TestCase):
     def _make_cap(self) -> macos_backend.MacScreenCapture:

@@ -22,12 +22,29 @@ import struct
 import subprocess
 import tempfile
 import time
-from typing import Any
+import weakref
+from typing import Any, Callable
 
 import numpy as np
 
 from capture import Frame
 from uinput_driver import to_x11_combo
+
+
+def _register_weak_atexit(obj: Any, method_name: str) -> Callable[[], None]:
+    """Register an atexit cleanup callback via weakref so instances are never pinned in memory."""
+    ref = weakref.ref(obj)
+
+    def _cleanup() -> None:
+        inst = ref()
+        if inst is not None:
+            try:
+                getattr(inst, method_name)()
+            except Exception:
+                pass
+
+    atexit.register(_cleanup)
+    return _cleanup
 
 
 class _XImage(ctypes.Structure):
@@ -91,7 +108,11 @@ class LinuxBackgroundSession:
         self._root = 0
         self._apps: list[subprocess.Popen] = []
         self._cursor: tuple[int, int] = (0, 0)
-        atexit.register(self.stop)
+        self._atexit_cb: Callable[[], None] | None = _register_weak_atexit(self, "stop")
+
+    def _reap_apps(self) -> None:
+        """Reap and drop exited child processes so zombies and Popen handles do not accumulate."""
+        self._apps = [p for p in self._apps if p.poll() is None]
 
     @property
     def active(self) -> bool:
@@ -106,6 +127,7 @@ class LinuxBackgroundSession:
         return self._width, self._height
 
     def status(self) -> dict[str, Any]:
+        self._reap_apps()
         return {
             "active": self.active,
             "backend": "xvfb+x11",
@@ -113,7 +135,7 @@ class LinuxBackgroundSession:
             "display": self.display,
             "size": [self._width, self._height],
             "cursor": list(self._cursor),
-            "launched_pids": [p.pid for p in self._apps if p.poll() is None],
+            "launched_pids": [p.pid for p in self._apps],
         }
 
     def _init_x11_libs(self, disp: str) -> None:
@@ -185,6 +207,8 @@ class LinuxBackgroundSession:
     def start(self, width: int = 1920, height: int = 1080) -> dict[str, Any]:
         if self.active:
             return self.status()
+        if getattr(self, "_atexit_cb", None) is None:
+            self._atexit_cb = _register_weak_atexit(self, "stop")
         xvfb = shutil.which("Xvfb")
         if not xvfb:
             raise RuntimeError("Xvfb is not installed (install xorg-server-xvfb / xvfb for Linux background mode)")
@@ -245,6 +269,10 @@ class LinuxBackgroundSession:
                     pass
 
     def stop(self) -> dict[str, Any]:
+        cb = getattr(self, "_atexit_cb", None)
+        if cb is not None:
+            self._atexit_cb = None
+            atexit.unregister(cb)
         for p in self._apps:
             if p.poll() is None:
                 try:
@@ -330,6 +358,7 @@ class LinuxBackgroundSession:
             pass
 
     def launch(self, command: str | list[str], *, wait_ms: int = 400) -> dict[str, Any]:
+        self._reap_apps()
         env = self._env()
         argv = shlex.split(command) if isinstance(command, str) else [str(a) for a in command]
         if not argv:
@@ -341,6 +370,7 @@ class LinuxBackgroundSession:
         self._apps.append(proc)
         if wait_ms > 0:
             time.sleep(min(3.0, wait_ms / 1000.0))
+            self._reap_apps()
         return {"pid": proc.pid, "display": self._display_str, "command": argv}
 
     def capture(self, area: tuple[int, int, int, int] | None = None) -> Frame:

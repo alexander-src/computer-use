@@ -31,6 +31,7 @@ Subsystems:
 
 from __future__ import annotations
 
+import atexit
 import base64
 import ctypes
 import math
@@ -1376,7 +1377,7 @@ class MacInputDriver:
         if self._source:
             self._fw.cg.CGEventSourceSetLocalEventsSuppressionInterval(self._source, 0.0)
         self._last_pos: tuple[int, int] | None = None
-        _register_weak_atexit(self, "close")
+        self._atexit_cb = _register_weak_atexit(self, "close")
 
     @property
     def backend(self) -> str:
@@ -1388,6 +1389,10 @@ class MacInputDriver:
         return "macos-unicode"
 
     def close(self) -> None:
+        cb = getattr(self, "_atexit_cb", None)
+        if cb is not None:
+            self._atexit_cb = None
+            atexit.unregister(cb)
         src = getattr(self, "_source", None)
         if src:
             try:
@@ -1777,6 +1782,16 @@ class MacScreenCapture:
         if self._fw.has_window_list_image and not self._use_screencapture_only:
             return f"macos-cg+{enc}"
         return f"macos-screencapture+{enc}"
+
+    def close(self) -> None:
+        turbo = getattr(self, "_turbo", None)
+        if turbo is not None:
+            try:
+                turbo.close()
+            except Exception:
+                pass
+        self._last_thumb = None
+        self._last_frame_rect = None
 
     def _cgimage_to_rgba(self, cg_img: int) -> np.ndarray:
         fw = self._fw
@@ -2361,7 +2376,7 @@ class MacA11yTree:
         self._last_window_key: str | None = None
         self._ax_enabled_pids: set[int] = set()
         self._ax_enhanced_pids: set[int] = set()
-        _register_weak_atexit(self, "close")
+        self._atexit_cb = _register_weak_atexit(self, "close")
 
     def _clear_elems(self) -> None:
         for ptr in self._ref_to_elem.values():
@@ -2372,6 +2387,10 @@ class MacA11yTree:
         self._ref_to_elem.clear()
 
     def close(self) -> None:
+        cb = getattr(self, "_atexit_cb", None)
+        if cb is not None:
+            self._atexit_cb = None
+            atexit.unregister(cb)
         self._clear_elems()
 
     @property
@@ -2523,14 +2542,15 @@ class MacA11yTree:
             elements: list[dict[str, Any]] = []
             new_meta: dict[int, dict[str, Any]] = {}
             seen_skeys: dict[str, int] = {}
-            find_l = find.lower() if find else None
+            find_l = find.strip().lower() if find else None
+            walk_limit = max(max_elements * 2, 400) if find_l else max_elements
             visited = 0
             max_visit = 1400
             deadline = time.monotonic() + 0.35
 
             def walk(elem: int, depth: int, path: str) -> None:
                 nonlocal visited
-                if depth > max_depth or len(elements) >= max_elements or visited >= max_visit or time.monotonic() > deadline:
+                if depth > max_depth or len(elements) >= walk_limit or visited >= max_visit or time.monotonic() > deadline:
                     return
                 visited += 1
 
@@ -2560,42 +2580,41 @@ class MacA11yTree:
                                     fw.cf.CFRelease(t_el)
                         name = name[:120]
                         if role in MAC_INTERACTIVE_ROLES or bool(name):
-                            if find_l is None or (find_l in name.lower() or find_l in role or find_l in val.lower()):
-                                pos = fw.ax_attr_point(elem, "AXPosition")
-                                x_px = int(round(pos[0])) if pos else 0
-                                y_px = int(round(pos[1])) if pos else 0
-                                base_key = f"{win_key}|{path}|{role}|{name[:48]}"
-                                occ = seen_skeys.get(base_key, 0)
-                                seen_skeys[base_key] = occ + 1
-                                skey = f"{base_key}#{occ}"
-                                rid = self._key_to_ref.get(skey)
-                                if rid is None:
-                                    rid = self._next_ref
-                                    self._next_ref += 1
-                                    self._key_to_ref[skey] = rid
-                                states: list[str] = []
-                                if fw.ax_attr_str(elem, "AXFocused") == "true":
-                                    states.append("focused")
-                                if fw.ax_attr_str(elem, "AXSelected") == "true" or (role == "checkbox" and val == "1"):
-                                    states.append("selected")
-                                if fw.ax_attr_str(elem, "AXEnabled") == "false":
-                                    states.append("disabled")
-                                rec = {
-                                    "ref": rid,
-                                    "role": role,
-                                    "name": name,
-                                    "value": val[:80] if (val and val != name) else "",
-                                    "states": states,
-                                    "bbox": [x_px, y_px, w_px, h_px],
-                                    "center": [x_px + w_px // 2, y_px + h_px // 2],
-                                }
-                                elements.append(rec)
-                                new_meta[rid] = rec
-                                old_ptr = self._ref_to_elem.get(rid)
-                                if old_ptr:
-                                    fw.cf.CFRelease(old_ptr)
-                                fw.cf.CFRetain(elem)
-                                self._ref_to_elem[rid] = elem
+                            pos = fw.ax_attr_point(elem, "AXPosition")
+                            x_px = int(round(pos[0])) if pos else 0
+                            y_px = int(round(pos[1])) if pos else 0
+                            base_key = f"{win_key}|{path}|{role}|{name[:48]}"
+                            occ = seen_skeys.get(base_key, 0)
+                            seen_skeys[base_key] = occ + 1
+                            skey = f"{base_key}#{occ}"
+                            rid = self._key_to_ref.get(skey)
+                            if rid is None:
+                                rid = self._next_ref
+                                self._next_ref += 1
+                                self._key_to_ref[skey] = rid
+                            states: list[str] = []
+                            if fw.ax_attr_str(elem, "AXFocused") == "true":
+                                states.append("focused")
+                            if fw.ax_attr_str(elem, "AXSelected") == "true" or (role == "checkbox" and val == "1"):
+                                states.append("selected")
+                            if fw.ax_attr_str(elem, "AXEnabled") == "false":
+                                states.append("disabled")
+                            rec = {
+                                "ref": rid,
+                                "role": role,
+                                "name": name,
+                                "value": val[:80] if (val and val != name) else "",
+                                "states": states,
+                                "bbox": [x_px, y_px, w_px, h_px],
+                                "center": [x_px + w_px // 2, y_px + h_px // 2],
+                            }
+                            elements.append(rec)
+                            new_meta[rid] = rec
+                            old_ptr = self._ref_to_elem.get(rid)
+                            if old_ptr:
+                                fw.cf.CFRelease(old_ptr)
+                            fw.cf.CFRetain(elem)
+                            self._ref_to_elem[rid] = elem
 
                 children = self._copy_children(elem, raw_role)
                 if not children:
@@ -2603,7 +2622,7 @@ class MacA11yTree:
                 try:
                     n_ch = min(int(fw.cf.CFArrayGetCount(children)), 64)
                     for idx in range(n_ch):
-                        if len(elements) >= max_elements or visited >= max_visit or time.monotonic() > deadline:
+                        if len(elements) >= walk_limit or visited >= max_visit or time.monotonic() > deadline:
                             break
                         ch = fw.cf.CFArrayGetValueAtIndex(children, idx)
                         if ch:
@@ -2640,6 +2659,12 @@ class MacA11yTree:
             fw.cf.CFRelease(app_el)
 
         self._ref_map = new_meta
+        if find_l:
+            elements = [
+                e for e in elements
+                if find_l in e["name"].lower() or find_l in e["role"].lower() or find_l in e.get("value", "").lower()
+            ]
+        elements = elements[:max_elements]
         want_diff = (diff is True) or (diff == "auto" and bool(self._last_snapshot) and find is None)
         is_diff = False
         if want_diff and self._last_snapshot:

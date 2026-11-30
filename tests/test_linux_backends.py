@@ -471,6 +471,83 @@ class TestLinuxBackgroundSession(unittest.TestCase):
         self.assertEqual(cmds[1], ["xdotool", "mousedown", "3"])
         self.assertEqual(cmds[-1], ["xdotool", "mouseup", "3"])
 
+    def test_launch_and_status_reap_exited_child_processes(self):
+        bg, _ = self._make_bg(with_xtst=True)
+        bg._env = lambda: {"DISPLAY": ":99"}
+
+        class _FakePopen:
+            def __init__(self, pid: int, rc: int | None):
+                self.pid = pid
+                self._rc = rc
+                self.poll_calls = 0
+
+            def poll(self):
+                self.poll_calls += 1
+                return self._rc
+
+        dead1 = _FakePopen(101, 0)
+        dead2 = _FakePopen(102, 1)
+        alive1 = _FakePopen(103, None)
+        launched = _FakePopen(104, None)
+        bg._apps = [dead1, alive1, dead2]
+
+        with mock.patch.object(linux_bg.subprocess, "Popen", return_value=launched):
+            res = bg.launch(["my-app", "--flag"], wait_ms=0)
+
+        self.assertEqual(res["pid"], 104)
+        self.assertEqual([p.pid for p in bg._apps], [103, 104])
+        self.assertGreaterEqual(dead1.poll_calls, 1)
+        self.assertGreaterEqual(dead2.poll_calls, 1)
+
+        # When alive1 later exits, status() also reaps and drops it from _apps
+        alive1._rc = 0
+        st = bg.status()
+        self.assertEqual(st["launched_pids"], [104])
+        self.assertEqual([p.pid for p in bg._apps], [104])
+
+
+class TestLinuxA11ySparseCache(unittest.TestCase):
+    def test_sparse_cache_prunes_expired_ttl_entries(self):
+        import a11y
+
+        ax = a11y.A11yTree.__new__(a11y.A11yTree)
+        ax._bus = None
+        ax._atspi = types.SimpleNamespace(get_desktop=lambda _idx: object())
+        ax._enabled_tried = True
+        ax._orig_is_enabled = None
+        ax._orig_sr_enabled = None
+        ax._interactive_role_ids = set()
+        ax._text_role_ids = set()
+        ax._next_ref = 1
+        ax._key_to_ref = {}
+        ax._ref_map = {}
+        ax._ref_objs = {}
+        ax._last_window_key = ""
+        ax._last_lines = {}
+        ax._sparse_cache = {}
+        ax._available = True
+        ax._atexit_cb = None
+        ax._pick_root = lambda desktop, **kw: None
+
+        clock = [10.0]
+        with mock.patch.object(a11y.time, "perf_counter", side_effect=lambda: clock[0]):
+            ax.snapshot(window_id="w1")
+            self.assertEqual(set(ax._sparse_cache.keys()), {"w1"})
+
+            clock[0] = 11.0
+            ax.snapshot(window_id="w2")
+            self.assertEqual(set(ax._sparse_cache.keys()), {"w1", "w2"})
+
+            # At t=14.5, w1 (age 4.5s >= 4.0s) is pruned while w2 (age 3.5s < 4.0s) stays
+            clock[0] = 14.5
+            ax.snapshot(window_id="w3")
+            self.assertEqual(set(ax._sparse_cache.keys()), {"w2", "w3"})
+
+            # At t=15.1, w2 (age 4.1s >= 4.0s) is pruned too
+            clock[0] = 15.1
+            ax.snapshot(window_id="w4")
+            self.assertEqual(set(ax._sparse_cache.keys()), {"w3", "w4"})
+
 
 class TestLinuxClipboard(unittest.TestCase):
     def test_klipper_dbus_failover_to_wayland_and_x11(self):

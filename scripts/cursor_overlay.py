@@ -33,10 +33,27 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
+
+
+def _register_weak_atexit(obj: Any, method_name: str) -> Callable[[], None]:
+    """Register an atexit cleanup callback via weakref so instances are never pinned in memory."""
+    ref = weakref.ref(obj)
+
+    def _cleanup() -> None:
+        inst = ref()
+        if inst is not None:
+            try:
+                getattr(inst, method_name)()
+            except Exception:
+                pass
+
+    atexit.register(_cleanup)
+    return _cleanup
 
 
 @dataclass
@@ -1357,7 +1374,7 @@ class CursorOverlay:
         self._last_active = 0.0
         self._ripples: list[_Ripple] = []
         self._active_rect: tuple[int, int, int, int] | None = None
-        atexit.register(self.close)
+        self._atexit_cb: Callable[[], None] | None = _register_weak_atexit(self, "close")
 
     @property
     def backend(self) -> str:
@@ -1392,6 +1409,8 @@ class CursorOverlay:
             stop_ev = threading.Event()
             self._stop = stop_ev
             self._wake.clear()
+            if getattr(self, "_atexit_cb", None) is None:
+                self._atexit_cb = _register_weak_atexit(self, "close")
             t = threading.Thread(target=self._run_loop, args=(stop_ev,), name="agcu-cursor-overlay", daemon=True)
             self._thread = t
             t.start()
@@ -1481,11 +1500,15 @@ class CursorOverlay:
 
     def close(self) -> None:
         with self._lock:
+            cb = getattr(self, "_atexit_cb", None)
+            self._atexit_cb = None
             self._closing = True
             self._stop.set()
             self._wake.set()
             self._active_rect = None
             t = self._thread
+        if cb is not None:
+            atexit.unregister(cb)
         if t is not None and t is not threading.current_thread() and t.is_alive():
             t.join(timeout=2.0)
         with self._lock:

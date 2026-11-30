@@ -157,6 +157,11 @@ class RecordingCapture(capture.ScreenCapture):
         self._idx = 0
         self.capture_calls: list[dict[str, Any]] = []
         self.encode_calls: list[dict[str, Any]] = []
+        self.closed = 0
+
+    def close(self) -> None:
+        self.closed += 1
+        super().close()
 
     def capture(self, **kwargs) -> capture.Frame:
         self.capture_calls.append(dict(kwargs))
@@ -1082,6 +1087,201 @@ class TestDesktopActAndCoordResolution(unittest.TestCase):
         self.assertGreater(oy, 0)
         self.assertLess(cw, 600)
         self.assertLess(ch, 450)
+
+
+class TestLifecycleHotReloadAndCleanup(unittest.TestCase):
+    def test_hot_reload_syntax_error_preserves_live_engine_and_mtimes(self):
+        import importlib.util
+        import types
+
+        with tempfile.TemporaryDirectory() as td:
+            sample = Path(td) / "sample_mod.py"
+            sample.write_text("VALUE = 1\n", encoding="utf-8")
+
+            shutdown_calls = 0
+
+            class _FakeEngine:
+                def shutdown(self) -> None:
+                    nonlocal shutdown_calls
+                    shutdown_calls += 1
+
+            srv = mcp.MCPServer.__new__(mcp.MCPServer)
+            srv.engine = _FakeEngine()
+
+            with mock.patch.object(mcp, "_SCRIPT_DIR", td):
+                mtimes_ok = mcp.MCPServer._script_mtimes()
+                # Write transient invalid syntax with a bumped mtime
+                sample.write_text("def broken(:\n", encoding="utf-8")
+                bumped_ns = mtimes_ok["sample_mod.py"] + 1_000_000_000
+                os.utime(sample, ns=(bumped_ns, bumped_ns))
+
+                ret_srv, ret_mtimes = srv._maybe_hot_reload(mtimes_ok)
+                self.assertIs(ret_srv, srv)
+                self.assertEqual(ret_mtimes, mtimes_ok)
+                self.assertEqual(shutdown_calls, 0)
+
+                # Once the file is saved cleanly again, pre-validation passes and reload proceeds
+                sample.write_text("VALUE = 2\n", encoding="utf-8")
+                fixed_ns = bumped_ns + 1_000_000_000
+                os.utime(sample, ns=(fixed_ns, fixed_ns))
+                new_srv_sentinel = object()
+
+                class _FakeLoader:
+                    @staticmethod
+                    def exec_module(mod):
+                        mod.MCPServer = lambda: new_srv_sentinel
+
+                fake_spec = types.SimpleNamespace(name="computer_use_mcp_live", loader=_FakeLoader())
+                with (
+                    mock.patch.object(importlib, "reload", side_effect=lambda m: m),
+                    mock.patch.object(importlib.util, "spec_from_file_location", return_value=fake_spec),
+                    mock.patch.object(importlib.util, "module_from_spec", return_value=types.ModuleType("computer_use_mcp_live")),
+                ):
+                    reloaded_srv, reloaded_mtimes = srv._maybe_hot_reload(ret_mtimes)
+
+                self.assertIs(reloaded_srv, new_srv_sentinel)
+                self.assertEqual(shutdown_calls, 1)
+                self.assertEqual(reloaded_mtimes["sample_mod.py"], fixed_ns)
+
+    def test_shutdown_closes_capture_and_unlinks_pid_scoped_quick_screenshot(self):
+        frame = _make_frame(320, 200, (30, 40, 50, 255))
+        eng, _, cap, *_ = _build_engine(frames=[frame])
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(mcp.tempfile, "gettempdir", return_value=td):
+                saved = eng._save_quick_screenshot(frame, cursor_pos=(50, 60))
+                self.assertIsNotNone(saved)
+                dst, scope_tag = saved
+                self.assertEqual(scope_tag, "last_image")
+                self.assertIn(f"-{os.getpid()}.jpg", os.path.basename(dst))
+                self.assertTrue(os.path.isfile(dst))
+                self.assertEqual(eng._quick_screenshot_path, dst)
+
+                # On POSIX with O_NOFOLLOW, a symlink at the temp path must not overwrite its target
+                if hasattr(os, "O_NOFOLLOW") and hasattr(os, "symlink"):
+                    victim = os.path.join(td, "victim.txt")
+                    Path(victim).write_text("keep-me", encoding="utf-8")
+                    os.symlink(victim, f"{dst}.tmp")
+                    self.assertIsNone(eng._save_quick_screenshot(frame, cursor_pos=(50, 60)))
+                    self.assertEqual(Path(victim).read_text(encoding="utf-8"), "keep-me")
+                    os.unlink(f"{dst}.tmp")
+
+                eng.shutdown()
+                self.assertEqual(cap.closed, 1)
+                self.assertIsNone(eng._quick_screenshot_path)
+                self.assertFalse(os.path.exists(dst))
+                # Idempotent second shutdown does not fail
+                eng.shutdown()
+
+    def test_weak_atexit_allows_gc_unregisters_on_close_and_capture_close_idempotent(self):
+        import gc
+        import weakref
+
+        import cursor_overlay
+        import linux_bg
+        import macos_backend
+        import win32_backend
+
+        # 1. Verify weakref atexit never pins instances and unregisters cleanly on close()/stop()
+        cases = [
+            (a11y, lambda: a11y.A11yTree(), "close"),
+            (cursor_overlay, lambda: cursor_overlay.CursorOverlay(), "close"),
+            (uinput_driver, lambda: uinput_driver.InputDriver(lambda: (1920, 1080)), "close"),
+            (linux_bg, lambda: linux_bg.LinuxBackgroundSession(), "stop"),
+            (fast_ocr, lambda: fast_ocr.FastOCR(workers=1), "close"),
+        ]
+        for mod, factory, close_name in cases:
+            registered: list[Any] = []
+            unregistered: list[Any] = []
+            with (
+                mock.patch.object(mod.atexit, "register", side_effect=registered.append),
+                mock.patch.object(mod.atexit, "unregister", side_effect=unregistered.append),
+            ):
+                # Check GC is not pinned by atexit registration
+                obj_gc = factory()
+                wref = weakref.ref(obj_gc)
+                self.assertEqual(len(registered), 1, msg=f"{mod.__name__} did not register atexit")
+                del obj_gc
+                gc.collect()
+                self.assertIsNone(wref(), msg=f"{mod.__name__} was pinned by strong atexit ref")
+                # Invoking dead weak callback is a safe no-op
+                registered[0]()
+
+                # Check close()/stop() unregisters the exact callback idempotently
+                obj_cl = factory()
+                self.assertEqual(len(registered), 2)
+                cb = registered[1]
+                getattr(obj_cl, close_name)()
+                getattr(obj_cl, close_name)()
+                self.assertEqual(unregistered, [cb], msg=f"{mod.__name__}.{close_name} did not unregister once")
+
+        # 2. TurboJpegEncoder registers via weakref and unregisters on close()
+        destroyed: list[int] = []
+
+        class _FakeTJLib:
+            def __init__(self):
+                self.tjInitCompress = mock.Mock(return_value=0xBEEF)
+                self.tjCompress2 = mock.Mock()
+                self.tjFree = mock.Mock()
+                self.tjDestroy = mock.Mock(side_effect=lambda h: destroyed.append(h))
+
+        tj_reg: list[Any] = []
+        tj_unreg: list[Any] = []
+        with (
+            mock.patch.object(capture.ctypes.util, "find_library", return_value="libturbojpeg.so"),
+            mock.patch.object(capture.ctypes, "CDLL", return_value=_FakeTJLib()),
+            mock.patch.object(capture.atexit, "register", side_effect=tj_reg.append),
+            mock.patch.object(capture.atexit, "unregister", side_effect=tj_unreg.append),
+        ):
+            enc_gc = capture.TurboJpegEncoder()
+            w_tj = weakref.ref(enc_gc)
+            self.assertTrue(enc_gc.available)
+            del enc_gc
+            gc.collect()
+            self.assertIsNone(w_tj())
+            tj_reg[0]()
+
+            enc_cl = capture.TurboJpegEncoder()
+            cb_tj = tj_reg[1]
+            enc_cl.close()
+            enc_cl.close()
+            self.assertFalse(enc_cl.available)
+            self.assertEqual(destroyed, [0xBEEF])
+            self.assertEqual(tj_unreg, [cb_tj])
+
+        # 3. ScreenCapture.close(), WinScreenCapture.close(), and MacScreenCapture.close() release resources
+        sc = capture.ScreenCapture.__new__(capture.ScreenCapture)
+        sc._tj = mock.MagicMock()
+        sc._last_thumb = np.zeros((2, 2, 3), dtype=np.uint8)
+        sc._last_frame_rect = (0, 0, 10, 10, 1.0)
+        sc._kwin_ss = object()
+        sc.close()
+        sc._tj.close.assert_called_once()
+        self.assertIsNone(sc._last_thumb)
+        self.assertIsNone(sc._kwin_ss)
+
+        wsc = win32_backend.WinScreenCapture.__new__(win32_backend.WinScreenCapture)
+        wsc._tj = mock.MagicMock()
+        wsc._gdiplus = mock.MagicMock()
+        wsc._gdip_token = win32_backend._ULONG_PTR(42)
+        wsc._atexit_cb = lambda: None
+        wsc._last_thumb = np.zeros((2, 2, 3), dtype=np.uint8)
+        wsc._last_frame_rect = (0, 0, 10, 10, 1.0)
+        with mock.patch.object(win32_backend.atexit, "unregister") as mock_win_unreg:
+            wsc.close()
+            wsc.close()
+        wsc._gdiplus.GdiplusShutdown.assert_called_once()
+        mock_win_unreg.assert_called_once()
+        self.assertEqual(wsc._gdip_token.value, 0)
+        self.assertEqual(wsc._tj.close.call_count, 2)
+        self.assertIsNone(wsc._last_thumb)
+
+        msc = macos_backend.MacScreenCapture.__new__(macos_backend.MacScreenCapture)
+        msc._turbo = mock.MagicMock()
+        msc._last_thumb = np.zeros((2, 2, 3), dtype=np.uint8)
+        msc._last_frame_rect = (0, 0, 10, 10, 1.0)
+        msc.close()
+        msc._turbo.close.assert_called_once()
+        self.assertIsNone(msc._last_thumb)
 
 
 if __name__ == "__main__":

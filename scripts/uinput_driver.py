@@ -23,7 +23,24 @@ import struct
 import subprocess
 import threading
 import time
-from typing import Callable
+import weakref
+from typing import Any, Callable
+
+
+def _register_weak_atexit(obj: Any, method_name: str) -> Callable[[], None]:
+    """Register an atexit cleanup callback via weakref so instances are never pinned in memory."""
+    ref = weakref.ref(obj)
+
+    def _cleanup() -> None:
+        inst = ref()
+        if inst is not None:
+            try:
+                getattr(inst, method_name)()
+            except Exception:
+                pass
+
+    atexit.register(_cleanup)
+    return _cleanup
 
 # Linux input event constants (linux/input-event-codes.h)
 EV_SYN = 0x00
@@ -361,7 +378,7 @@ class InputDriver:
         self._layout: str = detect_keyboard_layout()
         self._uinput_lock = threading.Lock()
         self._closed = False
-        atexit.register(self.close)
+        self._atexit_cb: Callable[[], None] | None = _register_weak_atexit(self, "close")
 
     def prewarm(self) -> None:
         """Open /dev/uinput virtual devices asynchronously at server startup to skip the 200 ms first-call settle."""
@@ -467,10 +484,14 @@ class InputDriver:
 
     def close(self) -> None:
         with self._uinput_lock:
+            cb = getattr(self, "_atexit_cb", None)
+            self._atexit_cb = None
             self._closed = True
             fds = [fd for fd in (self._ptr_fd, self._kbd_fd) if fd is not None]
             self._ptr_fd = None
             self._kbd_fd = None
+        if cb is not None:
+            atexit.unregister(cb)
         for fd in fds:
             if fcntl is not None:
                 try:
