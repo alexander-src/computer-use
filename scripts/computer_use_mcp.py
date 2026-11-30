@@ -50,7 +50,23 @@ if _SCRIPT_DIR not in sys.path:
 from capture import Frame, crop_frame_logical
 from clipboard import DEFAULT_CLIPBOARD_GET_MAX_CHARS, validate_clipboard_text
 from cursor_overlay import CursorOverlay
+from doctor import (
+    collect_doctor_report as collect_doctor_report,
+    format_doctor_text as format_doctor_text,
+    run_doctor as _run_doctor_impl,
+)
 from fast_ocr import FastOCR, format_ocr_compact, group_ocr_lines
+from policy import (
+    ALLOW_APPS_ENV as ALLOW_APPS_ENV,
+    DENY_APPS_ENV as DENY_APPS_ENV,
+    AppPolicy,
+    PolicyDecision,
+    PolicyViolationError,
+    check_app_policy as check_app_policy,
+    enforce_app_policy as enforce_app_policy,
+    extract_command_basename as extract_command_basename,
+    parse_policy_patterns as parse_policy_patterns,
+)
 from uinput_driver import _split_combo_tokens
 
 SERVER_NAME = "computer-use"
@@ -342,7 +358,7 @@ def validate_trace_file(path: str) -> dict[str, Any]:
                     line_ok = False
                 elif s_ok is True and mode in ("foreground", "background"):
                     try:
-                        validate_act_steps([s_args], background=is_bg)
+                        validate_act_steps([s_args], background=is_bg, policy=AppPolicy())
                     except ValueError as exc:
                         errors.append(f"line {lineno} step[{s_idx}]: invalid step args ({exc})")
                         line_ok = False
@@ -385,11 +401,20 @@ def validate_trace_file(path: str) -> dict[str, Any]:
 class StepValidationError(ValueError):
     """Raised when pre-execution desktop_act step validation fails."""
 
-    def __init__(self, step_index: int, op: str, detail: str, path: str | None = None) -> None:
+    def __init__(
+        self,
+        step_index: int,
+        op: str,
+        detail: str,
+        path: str | None = None,
+        *,
+        policy_violation: PolicyViolationError | None = None,
+    ) -> None:
         self.step_index = step_index
         self.op = op
         self.detail = detail
         self.path = path or f"step[{step_index}]"
+        self.policy_violation = policy_violation
         super().__init__(f"{self.path}: {detail}")
 
 
@@ -476,10 +501,12 @@ def validate_act_steps(
     background: bool = False,
     max_expanded_steps: int = _MAX_EXPANDED_ACT_STEPS,
     skip_continue_on_error: bool = False,
+    policy: AppPolicy | None = None,
 ) -> dict[str, Any]:
     """Validate a desktop_act step list before executing step 0 and return the normalized plan."""
     if not isinstance(steps, list) or not steps:
         raise ValueError("'steps' must be a non-empty list")
+    active_policy = policy if policy is not None else AppPolicy.from_env()
 
     def _validate_list(
         step_list: list[Any],
@@ -621,6 +648,13 @@ def validate_act_steps(
                     mode = _opt_str(raw_step.get("mode"), "auto").lower() or "auto"
                     if mode not in _VALID_TYPE_MODES:
                         raise ValueError(f"Unsupported type mode: {mode!r}")
+                    raw_open_app = raw_step.get("app")
+                    if active_policy.active and raw_open_app is not None and str(raw_open_app).strip():
+                        active_policy.enforce(
+                            app=str(raw_open_app),
+                            command=str(raw_open_app),
+                            action="open_url",
+                        )
                     entry["url"] = url
                 elif op in ("key", "hotkey", "press"):
                     keys = raw_step.get("keys") if raw_step.get("keys") is not None else raw_step.get("key")
@@ -665,7 +699,12 @@ def validate_act_steps(
                         raise ValueError("ax_action requires 'ref'")
                     entry["ref"] = _opt_int(rid, 0)
                 elif op == "focus":
-                    pass
+                    if active_policy.active and (raw_step.get("app") is not None or raw_step.get("title") is not None):
+                        active_policy.enforce(
+                            app=_opt_str(raw_step.get("app"), "") or None,
+                            title=_opt_str(raw_step.get("title"), "") or None,
+                            action="focus",
+                        )
                 elif op == "window":
                     raw_wact = raw_step.get("window_action") if raw_step.get("window_action") is not None else raw_step.get("subaction")
                     if raw_wact is not None and not isinstance(raw_wact, str):
@@ -678,6 +717,12 @@ def validate_act_steps(
                             val_i = _opt_int(raw_step[k], 0)
                             if k in ("w", "h") and val_i <= 0:
                                 raise ValueError(f"window {k} must be > 0, got {val_i}")
+                    if active_policy.active and (raw_step.get("app") is not None or raw_step.get("title") is not None):
+                        active_policy.enforce(
+                            app=_opt_str(raw_step.get("app"), "") or None,
+                            title=_opt_str(raw_step.get("title"), "") or None,
+                            action=f"window:{wact}",
+                        )
                     entry["window_action"] = wact
                 elif op == "launch":
                     cmd = raw_step.get("command")
@@ -693,6 +738,12 @@ def validate_act_steps(
                         raise ValueError("timeout_ms must be >= 0")
                     if _opt_int(raw_step.get("wait_ms"), 500) < 0:
                         raise ValueError("wait_ms must be >= 0")
+                    if active_policy.active:
+                        active_policy.enforce(
+                            command=cmd,
+                            wait_app=_opt_str(raw_step.get("wait_app"), "") or None,
+                            action="launch",
+                        )
                 elif op == "wait":
                     if _opt_int(raw_step.get("timeout_ms"), 4000) < 0:
                         raise ValueError("timeout_ms must be >= 0")
@@ -733,6 +784,8 @@ def validate_act_steps(
                         DesktopEngine._parse_area(raw_step.get("area"), required=False)
             except StepValidationError:
                 raise
+            except PolicyViolationError as exc:
+                raise StepValidationError(t_idx, op, str(exc), path=loc, policy_violation=exc) from exc
             except ValueError as exc:
                 raise StepValidationError(t_idx, op, str(exc), path=loc) from exc
 
@@ -823,6 +876,7 @@ class DesktopEngine:
         overlay: CursorOverlay | None = None,
         background=None,
         ocr: FastOCR | None = None,
+        policy: AppPolicy | None = None,
     ):
         self._is_windows = sys.platform == "win32"
         self._is_macos = sys.platform == "darwin"
@@ -894,6 +948,8 @@ class DesktopEngine:
         self._audit_max_bytes = _env_int("COMPUTER_USE_AUDIT_MAX_BYTES", _AUDIT_DEFAULT_MAX_BYTES, min_val=0)
         self._audit_backups = _env_int("COMPUTER_USE_AUDIT_BACKUPS", _AUDIT_DEFAULT_BACKUPS, min_val=0)
         self._audit_lock = threading.Lock()
+        self._explicit_policy: AppPolicy | None = policy
+        self._tool_audit_state = threading.local()
         self._trace_path = os.environ.get("COMPUTER_USE_TRACE_FILE", "").strip() or None
         self._trace_lock = threading.Lock()
         self._telemetry_lock = threading.Lock()
@@ -1089,7 +1145,16 @@ class DesktopEngine:
                 os.replace(src, dst)
         os.replace(path, f"{path}.1")
 
-    def audit(self, tool: str, args: dict[str, Any], ok: bool, elapsed_ms: float, error: str | None = None) -> None:
+    def audit(
+        self,
+        tool: str,
+        args: dict[str, Any],
+        ok: bool,
+        elapsed_ms: float,
+        error: str | None = None,
+        *,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
         path = self._audit_path
         if not path:
             return
@@ -1104,6 +1169,10 @@ class DesktopEngine:
             }
             if error:
                 rec["error"] = error
+            if extra:
+                for ek, ev in extra.items():
+                    if ek not in rec:
+                        rec[ek] = ev
             payload = (json.dumps(rec, separators=(",", ":")) + "\n").encode("utf-8")
             parent = os.path.dirname(path)
             with self._audit_lock:
@@ -1143,6 +1212,117 @@ class DesktopEngine:
                             pass
         except Exception:
             pass
+
+    @property
+    def policy(self) -> AppPolicy:
+        if self._explicit_policy is not None:
+            return self._explicit_policy
+        return AppPolicy.from_env()
+
+    def _begin_tool_audit_scope(self) -> None:
+        self._tool_audit_state.audited = False
+
+    def _mark_tool_audited(self) -> None:
+        self._tool_audit_state.audited = True
+
+    def _consume_tool_audited(self) -> bool:
+        was = bool(getattr(self._tool_audit_state, "audited", False))
+        self._tool_audit_state.audited = False
+        return was
+
+    def _audit_policy_denial(
+        self,
+        tool: str,
+        args: dict[str, Any],
+        exc: PolicyViolationError,
+        *,
+        elapsed_ms: float = 0.0,
+    ) -> None:
+        self.audit(
+            tool,
+            args,
+            False,
+            elapsed_ms,
+            str(exc),
+            extra={
+                "policy_denied": True,
+                "policy_mode": exc.mode,
+                "policy_rule": exc.rule,
+            },
+        )
+        exc._audited = True
+        self._mark_tool_audited()
+
+    def _lookup_window_for_policy(
+        self,
+        *,
+        window_id: Any = None,
+        app: Any = None,
+        title: Any = None,
+    ) -> dict[str, Any] | None:
+        if not hasattr(self.windows, "find_window"):
+            return None
+        try:
+            win = self.windows.find_window(window_id=window_id, app=app, title=title)
+            return win if isinstance(win, dict) else None
+        except Exception:
+            return None
+
+    def _enforce_app_policy(
+        self,
+        tool: str,
+        args: dict[str, Any],
+        *,
+        app: str | None = None,
+        title: str | None = None,
+        command: Any = None,
+        wait_app: str | None = None,
+        window: dict[str, Any] | None = None,
+        action: str | None = None,
+        elapsed_ms: float = 0.0,
+    ) -> PolicyDecision:
+        pol = self.policy
+        if not pol.active:
+            return PolicyDecision(allowed=True, mode="permissive", rule=None, reason="permissive")
+        try:
+            return pol.enforce(
+                app=app,
+                title=title,
+                command=command,
+                wait_app=wait_app,
+                window=window,
+                action=action,
+            )
+        except PolicyViolationError as exc:
+            self._audit_policy_denial(tool, args, exc, elapsed_ms=elapsed_ms)
+            raise
+
+    def _enforce_window_target_policy(
+        self,
+        tool: str,
+        args: dict[str, Any],
+        *,
+        window_id: Any = None,
+        app: Any = None,
+        title: Any = None,
+        action: str | None = None,
+        elapsed_ms: float = 0.0,
+    ) -> PolicyDecision:
+        pol = self.policy
+        if not pol.active:
+            return PolicyDecision(allowed=True, mode="permissive", rule=None, reason="permissive")
+        win = self._lookup_window_for_policy(window_id=window_id, app=app, title=title)
+        app_s = str(app) if app is not None else None
+        title_s = str(title) if title is not None else None
+        return self._enforce_app_policy(
+            tool,
+            args,
+            app=app_s,
+            title=title_s,
+            window=win,
+            action=action,
+            elapsed_ms=elapsed_ms,
+        )
 
     @staticmethod
     def _default_trace_path() -> str:
@@ -1660,6 +1840,7 @@ class DesktopEngine:
             "uinput_writable": uinput_writable,
             "cached_refs": len(self.a11y._ref_map),
             "last_image_rect": list(self.last_image_rect) if self.last_image_rect else None,
+            "policy": self.policy.summary(),
             "telemetry": self.get_telemetry(),
         }
         if mac_perms is not None:
@@ -1679,12 +1860,27 @@ class DesktopEngine:
                 launch_kw["background"] = True
             if action in ("start", "attach"):
                 if args.get("command"):
+                    self._enforce_app_policy(
+                        "desktop_background",
+                        args,
+                        command=args["command"],
+                        wait_app=_opt_str(args.get("wait_app"), "") or None,
+                        action=f"background:{action}",
+                    )
                     launched = self.windows.launch(args["command"], **launch_kw)
                     win = launched.get("window")
                     if win:
                         self.last_bg_image_rect = None
                     res = self.background.attach(window_id=win["id"]) if win else {"launched": launched, **self.background.status()}
                     return [{"type": "text", "text": json.dumps(res, indent=2)}]
+                self._enforce_window_target_policy(
+                    "desktop_background",
+                    args,
+                    window_id=args.get("window_id"),
+                    app=args.get("app"),
+                    title=args.get("title"),
+                    action=f"background:{action}",
+                )
                 self.last_bg_image_rect = None
                 res = self.background.attach(window_id=args.get("window_id"), app=args.get("app"), title=args.get("title"))
                 return [{"type": "text", "text": json.dumps(res, indent=2)}]
@@ -1692,6 +1888,13 @@ class DesktopEngine:
                 cmd = args.get("command")
                 if not cmd:
                     raise ValueError("Missing 'command' for desktop_background(action='launch')")
+                self._enforce_app_policy(
+                    "desktop_background",
+                    args,
+                    command=cmd,
+                    wait_app=_opt_str(args.get("wait_app"), "") or None,
+                    action="background:launch",
+                )
                 launched = self.windows.launch(cmd, **launch_kw)
                 win = launched.get("window")
                 if win:
@@ -1702,6 +1905,14 @@ class DesktopEngine:
             raise ValueError(f"Unsupported {os_name} background action: {action!r}")
         else:
             if action == "start":
+                if args.get("command"):
+                    self._enforce_app_policy(
+                        "desktop_background",
+                        args,
+                        command=args["command"],
+                        wait_app=_opt_str(args.get("wait_app"), "") or None,
+                        action="background:start",
+                    )
                 self.last_bg_image_rect = None
                 res = self.background.start(width=_opt_int(args.get("width"), 1920), height=_opt_int(args.get("height"), 1080))
                 if args.get("command"):
@@ -1711,6 +1922,13 @@ class DesktopEngine:
                 cmd = args.get("command")
                 if not cmd:
                     raise ValueError("Missing 'command' for desktop_background(action='launch')")
+                self._enforce_app_policy(
+                    "desktop_background",
+                    args,
+                    command=cmd,
+                    wait_app=_opt_str(args.get("wait_app"), "") or None,
+                    action="background:launch",
+                )
                 res = self.background.launch(cmd, wait_ms=_opt_int(args.get("wait_ms"), 500))
                 return [{"type": "text", "text": json.dumps(res, indent=2)}]
             raise ValueError(f"Unsupported Linux background action: {action!r} (use start, launch, status, stop)")
@@ -1735,6 +1953,13 @@ class DesktopEngine:
             cmd = args.get("command")
             if not cmd:
                 raise ValueError("Missing 'command' for launch")
+            self._enforce_app_policy(
+                "desktop_windows",
+                args,
+                command=cmd,
+                wait_app=_opt_str(args.get("wait_app"), "") or None,
+                action="launch",
+            )
             if _opt_bool(args.get("background"), False) and not (self._is_windows or self._is_macos):
                 return [{"type": "text", "text": json.dumps(self.background.launch(cmd, wait_ms=_opt_int(args.get("wait_ms"), 500)), indent=2)}]
             launch_kw: dict[str, Any] = {"wait_app": args.get("wait_app"), "timeout_ms": _opt_int(args.get("timeout_ms"), 4000)}
@@ -1747,6 +1972,14 @@ class DesktopEngine:
             return [{"type": "text", "text": json.dumps(res, indent=2)}]
         if action not in self._WINDOW_CONTROL_ACTIONS:
             raise ValueError(f"Unsupported window action: {action!r}")
+        self._enforce_window_target_policy(
+            "desktop_windows",
+            args,
+            window_id=args.get("window_id"),
+            app=args.get("app"),
+            title=args.get("title"),
+            action=action,
+        )
         res = self.windows.control(
             action,
             window_id=args.get("window_id"),
@@ -2310,22 +2543,38 @@ class DesktopEngine:
         trace_target_path = self._trace_path or (self._default_trace_path() if want_trace else None)
 
         if dry_run:
-            plan = validate_act_steps(raw_steps, background=bg)
+            try:
+                plan = validate_act_steps(raw_steps, background=bg, policy=self.policy)
+            except StepValidationError as exc:
+                if exc.policy_violation is not None:
+                    self._audit_policy_denial(
+                        "desktop_act",
+                        args,
+                        exc.policy_violation,
+                        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                    exc._audited = True  # type: ignore[attr-defined]
+                raise
             return [{"type": "text", "text": json.dumps({"dry_run": True, **plan}, indent=2)}]
 
         try:
-            validate_act_steps(raw_steps, background=bg, skip_continue_on_error=True)
+            validate_act_steps(raw_steps, background=bg, skip_continue_on_error=True, policy=self.policy)
         except StepValidationError as exc:
             total_ms = (time.perf_counter() - t0) * 1000.0
             with self._telemetry_lock:
                 self._total_act_calls += 1
-            err_rec = {
+            err_rec: dict[str, Any] = {
                 "step": exc.step_index,
                 "op": exc.op,
                 "ok": False,
                 "validation_error": True,
                 "error": str(exc),
             }
+            if exc.policy_violation is not None:
+                self._audit_policy_denial("desktop_act", args, exc.policy_violation, elapsed_ms=total_ms)
+                err_rec["policy_denied"] = True
+                err_rec["policy_mode"] = exc.policy_violation.mode
+                err_rec["policy_rule"] = exc.policy_violation.rule
             if want_trace and trace_target_path:
                 val_trace_steps = [
                     {
@@ -2350,8 +2599,9 @@ class DesktopEngine:
                     },
                 )
             prefix = "BG_ACT" if bg else "ACT"
+            tag = "VALIDATION_FAILED | POLICY_DENIED" if exc.policy_violation is not None else "VALIDATION_FAILED"
             lines = [
-                f"{prefix}: 0/{len(raw_steps)} ok | {total_ms:.1f} ms | VALIDATION_FAILED",
+                f"{prefix}: 0/{len(raw_steps)} ok | {total_ms:.1f} ms | {tag}",
                 "STEPS: " + json.dumps([err_rec], separators=(",", ":")),
             ]
             return [{"type": "text", "text": "\n".join(lines)}]
@@ -2457,7 +2707,12 @@ class DesktopEngine:
                     self._prev_click = None
             except Exception as exc:
                 step_ms = round((time.perf_counter() - t_step) * 1000.0, 2)
-                step_results.append({"step": idx, "op": op, "ok": False, "error": str(exc)})
+                err_item: dict[str, Any] = {"step": idx, "op": op, "ok": False, "error": str(exc)}
+                if isinstance(exc, PolicyViolationError):
+                    err_item["policy_denied"] = True
+                    err_item["policy_mode"] = exc.mode
+                    err_item["policy_rule"] = exc.rule
+                step_results.append(err_item)
                 trace_steps.append({
                     "step": idx,
                     "op": op,
@@ -2834,6 +3089,13 @@ class DesktopEngine:
             cmd = step.get("command")
             if not cmd:
                 raise ValueError("Missing 'command' for launch")
+            self._enforce_app_policy(
+                "desktop_act",
+                step,
+                command=cmd,
+                wait_app=_opt_str(step.get("wait_app"), "") or None,
+                action="background:launch",
+            )
             if self._is_windows or self._is_macos:
                 launch_kw: dict[str, Any] = {"wait_app": step.get("wait_app"), "timeout_ms": _opt_int(step.get("timeout_ms"), 4000)}
                 if self._is_macos:
@@ -3012,6 +3274,13 @@ class DesktopEngine:
                 raise ValueError("open_url requires 'url'")
             app_name = step.get("app")
             if app_name:
+                self._enforce_app_policy(
+                    "desktop_act",
+                    step,
+                    app=str(app_name),
+                    command=str(app_name),
+                    action="open_url",
+                )
                 try:
                     self.windows.control("focus", app=str(app_name))
                     time.sleep(0.03)
@@ -3264,6 +3533,14 @@ class DesktopEngine:
             return res, extra_images, active_win
 
         if op == "focus":
+            self._enforce_window_target_policy(
+                "desktop_act",
+                step,
+                window_id=step.get("window_id"),
+                app=step.get("app"),
+                title=step.get("title"),
+                action="focus",
+            )
             res = self.windows.control("focus", window_id=step.get("window_id"), app=step.get("app"), title=step.get("title"))
             time.sleep(0.04)
             active_win = self.windows.state().get("active")
@@ -3273,6 +3550,14 @@ class DesktopEngine:
             wact = str(step.get("window_action") or step.get("subaction") or "focus").lower()
             if wact not in self._WINDOW_CONTROL_ACTIONS:
                 raise ValueError(f"Unsupported window action: {wact!r}")
+            self._enforce_window_target_policy(
+                "desktop_act",
+                step,
+                window_id=step.get("window_id"),
+                app=step.get("app"),
+                title=step.get("title"),
+                action=f"window:{wact}",
+            )
             res = self.windows.control(
                 wact,
                 window_id=step.get("window_id"), app=step.get("app"), title=step.get("title"),
@@ -3286,6 +3571,13 @@ class DesktopEngine:
             cmd = step.get("command")
             if not cmd:
                 raise ValueError("Missing 'command' for launch")
+            self._enforce_app_policy(
+                "desktop_act",
+                step,
+                command=cmd,
+                wait_app=_opt_str(step.get("wait_app"), "") or None,
+                action="launch",
+            )
             res = self.windows.launch(cmd, wait_app=step.get("wait_app"), timeout_ms=_opt_int(step.get("timeout_ms"), 4000))
             active_win = self.windows.state().get("active")
             return res, extra_images, active_win
@@ -3610,16 +3902,19 @@ class MCPServer:
                     "error": {"code": -32601, "message": f"Unknown tool: {name}"},
                 }
             t0 = time.perf_counter()
+            self.engine._begin_tool_audit_scope()
             try:
                 content = handler(arguments)
-                self.engine.audit(name, arguments, True, (time.perf_counter() - t0) * 1000.0)
+                if not self.engine._consume_tool_audited():
+                    self.engine.audit(name, arguments, True, (time.perf_counter() - t0) * 1000.0)
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {"content": content, "isError": False},
                 }
             except Exception as exc:
-                self.engine.audit(name, arguments, False, (time.perf_counter() - t0) * 1000.0, str(exc))
+                if not getattr(exc, "_audited", False) and not self.engine._consume_tool_audited():
+                    self.engine.audit(name, arguments, False, (time.perf_counter() - t0) * 1000.0, str(exc))
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -3669,7 +3964,7 @@ class MCPServer:
             import importlib.util
 
             for mod_name in (
-                "capture", "fast_ocr", "cursor_overlay", "windows", "a11y",
+                "policy", "doctor", "capture", "fast_ocr", "cursor_overlay", "windows", "a11y",
                 "clipboard", "uinput_driver", "win32_backend", "macos_backend", "linux_bg",
             ):
                 if mod_name in sys.modules:
@@ -3996,6 +4291,16 @@ def run_replay_dry_run(path: str, *, as_json: bool = False) -> int:
     return 0 if report["ok"] else 1
 
 
+def run_doctor(*, as_json: bool = False, **kwargs: Any) -> int:
+    """Run non-destructive host diagnostics and return 0 when core runtime checks pass."""
+    return _run_doctor_impl(
+        server_name=SERVER_NAME,
+        server_version=SERVER_VERSION,
+        as_json=as_json,
+        **kwargs,
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="computer-use-mcp",
@@ -4003,28 +4308,34 @@ def main() -> None:
     )
     parser.add_argument("-V", "--version", action="version", version=f"{SERVER_NAME} {SERVER_VERSION}")
     parser.add_argument("--selftest", action="store_true", help="Run non-destructive protocol and backend checks")
-    parser.add_argument("--json", action="store_true", help="Emit structured JSON output for --selftest, --bench, or --replay-dry-run")
+    parser.add_argument("--doctor", action="store_true", help="Run non-destructive host environment and dependency diagnostics")
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON output for --selftest, --bench, --doctor, or --replay-dry-run")
     parser.add_argument("--bench", action="store_true", help="Run non-destructive latency benchmarks")
     parser.add_argument("--replay-dry-run", metavar="TRACE_JSONL", default=None, help="Validate a recorded JSONL action trace file without executing actions")
     parser.add_argument("--demo-cursor", action="store_true", help="Preview the smooth custom AI cursor and click ripples (no real clicks)")
     parser.add_argument("--runs", type=int, default=5, help="Iterations per benchmark")
     args = parser.parse_args()
 
-    json_modes = sum(bool(x) for x in (args.selftest, args.bench, args.replay_dry_run is not None))
+    json_modes = sum(bool(x) for x in (args.selftest, args.bench, args.doctor, args.replay_dry_run is not None))
     if args.json and json_modes == 0:
-        parser.error("--json requires --selftest, --bench, or --replay-dry-run")
+        parser.error("--json requires --selftest, --bench, --doctor, or --replay-dry-run")
     if args.json and json_modes > 1:
-        parser.error("--json cannot combine --selftest, --bench, and --replay-dry-run")
+        parser.error("--json cannot combine --selftest, --bench, --doctor, and --replay-dry-run")
 
-    if args.replay_dry_run is not None and not (args.selftest or args.bench or args.demo_cursor):
+    if (args.doctor or args.replay_dry_run is not None) and not (args.selftest or args.bench or args.demo_cursor):
         try:
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
             sys.stderr.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
-        sys.exit(run_replay_dry_run(args.replay_dry_run, as_json=args.json))
+        rc = 0
+        if args.doctor:
+            rc |= run_doctor(as_json=args.json)
+        if args.replay_dry_run is not None:
+            rc |= run_replay_dry_run(args.replay_dry_run, as_json=args.json)
+        sys.exit(rc)
 
-    if args.selftest or args.bench or args.demo_cursor or args.replay_dry_run is not None:
+    if args.selftest or args.bench or args.demo_cursor or args.doctor or args.replay_dry_run is not None:
         # Prevent Windows cp1252 UnicodeEncodeError when printing non-ASCII window titles
         try:
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -4032,6 +4343,8 @@ def main() -> None:
         except Exception:
             pass
         rc = 0
+        if args.doctor:
+            rc |= run_doctor(as_json=args.json)
         if args.replay_dry_run is not None:
             rc |= run_replay_dry_run(args.replay_dry_run, as_json=args.json)
         if args.selftest or args.bench or args.demo_cursor:
