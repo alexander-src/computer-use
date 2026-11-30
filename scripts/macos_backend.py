@@ -228,26 +228,10 @@ MAC_INTERACTIVE_ROLES: set[str] = {
 
 
 def parse_mac_key_combo(keys: str | list[str]) -> tuple[list[int], int]:
-    """Parse 'cmd+shift+s', 'cmd++', or ' ' into deduplicated (mac_keycodes, cg_modifier_flags)."""
+    """Parse 'cmd+shift+s', 'cmd++', 'cmd+ ', or ' ' into deduplicated (mac_keycodes, cg_modifier_flags)."""
     from uinput_driver import _split_combo_tokens
 
-    if isinstance(keys, str):
-        if keys == " ":
-            parts = [" "]
-        elif len(keys) > 2 and keys.endswith("+ "):
-            head = _split_combo_tokens(keys[:-2])
-            parts = head + [" "]
-        else:
-            parts = _split_combo_tokens(keys)
-    else:
-        parts = []
-        for k in keys:
-            ks = str(k)
-            if ks == " ":
-                parts.append(" ")
-            else:
-                parts.extend(_split_combo_tokens(ks))
-
+    parts = _split_combo_tokens(keys)
     codes: list[int] = []
     seen_codes: set[int] = set()
     flags = 0

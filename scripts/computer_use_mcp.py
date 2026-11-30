@@ -86,6 +86,55 @@ def _clamp(val: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, val))
 
 
+def _opt_int(val: Any, default: int) -> int:
+    """Coerce an optional MCP integer parameter, falling back to default on JSON null."""
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        raise ValueError(f"Expected integer, got boolean {val!r}")
+    try:
+        return int(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Expected integer, got {val!r}") from exc
+
+
+def _opt_float(val: Any, default: float) -> float:
+    """Coerce an optional MCP numeric parameter, falling back to default on JSON null."""
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        raise ValueError(f"Expected number, got boolean {val!r}")
+    try:
+        out = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Expected number, got {val!r}") from exc
+    if not math.isfinite(out):
+        raise ValueError(f"Expected finite number, got {val!r}")
+    return out
+
+
+def _opt_bool(val: Any, default: bool) -> bool:
+    """Coerce an optional MCP boolean parameter, falling back to default on JSON null."""
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off"):
+            return False
+    return bool(val)
+
+
+def _opt_str(val: Any, default: str) -> str:
+    """Coerce an optional MCP string parameter, falling back to default on JSON null."""
+    if val is None:
+        return default
+    return str(val)
+
+
 def normalized_to_screen(
     nx: float,
     ny: float,
@@ -279,7 +328,7 @@ class DesktopEngine:
                 self.input.move(tx, ty)
             return
 
-        dur_ms = int(duration_ms) if duration_ms is not None else int(max(24.0, min(65.0, 20.0 + dist * 0.035)))
+        dur_ms = _opt_int(duration_ms, int(max(24.0, min(65.0, 20.0 + dist * 0.035))))
         # Non-blocking 120Hz glide on the overlay thread: zero sleep on the action critical path!
         if not move_os_cursor and hasattr(self.overlay, "glide_to"):
             self.overlay.glide_to(tx, ty, label=label, duration_ms=dur_ms, from_pos=(sx, sy))
@@ -492,37 +541,38 @@ class DesktopEngine:
         background: bool = False,
     ) -> tuple[int, int] | None:
         ref_k = f"{prefix}ref"
-        text_k = f"{prefix}text_target" if prefix == "" and "text_target" in step else f"{prefix}text"
+        text_k = f"{prefix}text_target" if prefix == "" and step.get("text_target") is not None else f"{prefix}text"
         x_k, y_k = f"{prefix}x", f"{prefix}y"
         nx_k, ny_k = f"{prefix}nx", f"{prefix}ny"
 
         if step.get(ref_k) is not None:
-            rid = int(step[ref_k])
+            rid = _opt_int(step[ref_k], 0)
             el = self.a11y.get_ref(rid)
             if el is None:
                 raise ValueError(f"Unknown or stale ref [{rid}]. Call desktop_observe first.")
             cx, cy = el["center"]
-            ox = int(step.get("offset_x", 0)) if prefix == "" else 0
-            oy = int(step.get("offset_y", 0)) if prefix == "" else 0
+            ox = _opt_int(step.get("offset_x"), 0) if prefix == "" else 0
+            oy = _opt_int(step.get("offset_y"), 0) if prefix == "" else 0
             return (int(cx) + ox, int(cy) + oy) if background else self._clamp_screen(int(cx) + ox, int(cy) + oy)
 
         if step.get(x_k) is not None and step.get(y_k) is not None:
-            ox = int(step.get("offset_x", 0)) if prefix == "" else 0
-            oy = int(step.get("offset_y", 0)) if prefix == "" else 0
-            px, py = int(round(float(step[x_k]))) + ox, int(round(float(step[y_k]))) + oy
+            ox = _opt_int(step.get("offset_x"), 0) if prefix == "" else 0
+            oy = _opt_int(step.get("offset_y"), 0) if prefix == "" else 0
+            px = int(round(_opt_float(step[x_k], 0.0))) + ox
+            py = int(round(_opt_float(step[y_k], 0.0))) + oy
             return (px, py) if background else self._clamp_screen(px, py)
 
         if step.get(nx_k) is not None and step.get(ny_k) is not None:
-            rect = self._scope_rect(str(step.get("coord_scope") or "screen"), active_win, background=background)
-            ox = int(step.get("offset_x", 0)) if prefix == "" else 0
-            oy = int(step.get("offset_y", 0)) if prefix == "" else 0
-            px, py = normalized_to_screen(float(step[nx_k]), float(step[ny_k]), rect)
+            rect = self._scope_rect(_opt_str(step.get("coord_scope"), "screen"), active_win, background=background)
+            ox = _opt_int(step.get("offset_x"), 0) if prefix == "" else 0
+            oy = _opt_int(step.get("offset_y"), 0) if prefix == "" else 0
+            px, py = normalized_to_screen(_opt_float(step[nx_k], 0.0), _opt_float(step[ny_k], 0.0), rect)
             return (px + ox, py + oy) if background else self._clamp_screen(px + ox, py + oy)
 
         step_area = self._parse_area(step.get("area"), required=False)
-        allow_ocr = bool(step.get("ocr", True))
-        ox = int(step.get("offset_x", 0)) if prefix == "" else 0
-        oy = int(step.get("offset_y", 0)) if prefix == "" else 0
+        allow_ocr = _opt_bool(step.get("ocr"), True)
+        ox = _opt_int(step.get("offset_x"), 0) if prefix == "" else 0
+        oy = _opt_int(step.get("offset_y"), 0) if prefix == "" else 0
         step_op = str(step.get("op") or step.get("action") or "").lower()
 
         if step.get(text_k) and step_op not in ("type", "click_and_type"):
@@ -774,6 +824,7 @@ class DesktopEngine:
             uinput_writable = os.access("/dev/uinput", os.W_OK)
             a11y_label = "atspi2"
 
+        ocr_tessdata_fast = bool(getattr(self.ocr, "tessdata_fast", getattr(self.ocr, "_tessdata_fast", False)))
         info: dict[str, Any] = {
             "server": f"{SERVER_NAME} {SERVER_VERSION}",
             "platform": sys.platform,
@@ -790,6 +841,8 @@ class DesktopEngine:
                 "cursor_overlay": self.overlay.backend,
                 "background": self.background.status(),
             },
+            "keyboard_layout": getattr(self.input, "layout", None),
+            "ocr_tessdata_fast": ocr_tessdata_fast,
             "independent_cursor": self._independent_cursor_default,
             "smooth_cursor": self._smooth_default,
             "uinput_writable": uinput_writable,
@@ -808,7 +861,7 @@ class DesktopEngine:
             self.last_bg_image_rect = None
             return [{"type": "text", "text": json.dumps(self.background.stop(), indent=2)}]
         if self._is_windows or self._is_macos:
-            launch_kw: dict[str, Any] = {"wait_app": args.get("wait_app"), "timeout_ms": int(args.get("timeout_ms", 4000))}
+            launch_kw: dict[str, Any] = {"wait_app": args.get("wait_app"), "timeout_ms": _opt_int(args.get("timeout_ms"), 4000)}
             if self._is_macos:
                 launch_kw["background"] = True
             if action in ("start", "attach"):
@@ -837,15 +890,15 @@ class DesktopEngine:
         else:
             if action == "start":
                 self.last_bg_image_rect = None
-                res = self.background.start(width=int(args.get("width", 1920)), height=int(args.get("height", 1080)))
+                res = self.background.start(width=_opt_int(args.get("width"), 1920), height=_opt_int(args.get("height"), 1080))
                 if args.get("command"):
-                    res["launched"] = self.background.launch(args["command"], wait_ms=int(args.get("wait_ms", 500)))
+                    res["launched"] = self.background.launch(args["command"], wait_ms=_opt_int(args.get("wait_ms"), 500))
                 return [{"type": "text", "text": json.dumps(res, indent=2)}]
             if action == "launch":
                 cmd = args.get("command")
                 if not cmd:
                     raise ValueError("Missing 'command' for desktop_background(action='launch')")
-                res = self.background.launch(cmd, wait_ms=int(args.get("wait_ms", 500)))
+                res = self.background.launch(cmd, wait_ms=_opt_int(args.get("wait_ms"), 500))
                 return [{"type": "text", "text": json.dumps(res, indent=2)}]
             raise ValueError(f"Unsupported Linux background action: {action!r} (use start, launch, status, stop)")
 
@@ -869,13 +922,13 @@ class DesktopEngine:
             cmd = args.get("command")
             if not cmd:
                 raise ValueError("Missing 'command' for launch")
-            if args.get("background") and not (self._is_windows or self._is_macos):
-                return [{"type": "text", "text": json.dumps(self.background.launch(cmd, wait_ms=int(args.get("wait_ms", 500))), indent=2)}]
-            launch_kw: dict[str, Any] = {"wait_app": args.get("wait_app"), "timeout_ms": int(args.get("timeout_ms", 4000))}
-            if self._is_macos and args.get("background"):
+            if _opt_bool(args.get("background"), False) and not (self._is_windows or self._is_macos):
+                return [{"type": "text", "text": json.dumps(self.background.launch(cmd, wait_ms=_opt_int(args.get("wait_ms"), 500)), indent=2)}]
+            launch_kw: dict[str, Any] = {"wait_app": args.get("wait_app"), "timeout_ms": _opt_int(args.get("timeout_ms"), 4000)}
+            if self._is_macos and _opt_bool(args.get("background"), False):
                 launch_kw["background"] = True
             res = self.windows.launch(cmd, **launch_kw)
-            if args.get("background") and (self._is_windows or self._is_macos) and res.get("window"):
+            if _opt_bool(args.get("background"), False) and (self._is_windows or self._is_macos) and res.get("window"):
                 self.last_bg_image_rect = None
                 self.background.attach(window_id=res["window"]["id"])
             return [{"type": "text", "text": json.dumps(res, indent=2)}]
@@ -896,7 +949,7 @@ class DesktopEngine:
             return [{"type": "text", "text": self.clipboard.get_text()}]
         if action == "set":
             self._cancel_clip_restore()
-            val = str(args.get("text", ""))
+            val = _opt_str(args.get("text"), "")
             self.clipboard.set_text(val)
             return [{"type": "text", "text": f"Clipboard set ({len(val)} chars) via {self.clipboard.backend}"}]
         if action == "clear":
@@ -906,15 +959,15 @@ class DesktopEngine:
         raise ValueError(f"Unsupported clipboard action: {action!r}")
 
     def tool_screenshot(self, args: dict[str, Any]) -> list[dict[str, Any]]:
-        bg = bool(args.get("background", False))
-        scope = str(args.get("scope") or "screen").lower()
-        annotate = bool(args.get("annotate", False))
-        grid = bool(args.get("grid", False))
-        include_cursor = bool(args.get("cursor", True))
-        do_diff = bool(args.get("diff_from_last", True))
-        max_width = int(args.get("max_width", 1280))
-        quality = int(args.get("quality", 75))
-        fmt = str(args.get("format", "jpeg")).lower()
+        bg = _opt_bool(args.get("background"), False)
+        scope = _opt_str(args.get("scope"), "screen").lower() or "screen"
+        annotate = _opt_bool(args.get("annotate"), False)
+        grid = _opt_bool(args.get("grid"), False)
+        include_cursor = _opt_bool(args.get("cursor"), True)
+        do_diff = _opt_bool(args.get("diff_from_last"), True)
+        max_width = _opt_int(args.get("max_width"), 1280)
+        quality = _opt_int(args.get("quality"), 75)
+        fmt = _opt_str(args.get("format"), "jpeg").lower()
         if fmt not in ("jpeg", "png"):
             raise ValueError(f"Unsupported screenshot format: {fmt!r}")
 
@@ -952,10 +1005,10 @@ class DesktopEngine:
             rid = args.get("ref")
             if rid is None:
                 raise ValueError("scope='ref' requires ref=<int>")
-            el = self.a11y.get_ref(int(rid))
+            el = self.a11y.get_ref(_opt_int(rid, 0))
             if el is None:
                 raise ValueError(f"Unknown ref [{rid}]. Call desktop_observe first.")
-            pad = int(args.get("pad", 40))
+            pad = _opt_int(args.get("pad"), 40)
             vx, vy, vw, vh = self._virtual_bounds()
             bx, by, bw, bh = el["bbox"]
             x0 = _clamp(bx - pad, vx, vx + vw - 1)
@@ -1005,28 +1058,28 @@ class DesktopEngine:
         return [{"type": "text", "text": " | ".join(header_parts)}, img_block]
 
     def tool_observe(self, args: dict[str, Any]) -> list[dict[str, Any]]:
-        if args.get("background"):
+        if _opt_bool(args.get("background"), False):
             return self.tool_screenshot({
                 "background": True,
-                "grid": bool(args.get("grid", True)),
-                "max_width": int(args.get("max_width", 896)),
-                "quality": int(args.get("quality", 62)),
+                "grid": _opt_bool(args.get("grid"), True),
+                "max_width": _opt_int(args.get("max_width"), 896),
+                "quality": _opt_int(args.get("quality"), 62),
             })
 
         t0 = time.perf_counter()
-        mode = str(args.get("mode") or "hybrid").lower()
+        mode = _opt_str(args.get("mode"), "hybrid").lower() or "hybrid"
         if mode not in ("hybrid", "ax", "ocr", "vision", "windows"):
             raise ValueError(f"Unsupported observe mode: {mode!r}")
         find_q = args.get("find")
-        diff_opt = args.get("diff", "auto")
-        ss_opt = args.get("screenshot", "auto")
-        scope = str(args.get("scope") or "screen").lower()
+        diff_opt = args.get("diff") if args.get("diff") is not None else "auto"
+        ss_opt = args.get("screenshot") if args.get("screenshot") is not None else "auto"
+        scope = _opt_str(args.get("scope"), "screen").lower() or "screen"
         if scope not in ("screen", "active"):
             raise ValueError(f"Unsupported observe scope: {scope!r}")
-        max_elements = int(args.get("max_elements", 100))
-        max_width = int(args.get("max_width", 896))
-        quality = int(args.get("quality", 62))
-        want_ocr = bool(args.get("ocr", False)) or (mode == "ocr")
+        max_elements = _opt_int(args.get("max_elements"), 100)
+        max_width = _opt_int(args.get("max_width"), 896)
+        quality = _opt_int(args.get("quality"), 62)
+        want_ocr = _opt_bool(args.get("ocr"), False) or (mode == "ocr")
 
         st = self.windows.state()
         win_ms = (time.perf_counter() - t0) * 1000.0
@@ -1109,8 +1162,8 @@ class DesktopEngine:
 
         if want_ss and frame is not None:
             diff_px = self.capture.diff_from_last(frame, ignore_rects=self._overlay_ignore_rects())
-            annotate = bool(args["annotate"]) if "annotate" in args else (n_ax > 0)
-            grid = bool(args["grid"]) if "grid" in args else (n_ax < 5)
+            annotate = _opt_bool(args.get("annotate"), n_ax > 0)
+            grid = _opt_bool(args.get("grid"), n_ax < 5)
             anns = (ax_res["elements"] if ax_res else []) if annotate else None
             img_block, meta = self._encode_frame_block(
                 frame, max_width=max_width, quality=quality, annotations=anns, grid=grid, cursor=cursor_pos,
@@ -1359,37 +1412,32 @@ class DesktopEngine:
         t0 = time.perf_counter()
         raw_steps = args.get("steps")
         if raw_steps is None:
-            if "op" in args or "action" in args:
+            if args.get("op") is not None or args.get("action") is not None:
                 raw_steps = [args]
             else:
                 raise ValueError("Provide 'steps': [{op, ...}, ...] or single-step shorthand {op: ...}")
         if not isinstance(raw_steps, list) or not raw_steps:
             raise ValueError("'steps' must be a non-empty list")
 
-        bg = bool(args.get("background", False))
-        fast = bool(args.get("fast", False))
-        observe_opt = str(args.get("observe", "auto")).lower()
+        bg = _opt_bool(args.get("background"), False)
+        fast = _opt_bool(args.get("fast"), False)
+        observe_opt = _opt_str(args.get("observe"), "auto").lower() or "auto"
         if observe_opt not in ("auto", "ax", "ocr", "vision", "crop_changed", "none"):
             raise ValueError(f"Unsupported observe mode: {observe_opt!r}")
-        if "verify_change" in args:
-            verify_change = bool(args["verify_change"])
-        else:
-            verify_change = (observe_opt == "crop_changed")
-        detect_takeover = bool(args.get("detect_takeover", False))
+        verify_change = _opt_bool(args.get("verify_change"), observe_opt == "crop_changed")
+        detect_takeover = _opt_bool(args.get("detect_takeover"), False)
         # If caller explicitly opted into detect_takeover=True without setting independent_cursor, honor takeover mode
-        if "independent_cursor" in args:
-            independent_cursor = bool(args["independent_cursor"])
-        else:
-            independent_cursor = False if detect_takeover else self._independent_cursor_default
-        smooth = False if fast else args.get("smooth", self._smooth_default)
-        if "settle" in args:
+        default_ind = False if detect_takeover else self._independent_cursor_default
+        independent_cursor = _opt_bool(args.get("independent_cursor"), default_ind)
+        smooth = False if fast else _opt_bool(args.get("smooth"), self._smooth_default)
+        if args.get("settle") is not None:
             settle_opt: Any = args["settle"]
         elif fast or (observe_opt == "none" and not verify_change):
             settle_opt = "none"
         else:
             settle_opt = "fast_flip"
-        max_width = int(args.get("max_width", 896))
-        quality = int(args.get("quality", 62))
+        max_width = _opt_int(args.get("max_width"), 896)
+        quality = _opt_int(args.get("quality"), 62)
 
         need_pre_state = (not bg) and self._steps_need_active_win(raw_steps)
         st_before = self.windows.state() if need_pre_state else {"active": None, "cursor": {"x": 0, "y": 0}}
@@ -1454,8 +1502,8 @@ class DesktopEngine:
                 else:
                     res, imgs, active_win = self._exec_step(
                         op, raw_step, active_win,
-                        smooth=bool(raw_step.get("smooth", smooth)),
-                        independent_cursor=bool(raw_step.get("independent_cursor", independent_cursor)),
+                        smooth=_opt_bool(raw_step.get("smooth"), smooth),
+                        independent_cursor=_opt_bool(raw_step.get("independent_cursor"), independent_cursor),
                     )
                 step_results.append({"step": idx, "op": op, "ok": True, **res})
                 extra_images.extend(imgs)
@@ -1544,7 +1592,7 @@ class DesktopEngine:
             out_blocks: list[dict[str, Any]] = []
             if observe_opt != "none" and after_frame is not None:
                 img_block, meta = self._encode_frame_block(
-                    after_frame, max_width=max_width, quality=quality, grid=bool(args.get("grid", True)), background=True,
+                    after_frame, max_width=max_width, quality=quality, grid=_opt_bool(args.get("grid"), True), background=True,
                 )
                 lines.append(f"VISUAL: {meta['image_w']}x{meta['image_h']} ({meta['bytes'] // 1024} KB, {meta['total_ms']}ms)")
                 out_blocks.append({"type": "text", "text": "\n".join(lines)})
@@ -1653,8 +1701,8 @@ class DesktopEngine:
                 frame = self._crop_frame_logical(frame, (int(bx), int(by), int(bw), int(bh)), pad=64)
             cursor_pos = (int(st_after["cursor"]["x"]), int(st_after["cursor"]["y"]))
             n_ax = len(ax_res["elements"]) if ax_res else 0
-            anns = (ax_res["elements"] if ax_res else []) if (args.get("annotate", n_ax > 0)) else None
-            grid = bool(args.get("grid", n_ax < 5))
+            anns = (ax_res["elements"] if ax_res else []) if _opt_bool(args.get("annotate"), n_ax > 0) else None
+            grid = _opt_bool(args.get("grid"), n_ax < 5)
             img_block, meta = self._encode_frame_block(
                 frame, max_width=max_width, quality=quality, annotations=anns, grid=grid, cursor=cursor_pos
             )
@@ -1672,27 +1720,27 @@ class DesktopEngine:
         if op == "click":
             pt = self.resolve_point(step, required=True, background=True)
             assert pt is not None
-            button = str(step.get("button", "left"))
-            count = 2 if step.get("double") else int(step.get("count", 1))
+            button = _opt_str(step.get("button"), "left")
+            count = 2 if _opt_bool(step.get("double"), False) else _opt_int(step.get("count"), 1)
             pos = self.background.click(pt[0], pt[1], button=button, count=count)
             return {"pos": list(pos), "button": button, "count": count}, extra_images
         if op == "click_and_type":
             t_step = dict(step)
             t_step["op"] = "type"
-            if "target" in t_step and "text_target" not in t_step:
+            if t_step.get("target") is not None and t_step.get("text_target") is None:
                 t_step["text_target"] = t_step.pop("target")
-            if "value" in t_step and "text" not in t_step:
+            if t_step.get("value") is not None and t_step.get("text") is None:
                 t_step["text"] = t_step.pop("value")
             return self._exec_bg_step("type", t_step, _depth=_depth)
         if op == "wait_and_click":
             q = str(step.get("text") or step.get("target") or "").strip()
             if not q:
                 raise ValueError("wait_and_click requires 'text'")
-            timeout_ms = max(50, min(15000, int(step.get("timeout_ms", 2500))))
-            poll_s = max(0.02, min(0.5, float(step.get("poll_ms", 50)) / 1000.0))
+            timeout_ms = max(50, min(15000, _opt_int(step.get("timeout_ms"), 2500)))
+            poll_s = max(0.02, min(0.5, _opt_float(step.get("poll_ms"), 50.0) / 1000.0))
             area = self._parse_area(step.get("area"), required=False)
-            ox = int(step.get("offset_x", 0))
-            oy = int(step.get("offset_y", 0))
+            ox = _opt_int(step.get("offset_x"), 0)
+            oy = _opt_int(step.get("offset_y"), 0)
             t_start = time.monotonic()
             deadline = t_start + timeout_ms / 1000.0
             found: tuple[int, int, str] | None = None
@@ -1704,20 +1752,20 @@ class DesktopEngine:
             if found is None:
                 raise TimeoutError(f"wait_and_click timed out after {timeout_ms}ms waiting for {q!r}")
             px, py, src = found[0] + ox, found[1] + oy, found[2]
-            button = str(step.get("button", "left"))
-            count = 2 if step.get("double") else int(step.get("count", 1))
+            button = _opt_str(step.get("button"), "left")
+            count = 2 if _opt_bool(step.get("double"), False) else _opt_int(step.get("count"), 1)
             self.background.click(px, py, button=button, count=count)
             out: dict[str, Any] = {
                 "pos": [px, py], "source": src, "waited_ms": round((time.monotonic() - t_start) * 1000.0, 1),
             }
-            type_val = step.get("type_text") if "type_text" in step else step.get("value")
+            type_val = step.get("type_text") if step.get("type_text") is not None else step.get("value")
             if type_val is not None:
                 time.sleep(0.02)
-                if step.get("clear"):
+                if _opt_bool(step.get("clear"), False):
                     self.background.hotkey("cmd+a" if self._is_macos else "ctrl+a")
                     self.background.hotkey("backspace")
                 self.background.type_text(str(type_val))
-                if step.get("submit"):
+                if _opt_bool(step.get("submit"), False):
                     self.background.hotkey("enter")
                 out["typed"] = len(str(type_val))
             return out, extra_images
@@ -1732,15 +1780,16 @@ class DesktopEngine:
             assert p1 is not None and p2 is not None
             start, end = self.background.drag(
                 p1[0], p1[1], p2[0], p2[1],
-                button=str(step.get("button", "left")),
-                duration_ms=int(step.get("duration_ms", 120)),
-                steps=int(step.get("steps", 10)),
+                button=_opt_str(step.get("button"), "left"),
+                duration_ms=_opt_int(step.get("duration_ms"), 120),
+                steps=_opt_int(step.get("steps"), 10),
             )
             return {"from": list(start), "to": list(end)}, extra_images
         if op == "scroll":
             pt = self.resolve_point(step, required=False, background=True)
-            direction = str(step.get("direction", "down"))
-            clicks = int(step.get("clicks", step.get("amount", 5)))
+            direction = _opt_str(step.get("direction"), "down")
+            raw_clicks = step.get("clicks") if step.get("clicks") is not None else step.get("amount")
+            clicks = _opt_int(raw_clicks, 5)
             self.background.scroll(direction=direction, clicks=clicks, x=pt[0] if pt else None, y=pt[1] if pt else None)
             return {"direction": direction, "clicks": clicks}, extra_images
         if op == "type":
@@ -1748,28 +1797,29 @@ class DesktopEngine:
             if pt is not None:
                 self.background.click(pt[0], pt[1])
                 time.sleep(0.03)
-            if step.get("clear"):
+            if _opt_bool(step.get("clear"), False):
                 self.background.hotkey("cmd+a" if self._is_macos else "ctrl+a")
                 time.sleep(0.008)
                 self.background.hotkey("backspace")
                 time.sleep(0.008)
-            text = str(step.get("text", ""))
+            text = _opt_str(step.get("text"), "")
             self.background.type_text(text)
-            if step.get("submit"):
+            submit_flag = _opt_bool(step.get("submit"), False)
+            if submit_flag:
                 self.background.hotkey("enter")
-            return {"chars": len(text), "submitted": bool(step.get("submit"))}, extra_images
+            return {"chars": len(text), "submitted": submit_flag}, extra_images
         if op in ("key", "hotkey", "press"):
             keys = step.get("keys") if step.get("keys") is not None else step.get("key")
             if not keys:
                 raise ValueError("Missing 'keys'")
-            count = int(step.get("count", 1))
+            count = _opt_int(step.get("count"), 1)
             self.background.hotkey(keys, count=count)
             return {"keys": keys, "count": count}, extra_images
         if op == "keys":
             seq = step.get("sequence") or step.get("keys")
             if not isinstance(seq, list) or not seq:
                 raise ValueError("op='keys' requires a non-empty 'sequence' list")
-            delay_s = max(0.0, min(0.5, float(step.get("delay_ms", 10)) / 1000.0))
+            delay_s = max(0.0, min(0.5, _opt_float(step.get("delay_ms"), 10.0) / 1000.0))
             for i, combo in enumerate(seq):
                 self.background.hotkey(combo)
                 if delay_s > 0 and i < len(seq) - 1:
@@ -1784,8 +1834,8 @@ class DesktopEngine:
             for s_idx, sub in enumerate(inner):
                 if not isinstance(sub, dict):
                     raise ValueError(f"repeat step {s_idx} must be an object")
-            count = max(1, min(200, int(step.get("count", 1))))
-            delay_s = max(0.0, min(1.0, float(step.get("delay_ms", 8)) / 1000.0))
+            count = max(1, min(200, _opt_int(step.get("count"), 1)))
+            delay_s = max(0.0, min(1.0, _opt_float(step.get("delay_ms"), 8.0) / 1000.0))
             for r_i in range(count):
                 for sub in inner:
                     sub_op = str(sub.get("op") or sub.get("action") or "").lower()
@@ -1799,7 +1849,7 @@ class DesktopEngine:
             if not cmd:
                 raise ValueError("Missing 'command' for launch")
             if self._is_windows or self._is_macos:
-                launch_kw: dict[str, Any] = {"wait_app": step.get("wait_app"), "timeout_ms": int(step.get("timeout_ms", 4000))}
+                launch_kw: dict[str, Any] = {"wait_app": step.get("wait_app"), "timeout_ms": _opt_int(step.get("timeout_ms"), 4000)}
                 if self._is_macos:
                     launch_kw["background"] = True
                 launched = self.windows.launch(cmd, **launch_kw)
@@ -1807,13 +1857,13 @@ class DesktopEngine:
                     self.last_bg_image_rect = None
                     self.background.attach(window_id=launched["window"]["id"])
                 return launched, extra_images
-            return self.background.launch(cmd, wait_ms=int(step.get("wait_ms", 500))), extra_images
+            return self.background.launch(cmd, wait_ms=_opt_int(step.get("wait_ms"), 500)), extra_images
         if op == "wait":
-            timeout_ms = max(0, min(15000, int(step.get("timeout_ms", 4000))))
+            timeout_ms = max(0, min(15000, _opt_int(step.get("timeout_ms"), 4000)))
             area = self._parse_area(step.get("area"), required=False)
-            poll_s = max(0.018, min(0.5, float(step.get("poll_ms", 25)) / 1000.0))
-            if step.get("change"):
-                threshold_pct = float(step.get("threshold_pct", 0.15))
+            poll_s = max(0.018, min(0.5, _opt_float(step.get("poll_ms"), 25.0) / 1000.0))
+            if _opt_bool(step.get("change"), False):
+                threshold_pct = _opt_float(step.get("threshold_pct"), 0.15)
                 t_start = time.monotonic()
                 deadline = t_start + timeout_ms / 1000.0
                 base = self.background.capture(area=area)
@@ -1836,7 +1886,7 @@ class DesktopEngine:
                 q = str(step["gone"])
                 t_start = time.monotonic()
                 deadline = t_start + timeout_ms / 1000.0
-                allow_ocr = bool(step.get("ocr", True))
+                allow_ocr = _opt_bool(step.get("ocr"), True)
                 if not (allow_ocr and self.ocr.available):
                     return {"gone": True, "text": q, "waited_ms": round((time.monotonic() - t_start) * 1000.0, 1)}, extra_images
                 while True:
@@ -1855,7 +1905,7 @@ class DesktopEngine:
                 q = str(step["text"])
                 t_start = time.monotonic()
                 deadline = t_start + timeout_ms / 1000.0
-                allow_ocr = bool(step.get("ocr", True))
+                allow_ocr = _opt_bool(step.get("ocr"), True)
                 if not (allow_ocr and self.ocr.available):
                     return {"found": False, "text": q}, extra_images
                 while True:
@@ -1872,7 +1922,7 @@ class DesktopEngine:
                         break
                     time.sleep(poll_s)
                 return {"found": False, "text": q}, extra_images
-            ms = max(0, min(10000, int(step.get("ms", 150))))
+            ms = max(0, min(10000, _opt_int(step.get("ms"), 150)))
             time.sleep(ms / 1000.0)
             return {"slept_ms": ms}, extra_images
         if op == "screenshot":
@@ -1897,9 +1947,9 @@ class DesktopEngine:
         if op == "click_and_type":
             t_step = dict(step)
             t_step["op"] = "type"
-            if "target" in t_step and "text_target" not in t_step:
+            if t_step.get("target") is not None and t_step.get("text_target") is None:
                 t_step["text_target"] = t_step.pop("target")
-            if "value" in t_step and "text" not in t_step:
+            if t_step.get("value") is not None and t_step.get("text") is None:
                 t_step["text"] = t_step.pop("value")
             return self._exec_step(
                 "type", t_step, active_win, smooth=smooth, independent_cursor=independent_cursor, _depth=_depth,
@@ -1909,12 +1959,12 @@ class DesktopEngine:
             q = str(step.get("text") or step.get("target") or "").strip()
             if not q:
                 raise ValueError("wait_and_click requires 'text'")
-            timeout_ms = max(50, min(15000, int(step.get("timeout_ms", 2500))))
-            poll_s = max(0.018, min(0.5, float(step.get("poll_ms", 20)) / 1000.0))
+            timeout_ms = max(50, min(15000, _opt_int(step.get("timeout_ms"), 2500)))
+            poll_s = max(0.018, min(0.5, _opt_float(step.get("poll_ms"), 20.0) / 1000.0))
             area = self._parse_area(step.get("area"), required=False)
-            allow_ocr = bool(step.get("ocr", True))
-            ox = int(step.get("offset_x", 0))
-            oy = int(step.get("offset_y", 0))
+            allow_ocr = _opt_bool(step.get("ocr"), True)
+            ox = _opt_int(step.get("offset_x"), 0)
+            oy = _opt_int(step.get("offset_y"), 0)
             t_start = time.monotonic()
             found, last_cur_frame = self._wait_for_text_fast(
                 q,
@@ -1923,7 +1973,7 @@ class DesktopEngine:
                 timeout_ms=timeout_ms,
                 poll_s=poll_s,
                 allow_ocr=allow_ocr,
-                retry_prev_ok=bool(step.get("retry_prev", True)),
+                retry_prev_ok=_opt_bool(step.get("retry_prev"), True),
                 independent_cursor=independent_cursor,
                 _depth=_depth,
             )
@@ -1949,7 +1999,7 @@ class DesktopEngine:
                 "source": src,
                 "waited_ms": round((time.monotonic() - t_start) * 1000.0, 1),
             }
-            type_val = step.get("type_text") if "type_text" in step else step.get("value")
+            type_val = step.get("type_text") if step.get("type_text") is not None else step.get("value")
             if type_val is not None:
                 time.sleep(0.015)
                 t_res, t_imgs, active_win = self._exec_step(
@@ -1957,9 +2007,9 @@ class DesktopEngine:
                     {
                         "op": "type",
                         "text": str(type_val),
-                        "clear": bool(step.get("clear", False)),
-                        "submit": bool(step.get("submit", False)),
-                        "mode": step.get("mode", "auto"),
+                        "clear": _opt_bool(step.get("clear"), False),
+                        "submit": _opt_bool(step.get("submit"), False),
+                        "mode": _opt_str(step.get("mode"), "auto"),
                     },
                     active_win,
                     smooth=smooth,
@@ -1980,11 +2030,12 @@ class DesktopEngine:
                     self.windows.control("focus", app=str(app_name))
                     time.sleep(0.03)
                 except Exception:
-                    self.windows.launch(str(app_name), wait_app=str(app_name), timeout_ms=int(step.get("timeout_ms", 4000)))
+                    self.windows.launch(str(app_name), wait_app=str(app_name), timeout_ms=_opt_int(step.get("timeout_ms"), 4000))
                     time.sleep(0.08)
                 active_win = self.windows.state().get("active")
             mod = "cmd" if self._is_macos else "ctrl"
-            if step.get("new_tab"):
+            new_tab = _opt_bool(step.get("new_tab"), False)
+            if new_tab:
                 self.input.hotkey(f"{mod}+t")
                 time.sleep(0.035)
             else:
@@ -1995,8 +2046,8 @@ class DesktopEngine:
                 {
                     "op": "type",
                     "text": url,
-                    "submit": bool(step.get("submit", True)),
-                    "mode": step.get("mode", "auto"),
+                    "submit": _opt_bool(step.get("submit"), True),
+                    "mode": _opt_str(step.get("mode"), "auto"),
                 },
                 active_win,
                 smooth=smooth,
@@ -2004,14 +2055,14 @@ class DesktopEngine:
                 _depth=_depth,
             )
             extra_images.extend(t_imgs)
-            return {"url": url, "app": app_name, "new_tab": bool(step.get("new_tab")), **t_res}, extra_images, active_win
+            return {"url": url, "app": app_name, "new_tab": new_tab, **t_res}, extra_images, active_win
 
         if op == "keys":
             self._cancel_clip_restore()
             seq = step.get("sequence") or step.get("keys")
             if not isinstance(seq, list) or not seq:
                 raise ValueError("op='keys' requires a non-empty 'sequence' list")
-            delay_s = max(0.0, min(0.5, float(step.get("delay_ms", 10)) / 1000.0))
+            delay_s = max(0.0, min(0.5, _opt_float(step.get("delay_ms"), 10.0) / 1000.0))
             for i, combo in enumerate(seq):
                 self.input.hotkey(combo)
                 if delay_s > 0 and i < len(seq) - 1:
@@ -2027,8 +2078,8 @@ class DesktopEngine:
             for s_idx, sub in enumerate(inner):
                 if not isinstance(sub, dict):
                     raise ValueError(f"repeat step {s_idx} must be an object")
-            count = max(1, min(200, int(step.get("count", 1))))
-            delay_s = max(0.0, min(1.0, float(step.get("delay_ms", 8)) / 1000.0))
+            count = max(1, min(200, _opt_int(step.get("count"), 1)))
+            delay_s = max(0.0, min(1.0, _opt_float(step.get("delay_ms"), 8.0) / 1000.0))
             for r_i in range(count):
                 for s_idx, sub in enumerate(inner):
                     sub_op = str(sub.get("op") or sub.get("action") or "").lower()
@@ -2042,8 +2093,8 @@ class DesktopEngine:
                             self._snapshot_pre_step(active_win)
                     sub_res, sub_imgs, active_win = self._exec_step(
                         sub_op, sub, active_win,
-                        smooth=bool(sub.get("smooth", smooth)),
-                        independent_cursor=bool(sub.get("independent_cursor", independent_cursor)),
+                        smooth=_opt_bool(sub.get("smooth"), smooth),
+                        independent_cursor=_opt_bool(sub.get("independent_cursor"), independent_cursor),
                         _depth=_depth + 1,
                     )
                     if sub_op == "click" and isinstance(sub_res.get("pos"), list) and len(sub_res["pos"]) == 2:
@@ -2057,8 +2108,8 @@ class DesktopEngine:
 
         if op == "click":
             pt = self.resolve_point(step, active_win=active_win, required=False)
-            button = str(step.get("button", "left"))
-            count = 2 if step.get("double") else int(step.get("count", 1))
+            button = _opt_str(step.get("button"), "left")
+            count = 2 if _opt_bool(step.get("double"), False) else _opt_int(step.get("count"), 1)
             mods = step.get("modifiers")
             if isinstance(mods, str):
                 mods = [m.strip() for m in mods.split("+") if m.strip()]
@@ -2114,9 +2165,9 @@ class DesktopEngine:
             try:
                 start, end = self.input.drag(
                     p1[0], p1[1], p2[0], p2[1],
-                    button=str(step.get("button", "left")),
-                    duration_ms=int(step.get("duration_ms", 140)),
-                    steps=int(step.get("steps", 14)),
+                    button=_opt_str(step.get("button"), "left"),
+                    duration_ms=_opt_int(step.get("duration_ms"), 140),
+                    steps=_opt_int(step.get("steps"), 14),
                     on_step=lambda x, y: self.overlay.show_move(x, y, label="Drag"),
                 )
                 self._ai_cursor_pos = (float(end[0]), float(end[1]))
@@ -2131,8 +2182,9 @@ class DesktopEngine:
 
         if op == "scroll":
             pt = self.resolve_point(step, active_win=active_win, required=False)
-            direction = str(step.get("direction", "down"))
-            clicks = int(step.get("clicks", step.get("amount", 5)))
+            direction = _opt_str(step.get("direction"), "down")
+            raw_clicks = step.get("clicks") if step.get("clicks") is not None else step.get("amount")
+            clicks = _opt_int(raw_clicks, 5)
             saved_user_pos = None
             if pt is not None:
                 self._glide_ai_cursor(pt[0], pt[1], label="Scroll", smooth=smooth, move_os_cursor=False)
@@ -2150,7 +2202,7 @@ class DesktopEngine:
             return {"direction": direction, "clicks": clicks, "pos": list(pt) if pt else None}, extra_images, active_win
 
         if op == "type":
-            text = str(step.get("text", ""))
+            text = _opt_str(step.get("text"), "")
             pt = self.resolve_point(step, active_win=active_win, required=False)
             saved_user_pos: tuple[int, int] | None = None
             if pt is not None:
@@ -2167,13 +2219,13 @@ class DesktopEngine:
                         and active_win["y"] <= pt[1] < active_win["y"] + active_win["h"]
                     ):
                         active_win = self.windows.state().get("active")
-                if step.get("clear"):
+                if _opt_bool(step.get("clear"), False):
                     self.input.hotkey("cmd+a" if self._is_macos else "ctrl+a")
                     time.sleep(0.006)
                     self.input.hotkey("backspace")
                     time.sleep(0.006)
 
-                mode = str(step.get("mode", "auto")).lower()
+                mode = _opt_str(step.get("mode"), "auto").lower() or "auto"
                 # Windows (KEYEVENTF_UNICODE) handles up to 500 chars; macOS 1-char Unicode events handle up to 120 chars cleanly
                 key_len_limit = 500 if self._is_windows else (120 if self._is_macos else 24)
                 use_paste = (mode == "paste") or (
@@ -2182,7 +2234,7 @@ class DesktopEngine:
                 if use_paste and self.clipboard.backend != "unavailable":
                     method = self._type_with_atomic_paste(text, active_win)
                 else:
-                    self.input.type_keys(text, key_delay_ms=int(step.get("key_delay_ms", 0)))
+                    self.input.type_keys(text, key_delay_ms=_opt_int(step.get("key_delay_ms"), 0))
                     if self._is_windows:
                         method = "win32-unicode"
                     elif self._is_macos:
@@ -2190,7 +2242,8 @@ class DesktopEngine:
                     else:
                         method = f"uinput({getattr(self.input, 'layout', 'us')})"
 
-                if step.get("submit"):
+                submit_flag = _opt_bool(step.get("submit"), False)
+                if submit_flag:
                     time.sleep(0.035 if method.startswith("paste") else 0.008)
                     self.input.hotkey("enter")
             finally:
@@ -2200,14 +2253,14 @@ class DesktopEngine:
                         self._restore_user_cursor(saved_user_pos[0], saved_user_pos[1])
                     except Exception:
                         pass
-            return {"chars": len(text), "method": method, "submitted": bool(step.get("submit"))}, extra_images, active_win
+            return {"chars": len(text), "method": method, "submitted": submit_flag}, extra_images, active_win
 
         if op in ("key", "hotkey", "press"):
             self._cancel_clip_restore()
             keys = step.get("keys") if step.get("keys") is not None else step.get("key")
             if not keys:
                 raise ValueError("Missing 'keys' (e.g. 'ctrl+s' or 'enter')")
-            count = int(step.get("count", 1))
+            count = _opt_int(step.get("count"), 1)
             self.input.hotkey(keys, count=count)
             return {"keys": keys, "count": count}, extra_images, active_win
 
@@ -2215,12 +2268,13 @@ class DesktopEngine:
             rid = step.get("ref")
             if rid is None:
                 raise ValueError("ax_action requires 'ref'")
-            meta = self.a11y.get_ref(int(rid))
+            rid_i = _opt_int(rid, 0)
+            meta = self.a11y.get_ref(rid_i)
             if meta is not None:
                 cx, cy = meta["center"]
                 self._glide_ai_cursor(cx, cy, label="Click", smooth=smooth, move_os_cursor=False)
                 self.overlay.show_click(cx, cy, button="left")
-            res = self.a11y.do_action(int(rid), action_name=step.get("action_name"))
+            res = self.a11y.do_action(rid_i, action_name=step.get("action_name"))
             return res, extra_images, active_win
 
         if op == "focus":
@@ -2246,18 +2300,18 @@ class DesktopEngine:
             cmd = step.get("command")
             if not cmd:
                 raise ValueError("Missing 'command' for launch")
-            res = self.windows.launch(cmd, wait_app=step.get("wait_app"), timeout_ms=int(step.get("timeout_ms", 4000)))
+            res = self.windows.launch(cmd, wait_app=step.get("wait_app"), timeout_ms=_opt_int(step.get("timeout_ms"), 4000))
             active_win = self.windows.state().get("active")
             return res, extra_images, active_win
 
         if op == "wait":
-            timeout_ms = int(step.get("timeout_ms", 4000))
-            if step.get("change"):
+            timeout_ms = _opt_int(step.get("timeout_ms"), 4000)
+            if _opt_bool(step.get("change"), False):
                 area = self._parse_area(step.get("area"), required=False)
                 res = self.capture.wait_for_change(
                     area=area,
                     timeout_ms=timeout_ms,
-                    threshold_pct=float(step.get("threshold_pct", 0.15)),
+                    threshold_pct=_opt_float(step.get("threshold_pct"), 0.15),
                     ignore_rects_fn=self._overlay_ignore_rects,
                 )
                 return res, extra_images, active_win
@@ -2281,22 +2335,22 @@ class DesktopEngine:
                     active_win,
                     area=area,
                     timeout_ms=timeout_ms,
-                    allow_ocr=bool(step.get("ocr", True)),
+                    allow_ocr=_opt_bool(step.get("ocr"), True),
                 )
                 return res_gone, extra_images, active_win
             if step.get("text"):
                 q = str(step["text"])
                 area = self._parse_area(step.get("area"), required=False)
                 t_start = time.monotonic()
-                poll_s = max(0.018, min(0.5, float(step.get("poll_ms", 20)) / 1000.0))
+                poll_s = max(0.018, min(0.5, _opt_float(step.get("poll_ms"), 20.0) / 1000.0))
                 found, last_cur_frame = self._wait_for_text_fast(
                     q,
                     active_win,
                     area=area,
                     timeout_ms=timeout_ms,
                     poll_s=poll_s,
-                    allow_ocr=bool(step.get("ocr", True)),
-                    retry_prev_ok=bool(step.get("retry_prev", False)),
+                    allow_ocr=_opt_bool(step.get("ocr"), True),
+                    retry_prev_ok=_opt_bool(step.get("retry_prev"), False),
                     independent_cursor=independent_cursor,
                     _depth=_depth,
                 )
@@ -2311,7 +2365,7 @@ class DesktopEngine:
                     }, extra_images, active_win
                 self._last_wait_frame = None
                 return {"found": False, "text": q}, extra_images, active_win
-            ms = max(0, min(10000, int(step.get("ms", 150))))
+            ms = max(0, min(10000, _opt_int(step.get("ms"), 150)))
             time.sleep(ms / 1000.0)
             return {"slept_ms": ms}, extra_images, active_win
 
@@ -2819,19 +2873,38 @@ def run_selftest(server: MCPServer, *, as_json: bool = False) -> int:
     return 0 if not failures else 1
 
 
-def run_bench(server: MCPServer, runs: int = 5) -> int:
+def run_bench(server: MCPServer, runs: int = 5, *, as_json: bool = False) -> int:
     eng = server.engine
-    print(f"\nBenchmarking computer-use v{SERVER_VERSION} backends (median of {runs} runs)...")
+    results: list[dict[str, Any]] = []
+    if not as_json:
+        print(f"\nBenchmarking computer-use v{SERVER_VERSION} backends (median of {runs} runs)...")
 
-    def bench(name: str, fn) -> None:
+    def bench(name: str, fn, *, before_each=None) -> None:
         times: list[float] = []
+        if before_each is not None:
+            before_each()
         res = fn()  # warmup
         for _ in range(runs):
+            if before_each is not None:
+                before_each()
             t0 = time.perf_counter()
             res = fn()
             times.append((time.perf_counter() - t0) * 1000.0)
-        extra = f"  ({res})" if isinstance(res, str) else ""
-        print(f"  {name:<42} median={statistics.median(times):6.2f} ms   min={min(times):6.2f} ms{extra}")
+        med = round(statistics.median(times), 2)
+        mn = round(min(times), 2)
+        mx = round(max(times), 2)
+        detail = res if isinstance(res, str) else ""
+        results.append({
+            "name": name,
+            "median_ms": med,
+            "min_ms": mn,
+            "max_ms": mx,
+            "runs": runs,
+            "detail": detail,
+        })
+        if not as_json:
+            extra = f"  ({detail})" if detail else ""
+            print(f"  {name:<42} median={med:6.2f} ms   min={mn:6.2f} ms{extra}")
 
     bench(f"windows.state [{eng.windows.backend}]", lambda: f"{len(eng.windows.state()['windows'])} windows")
     if eng.clipboard.backend != "unavailable":
@@ -2846,12 +2919,18 @@ def run_bench(server: MCPServer, runs: int = 5) -> int:
             return f"{f.width}x{f.height}"
 
         bench(f"capture full screen [{eng.capture.backend}]", cap_full)
-        bench("capture 400x300 area", lambda: (lambda f: f"{f.width}x{f.height}")(eng.capture.capture(scope='area', area=(vx, vy, min(400, vw), min(300, vh)))))
+        bench("capture 400x300 area", lambda: (lambda f: f"{f.width}x{f.height}")(eng.capture.capture(scope="area", area=(vx, vy, min(400, vw), min(300, vh)))))
         bench("encode 896w JPEG q=62", lambda: f"{eng.capture.encode(f_full[0], max_width=896, quality=62)['bytes']//1024} KB")
         bench("encode 896w JPEG + grid + cursor", lambda: f"{eng.capture.encode(f_full[0], max_width=896, quality=62, grid=True, cursor=(vx + 400, vy + 300))['bytes']//1024} KB")
         f2 = eng.capture.capture(scope="screen", include_cursor=True)
         bench("numpy diff_frames", lambda: f"changed={eng.capture.diff_frames(f_full[0], f2)['changed_pct']}%")
         if eng.ocr.available:
+            clear_ocr = getattr(eng.ocr, "clear_cache", None)
+            bench(
+                "fast_ocr scan_frame (uncached)",
+                lambda: f"{len(eng.ocr.scan_frame(f_full[0]))} words",
+                before_each=clear_ocr,
+            )
             bench("fast_ocr scan_frame (cached)", lambda: f"{len(eng.ocr.scan_frame(f_full[0]))} words")
     if eng.a11y.available:
         st = eng.windows.state()
@@ -2860,6 +2939,27 @@ def run_bench(server: MCPServer, runs: int = 5) -> int:
             "a11y.snapshot (active window)",
             lambda: f"{len(eng._a11y_snapshot(aw, diff=False)['elements'])} refs",
         )
+    if as_json:
+        report = {
+            "server": SERVER_NAME,
+            "version": SERVER_VERSION,
+            "platform": sys.platform,
+            "runs": runs,
+            "ok": True,
+            "keyboard_layout": getattr(eng.input, "layout", None),
+            "ocr_tessdata_fast": bool(getattr(eng.ocr, "tessdata_fast", getattr(eng.ocr, "_tessdata_fast", False))),
+            "backends": {
+                "capture": eng.capture.backend,
+                "input": eng.input.backend,
+                "windows": eng.windows.backend,
+                "clipboard": eng.clipboard.backend,
+                "a11y": "available" if eng.a11y.available else "unavailable",
+                "ocr": getattr(eng.ocr, "backend_name", "libtesseract-parallel" if eng.ocr.available else "unavailable"),
+                "cursor_overlay": eng.overlay.backend,
+            },
+            "benchmarks": results,
+        }
+        print(json.dumps(report, indent=2))
     return 0
 
 
@@ -2890,14 +2990,16 @@ def main() -> None:
     )
     parser.add_argument("-V", "--version", action="version", version=f"{SERVER_NAME} {SERVER_VERSION}")
     parser.add_argument("--selftest", action="store_true", help="Run non-destructive protocol and backend checks")
-    parser.add_argument("--json", action="store_true", help="Emit structured JSON output for --selftest")
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON output for --selftest or --bench")
     parser.add_argument("--bench", action="store_true", help="Run non-destructive latency benchmarks")
     parser.add_argument("--demo-cursor", action="store_true", help="Preview the smooth custom AI cursor and click ripples (no real clicks)")
     parser.add_argument("--runs", type=int, default=5, help="Iterations per benchmark")
     args = parser.parse_args()
 
-    if args.json and not args.selftest:
-        parser.error("--json requires --selftest")
+    if args.json and not (args.selftest or args.bench):
+        parser.error("--json requires --selftest or --bench")
+    if args.json and args.selftest and args.bench:
+        parser.error("--json cannot combine --selftest and --bench")
 
     if args.selftest or args.bench or args.demo_cursor:
         # Prevent Windows cp1252 UnicodeEncodeError when printing non-ASCII window titles
@@ -2912,7 +3014,7 @@ def main() -> None:
             if args.selftest:
                 rc |= run_selftest(server, as_json=args.json)
             if args.bench:
-                rc |= run_bench(server, runs=max(1, args.runs))
+                rc |= run_bench(server, runs=max(1, args.runs), as_json=args.json)
             if args.demo_cursor:
                 rc |= run_demo_cursor(server)
         finally:
