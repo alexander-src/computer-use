@@ -86,16 +86,19 @@ from policy import (
 )
 from trace_stats import (
     DEFAULT_LATENCY_THRESHOLD_PCT as DEFAULT_LATENCY_THRESHOLD_PCT,
+    MAX_EXPORT_TRACE_BYTES as MAX_EXPORT_TRACE_BYTES,
     analyze_audit_log as analyze_audit_log,
     analyze_trace_file as analyze_trace_file,
     compute_percentile as compute_percentile,
     diff_trace_files as diff_trace_files,
+    extract_steps_from_trace as extract_steps_from_trace,
     format_audit_summary_text as format_audit_summary_text,
     format_trace_diff_text as format_trace_diff_text,
     format_trace_stats_text as format_trace_stats_text,
     run_audit_summary as run_audit_summary,
     run_diff_traces as run_diff_traces,
     run_trace_stats as run_trace_stats,
+    write_json_atomic as write_json_atomic,
 )
 from uinput_driver import _split_combo_tokens
 
@@ -201,12 +204,12 @@ _AUDIT_DEFAULT_MAX_BYTES = 5 * 1024 * 1024  # 5 MiB
 _AUDIT_DEFAULT_BACKUPS = 3
 
 _FOREGROUND_ACT_OPS = frozenset({
-    "click", "click_and_type", "wait_and_click", "wait_any", "assert_text", "assert_gone", "open_url", "keys", "repeat",
+    "click", "click_and_type", "wait_and_click", "wait_any", "assert_text", "assert_gone", "assert_window", "open_url", "keys", "repeat",
     "move", "hover", "drag", "scroll", "type", "key", "hotkey", "press",
     "ax_action", "focus", "window", "launch", "wait", "screenshot",
 })
 _BACKGROUND_ACT_OPS = frozenset({
-    "click", "click_and_type", "wait_and_click", "wait_any", "assert_text", "assert_gone", "keys", "repeat",
+    "click", "click_and_type", "wait_and_click", "wait_any", "assert_text", "assert_gone", "assert_window", "keys", "repeat",
     "move", "hover", "drag", "scroll", "type", "key", "hotkey", "press",
     "launch", "wait", "screenshot",
 })
@@ -291,6 +294,48 @@ def normalize_assert_match_mode(step: dict[str, Any], *, pattern: str, case_sens
         except re.error as exc:
             raise ValueError(f"Invalid regex pattern {pattern!r}: {exc}") from exc
     return mode
+
+
+def normalize_assert_window_spec(step: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize assert_window step parameters (app/title, absent, case_sensitive, match)."""
+    raw_app = step.get("app")
+    raw_title = step.get("title")
+    if raw_app is not None and (not isinstance(raw_app, str) or not raw_app.strip()):
+        raise ValueError("assert_window 'app' must be a non-empty string when provided")
+    if raw_title is not None and (not isinstance(raw_title, str) or not raw_title.strip()):
+        raise ValueError("assert_window 'title' must be a non-empty string when provided")
+    app_q = raw_app.strip() if isinstance(raw_app, str) else None
+    title_q = raw_title.strip() if isinstance(raw_title, str) else None
+    if app_q is None and title_q is None:
+        raise ValueError("assert_window requires at least one of 'app' or 'title'")
+
+    raw_absent = step.get("absent")
+    if raw_absent is not None and not isinstance(raw_absent, bool):
+        raise ValueError(f"assert_window 'absent' must be a boolean, got {type(raw_absent).__name__}")
+    absent_flag = bool(raw_absent) if raw_absent is not None else False
+
+    raw_cs = step.get("case_sensitive")
+    if raw_cs is not None and not isinstance(raw_cs, bool):
+        raise ValueError(f"assert_window 'case_sensitive' must be a boolean, got {type(raw_cs).__name__}")
+    cs_flag = bool(raw_cs) if raw_cs is not None else False
+
+    # Validate match mode and compile any regex patterns upfront
+    first_pat = app_q if app_q is not None else (title_q or "")
+    match_mode = normalize_assert_match_mode(step, pattern=first_pat, case_sensitive=cs_flag)
+    if match_mode == "regex" and app_q is not None and title_q is not None:
+        flags = 0 if cs_flag else re.IGNORECASE
+        try:
+            re.compile(title_q, flags)
+        except re.error as exc:
+            raise ValueError(f"Invalid regex pattern {title_q!r}: {exc}") from exc
+
+    return {
+        "app": app_q,
+        "title": title_q,
+        "absent": absent_flag,
+        "case_sensitive": cs_flag,
+        "match": match_mode,
+    }
 
 
 def normalize_retry_spec(raw: Any) -> dict[str, Any] | None:
@@ -948,6 +993,13 @@ def validate_act_steps(
                         entry["occurrence"] = occ_v
                     if near_v is not None:
                         entry["near"] = near_v
+                elif op == "assert_window":
+                    wspec = normalize_assert_window_spec(raw_step)
+                    entry.update({"absent": wspec["absent"], "match": wspec["match"]})
+                    if wspec["app"] is not None:
+                        entry["app"] = wspec["app"]
+                    if wspec["title"] is not None:
+                        entry["title"] = wspec["title"]
                 elif op == "open_url":
                     raw_url = raw_step.get("url")
                     if not isinstance(raw_url, str) or not raw_url.strip():
@@ -2222,6 +2274,86 @@ class DesktopEngine:
         raise AssertionError(
             f"assert_gone failed: unwanted text {matched_txt!r} (query={q!r}, match={match_mode!r}) "
             f"found at {pos} via {src} (area={list(area) if area else None}, case_sensitive={case_sensitive})"
+        )
+
+    @staticmethod
+    def _window_field_matches(
+        candidate: str,
+        pattern: str,
+        *,
+        match_mode: str,
+        case_sensitive: bool,
+        compiled_rx: re.Pattern[str] | None = None,
+    ) -> bool:
+        if match_mode == "regex":
+            assert compiled_rx is not None
+            return bool(compiled_rx.search(candidate))
+        if match_mode == "exact":
+            return (candidate == pattern) if case_sensitive else (candidate.lower() == pattern.lower())
+        return (pattern in candidate) if case_sensitive else (pattern.lower() in candidate.lower())
+
+    def _run_assert_window(self, step: dict[str, Any]) -> dict[str, Any]:
+        """Instant non-destructive window presence/absence assertion (zero sleep, works foreground & background)."""
+        spec = normalize_assert_window_spec(step)
+        app_q: str | None = spec["app"]
+        title_q: str | None = spec["title"]
+        expect_absent: bool = spec["absent"]
+        cs: bool = spec["case_sensitive"]
+        match_mode: str = spec["match"]
+
+        flags = 0 if cs else re.IGNORECASE
+        app_rx = re.compile(app_q, flags) if (match_mode == "regex" and app_q is not None) else None
+        title_rx = re.compile(title_q, flags) if (match_mode == "regex" and title_q is not None) else None
+
+        st = self.windows.state()
+        raw_windows = st.get("windows") if isinstance(st, dict) else []
+        all_windows = [w for w in (raw_windows or []) if isinstance(w, dict)]
+
+        matches: list[dict[str, Any]] = []
+        for w in all_windows:
+            if app_q is not None:
+                w_app = str(w.get("app") or "")
+                if not self._window_field_matches(w_app, app_q, match_mode=match_mode, case_sensitive=cs, compiled_rx=app_rx):
+                    continue
+            if title_q is not None:
+                w_title = str(w.get("title") or "")
+                if not self._window_field_matches(w_title, title_q, match_mode=match_mode, case_sensitive=cs, compiled_rx=title_rx):
+                    continue
+            matches.append(w)
+
+        def _compact_win(w: dict[str, Any]) -> dict[str, Any]:
+            return {
+                k: w[k]
+                for k in ("id", "app", "title", "x", "y", "w", "h", "active", "minimized", "fullscreen")
+                if k in w
+            }
+
+        criteria_parts: list[str] = []
+        if app_q is not None:
+            criteria_parts.append(f"app={app_q!r}")
+        if title_q is not None:
+            criteria_parts.append(f"title={title_q!r}")
+        criteria = ", ".join(criteria_parts)
+
+        if expect_absent:
+            if not matches:
+                return {"absent": True, "count": 0, "match": match_mode}
+            ranked = sorted(matches, key=lambda w: (0 if w.get("active") else 1, 1 if w.get("minimized") else 0))
+            best = _compact_win(ranked[0])
+            raise AssertionError(
+                f"assert_window failed: expected window matching {criteria} (match={match_mode!r}, case_sensitive={cs}) "
+                f"to be absent, but found {len(matches)} matching window(s) "
+                f"(first: app={best.get('app')!r}, title={best.get('title')!r}, id={best.get('id')!r})"
+            )
+
+        if matches:
+            ranked = sorted(matches, key=lambda w: (0 if w.get("active") else 1, 1 if w.get("minimized") else 0))
+            best = _compact_win(ranked[0])
+            return {"matched": True, "count": len(matches), "match": match_mode, "window": best}
+
+        raise AssertionError(
+            f"assert_window failed: expected window matching {criteria} (match={match_mode!r}, case_sensitive={cs}) "
+            f"to be present, but found 0 matching windows among {len(all_windows)} open window(s)"
         )
 
     def _find_text_match(
@@ -3824,7 +3956,7 @@ class DesktopEngine:
                     break
 
             op = str(raw_step.get("op") or raw_step.get("action") or "").lower()
-            if op not in ("wait", "assert_text", "assert_gone", "screenshot") and not (
+            if op not in ("wait", "assert_text", "assert_gone", "assert_window", "screenshot") and not (
                 op == "wait_any" and not _opt_bool(raw_step.get("click"), False)
             ):
                 had_mutation = True
@@ -4410,6 +4542,8 @@ class DesktopEngine:
             }, extra_images
         if op == "assert_gone":
             return self._run_assert_gone(step, None, background=True), extra_images
+        if op == "assert_window":
+            return self._run_assert_window(step), extra_images
         if op in ("move", "hover"):
             pt = self.resolve_point(step, required=True, background=True)
             match_meta = dict(self._last_match_meta or {})
@@ -4844,6 +4978,9 @@ class DesktopEngine:
         if op == "assert_gone":
             self._last_wait_frame = None
             return self._run_assert_gone(step, active_win, background=False), extra_images, active_win
+
+        if op == "assert_window":
+            return self._run_assert_window(step), extra_images, active_win
 
         if op == "open_url":
             url = str(step.get("url") or "").strip()
@@ -5326,7 +5463,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Execute batched desktop actions with a non-blocking 120Hz cyan AI cursor + click ripples (preserving "
             "your physical mouse). Chain full workflows in ONE call using launch, focus, open_url, wait_and_click, "
-            "wait_any, assert_text, assert_gone, click_and_type, click(text=...), keys, repeat, and wait(change=true, timeout_ms=800). "
+            "wait_any, assert_text, assert_gone, assert_window, click_and_type, click(text=...), keys, repeat, and wait(change=true, timeout_ms=800). "
             "Text targets resolve locally via AX + 8-thread parallel OCR; pass observe='none' on intermediate bursts."
         ),
         "inputSchema": {
@@ -5335,11 +5472,12 @@ TOOLS: list[dict[str, Any]] = [
                 "steps": {
                     "type": "array",
                     "description": (
-                        "Ordered steps. Ops: click, click_and_type, wait_and_click, wait_any, assert_text, assert_gone, open_url, "
+                        "Ordered steps. Ops: click, click_and_type, wait_and_click, wait_any, assert_text, assert_gone, assert_window, open_url, "
                         "keys, repeat, move/hover, drag, scroll, type, key/hotkey, ax_action, focus, window, launch, "
                         "wait, screenshot. Text targets support optional 'occurrence' (non-zero 1-based or negative index) "
                         "and 'near' (anchor string or {text, direction?: 'any'|'right'|'left'|'below'|'above', max_dist?}). "
                         "assert_gone verifies target text is absent (supports match: 'substring'|'exact'|'regex', exact, regex, case_sensitive, area, near, occurrence). "
+                        "assert_window verifies window presence or absence by app and/or title (supports absent, match: 'substring'|'exact'|'regex', case_sensitive). "
                         "Any step also supports 'optional': true (skip target-not-found/timeout without bypassing policy) "
                         "and 'retry': 1..5 or {attempts: 1..5, delay_ms?: 0..2000}."
                     ),
@@ -6181,6 +6319,89 @@ def run_validate_steps(source: str, *, as_json: bool = False) -> int:
     return rc
 
 
+def export_steps_from_trace(
+    trace_path: str,
+    *,
+    max_bytes: int = MAX_EXPORT_TRACE_BYTES,
+) -> tuple[dict[str, Any], int]:
+    """Extract, clean, and validate a replayable desktop_act workflow from a JSONL trace file."""
+    extracted = extract_steps_from_trace(trace_path, max_bytes=max_bytes)
+    if not extracted.get("ok"):
+        return {
+            "ok": False,
+            "trace_path": trace_path,
+            "errors": list(extracted.get("errors") or ["Failed to extract steps from trace"]),
+        }, 1
+
+    steps = extracted["steps"]
+    export_bg = bool(extracted.get("background", False))
+    try:
+        plan = validate_act_steps(steps, background=export_bg, policy=AppPolicy())
+    except (StepValidationError, ValueError) as exc:
+        return {
+            "ok": False,
+            "trace_path": trace_path,
+            "errors": [f"Exported steps failed validation: {exc}"],
+        }, 1
+
+    workflow: dict[str, Any] = {"steps": steps}
+    if export_bg:
+        workflow = {"background": True, "steps": steps}
+    return {
+        "ok": True,
+        "trace_path": trace_path,
+        "background": export_bg,
+        "step_count": len(steps),
+        "expanded_steps": int(plan.get("expanded_steps", len(steps))),
+        "workflow": workflow,
+        "errors": [],
+    }, 0
+
+
+def run_export_steps(
+    trace_path: str,
+    *,
+    out_path: str | None = None,
+    as_json: bool = False,
+) -> int:
+    """Export clean replayable JSON workflow from a trace file to --out (atomic) or stdout (exit 0 or 1)."""
+    result, rc = export_steps_from_trace(trace_path)
+    if rc != 0:
+        if as_json:
+            print(json.dumps(result, indent=2))
+        else:
+            for err in result.get("errors", []):
+                print(f"Error: {err}", file=sys.stderr)
+        return 1
+
+    workflow = result["workflow"]
+    if out_path is not None:
+        try:
+            write_json_atomic(out_path, workflow)
+        except OSError as exc:
+            err_msg = f"Failed to write exported steps to {out_path}: {exc}"
+            if as_json:
+                print(json.dumps({"ok": False, "trace_path": trace_path, "out_path": out_path, "errors": [err_msg]}, indent=2))
+            else:
+                print(f"Error: {err_msg}", file=sys.stderr)
+            return 1
+        if as_json:
+            print(json.dumps({
+                "ok": True,
+                "trace_path": trace_path,
+                "out_path": out_path,
+                "background": result["background"],
+                "step_count": result["step_count"],
+                "expanded_steps": result["expanded_steps"],
+            }, indent=2))
+        else:
+            print(f"Exported {result['step_count']} step(s) from {trace_path} to {out_path}")
+        return 0
+
+    print(json.dumps(workflow, indent=2))
+    return 0
+
+
 def export_mcp_schema() -> dict[str, Any]:
     """Return the machine-readable MCP server and tool schema payload matching tools/list."""
     return {
@@ -6221,7 +6442,9 @@ def main() -> None:
     parser.add_argument("--kind", choices=VALID_POLICY_KINDS, default=None, help="Target kind for --check-policy (app, command, or url; auto-detected if omitted)")
     parser.add_argument("--validate-steps", metavar="STEPS_JSON", default=None, help="Preflight-validate a JSON step runbook (file path or '-' for stdin) against schema and active app policy (exit 0=valid, 2=invalid, 1=read/JSON error)")
     parser.add_argument("--audit-summary", metavar="AUDIT_JSONL", default=None, help="Summarize active and rotated JSONL audit logs with tool/op counts, policy denials, apps/windows touched, timestamp range, and redaction checks")
-    parser.add_argument("--json", action="store_true", help="Emit structured JSON output for --selftest, --bench, --doctor, --check-policy, --validate-steps, --audit-summary, --replay-dry-run, --trace-stats, or --diff-traces")
+    parser.add_argument("--export-steps", metavar="TRACE_JSONL", default=None, help="Extract a validated replayable JSON workflow ({steps: [...]}) from a recorded JSONL trace without booting MCPServer")
+    parser.add_argument("--out", metavar="STEPS_JSON", default=None, help="Output file path for --export-steps (atomic write; defaults to stdout)")
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON output for --selftest, --bench, --doctor, --check-policy, --validate-steps, --audit-summary, --export-steps, --replay-dry-run, --trace-stats, or --diff-traces")
     parser.add_argument("--bench", action="store_true", help="Run non-destructive latency benchmarks")
     parser.add_argument("--replay-dry-run", metavar="TRACE_JSONL", default=None, help="Validate a recorded JSONL action trace file without executing actions")
     parser.add_argument("--trace-stats", metavar="TRACE_JSONL", default=None, help="Analyze a JSONL trace file for per-op counts, error rate, p50/p95/max duration_ms, malformed lines, and redaction integrity")
@@ -6234,6 +6457,8 @@ def main() -> None:
 
     if args.kind is not None and args.check_policy is None:
         parser.error("--kind requires --check-policy")
+    if args.out is not None and args.export_steps is None:
+        parser.error("--out requires --export-steps")
     if args.fail_on_regression and args.diff_traces is None:
         parser.error("--fail-on-regression requires --diff-traces")
     if args.latency_threshold_pct is not None:
@@ -6251,15 +6476,16 @@ def main() -> None:
             args.check_policy is not None,
             args.validate_steps is not None,
             args.audit_summary is not None,
+            args.export_steps is not None,
             args.replay_dry_run is not None,
             args.trace_stats is not None,
             args.diff_traces is not None,
         )
     )
     if args.json and json_modes == 0 and not args.schema:
-        parser.error("--json requires --selftest, --bench, --doctor, --check-policy, --validate-steps, --audit-summary, --replay-dry-run, --trace-stats, or --diff-traces")
+        parser.error("--json requires --selftest, --bench, --doctor, --check-policy, --validate-steps, --audit-summary, --export-steps, --replay-dry-run, --trace-stats, or --diff-traces")
     if args.json and (json_modes + (1 if args.schema else 0)) > 1:
-        parser.error("--json cannot combine --selftest, --bench, --doctor, --check-policy, --validate-steps, --audit-summary, --replay-dry-run, --trace-stats, and --diff-traces")
+        parser.error("--json cannot combine --selftest, --bench, --doctor, --check-policy, --validate-steps, --audit-summary, --export-steps, --replay-dry-run, --trace-stats, and --diff-traces")
 
     diff_threshold = DEFAULT_LATENCY_THRESHOLD_PCT if args.latency_threshold_pct is None else args.latency_threshold_pct
 
@@ -6269,6 +6495,7 @@ def main() -> None:
         or args.check_policy is not None
         or args.validate_steps is not None
         or args.audit_summary is not None
+        or args.export_steps is not None
         or args.replay_dry_run is not None
         or args.trace_stats is not None
         or args.diff_traces is not None
@@ -6290,6 +6517,8 @@ def main() -> None:
             rc |= run_validate_steps(args.validate_steps, as_json=args.json)
         if args.audit_summary is not None:
             rc |= run_audit_summary(args.audit_summary, as_json=args.json)
+        if args.export_steps is not None:
+            rc |= run_export_steps(args.export_steps, out_path=args.out, as_json=args.json)
         if args.replay_dry_run is not None:
             rc |= run_replay_dry_run(args.replay_dry_run, as_json=args.json)
         if args.trace_stats is not None:
@@ -6322,6 +6551,8 @@ def main() -> None:
             rc |= run_validate_steps(args.validate_steps, as_json=args.json)
         if args.audit_summary is not None:
             rc |= run_audit_summary(args.audit_summary, as_json=args.json)
+        if args.export_steps is not None:
+            rc |= run_export_steps(args.export_steps, out_path=args.out, as_json=args.json)
         if args.replay_dry_run is not None:
             rc |= run_replay_dry_run(args.replay_dry_run, as_json=args.json)
         if args.trace_stats is not None:
