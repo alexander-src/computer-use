@@ -437,3 +437,317 @@ def run_trace_stats(path: str, *, as_json: bool = False) -> int:
             for err in report["errors"]:
                 print(f"Error: {err}", file=sys.stderr)
     return 0 if report["ok"] else 1
+
+
+DEFAULT_LATENCY_THRESHOLD_PCT = 25.0
+
+
+def _delta_int(before: int, after: int) -> dict[str, int]:
+    return {"before": int(before), "after": int(after), "delta": int(after) - int(before)}
+
+
+def _delta_float(before: float, after: float, digits: int = 4) -> dict[str, float]:
+    return {
+        "before": round(float(before), digits),
+        "after": round(float(after), digits),
+        "delta": round(float(after) - float(before), digits),
+    }
+
+
+def _delta_latency(before: float | None, after: float | None) -> dict[str, float | None]:
+    if before is None or after is None:
+        return {"before": before, "after": after, "delta_ms": None, "delta_pct": None}
+    b = float(before)
+    a = float(after)
+    delta_ms = round(a - b, 3)
+    delta_pct = round(((a - b) / b) * 100.0, 2) if b > 0.0 else None
+    return {
+        "before": round(b, 3),
+        "after": round(a, 3),
+        "delta_ms": delta_ms,
+        "delta_pct": delta_pct,
+    }
+
+
+def diff_trace_files(
+    before_path: str,
+    after_path: str,
+    *,
+    latency_threshold_pct: float = DEFAULT_LATENCY_THRESHOLD_PCT,
+) -> dict[str, Any]:
+    """Compare two JSONL action trace files and report overall/per-op deltas and regressions."""
+    if (
+        isinstance(latency_threshold_pct, bool)
+        or not isinstance(latency_threshold_pct, (int, float))
+        or not math.isfinite(float(latency_threshold_pct))
+        or float(latency_threshold_pct) < 0.0
+    ):
+        raise ValueError(f"latency_threshold_pct must be a finite number >= 0, got {latency_threshold_pct!r}")
+    threshold_pct = float(latency_threshold_pct)
+
+    before_rep = analyze_trace_file(before_path)
+    after_rep = analyze_trace_file(after_path)
+
+    errors: list[str] = []
+    for label, rep in (("before", before_rep), ("after", after_rep)):
+        for err in rep.get("errors", []):
+            errors.append(f"{label}: {err}")
+        for bad in rep.get("malformed_lines", []):
+            errors.append(f"{label} line {bad['line']}: {bad['error']}")
+
+    before_dur = before_rep["duration_ms"]
+    after_dur = after_rep["duration_ms"]
+    latency_deltas = {
+        metric: _delta_latency(before_dur.get(metric), after_dur.get(metric))
+        for metric in ("p50", "p95", "max", "mean")
+    }
+
+    before_red = before_rep["redaction"]
+    after_red = after_rep["redaction"]
+    redaction_diff = {
+        "before_ok": bool(before_red["ok"]),
+        "after_ok": bool(after_red["ok"]),
+        "before_unredacted": int(before_red["unredacted_count"]),
+        "after_unredacted": int(after_red["unredacted_count"]),
+        "delta_unredacted": int(after_red["unredacted_count"]) - int(before_red["unredacted_count"]),
+    }
+
+    overall = {
+        "total_events": _delta_int(before_rep["total_events"], after_rep["total_events"]),
+        "ok_count": _delta_int(before_rep["ok_count"], after_rep["ok_count"]),
+        "error_count": _delta_int(before_rep["error_count"], after_rep["error_count"]),
+        "error_rate": _delta_float(before_rep["error_rate"], after_rep["error_rate"], digits=4),
+        "retried_steps": _delta_int(before_rep["retried_steps"], after_rep["retried_steps"]),
+        "skipped_optional_steps": _delta_int(
+            before_rep["skipped_optional_steps"], after_rep["skipped_optional_steps"]
+        ),
+        "latency_ms": latency_deltas,
+        "redaction": redaction_diff,
+    }
+
+    before_ops = before_rep["per_op"]
+    after_ops = after_rep["per_op"]
+    all_ops = sorted(set(before_ops) | set(after_ops))
+    added_ops: list[str] = []
+    removed_ops: list[str] = []
+    regressed_ops: list[str] = []
+    per_op: dict[str, dict[str, Any]] = {}
+
+    for op_name in all_ops:
+        b_op = before_ops.get(op_name)
+        a_op = after_ops.get(op_name)
+        if b_op is None and a_op is not None:
+            added_ops.append(op_name)
+            status = "added"
+        elif a_op is None and b_op is not None:
+            removed_ops.append(op_name)
+            status = "removed"
+        else:
+            status = "common"
+
+        b_cnt = int(b_op["count"]) if b_op else 0
+        a_cnt = int(a_op["count"]) if a_op else 0
+        b_err = int(b_op["errors"]) if b_op else 0
+        a_err = int(a_op["errors"]) if a_op else 0
+        b_ret = int(b_op.get("retried", 0)) if b_op else 0
+        a_ret = int(a_op.get("retried", 0)) if a_op else 0
+        b_skp = int(b_op.get("skipped_optional", 0)) if b_op else 0
+        a_skp = int(a_op.get("skipped_optional", 0)) if a_op else 0
+
+        p50_d = _delta_latency(b_op["p50_ms"] if b_op else None, a_op["p50_ms"] if a_op else None)
+        p95_d = _delta_latency(b_op["p95_ms"] if b_op else None, a_op["p95_ms"] if a_op else None)
+        max_d = _delta_latency(b_op["max_ms"] if b_op else None, a_op["max_ms"] if a_op else None)
+
+        op_reasons: list[str] = []
+        if a_err > b_err:
+            op_reasons.append(f"errors increased {b_err}->{a_err} (+{a_err - b_err})")
+        if p95_d["delta_pct"] is not None and p95_d["delta_pct"] > threshold_pct:
+            op_reasons.append(
+                f"p95 latency regressed {p95_d['before']}ms->{p95_d['after']}ms "
+                f"(+{p95_d['delta_pct']}%, threshold {threshold_pct}%)"
+            )
+        op_regressed = len(op_reasons) > 0
+        if op_regressed:
+            regressed_ops.append(op_name)
+
+        per_op[op_name] = {
+            "status": status,
+            "count": _delta_int(b_cnt, a_cnt),
+            "errors": _delta_int(b_err, a_err),
+            "retried": _delta_int(b_ret, a_ret),
+            "skipped_optional": _delta_int(b_skp, a_skp),
+            "p50_ms": p50_d,
+            "p95_ms": p95_d,
+            "max_ms": max_d,
+            "regressed": op_regressed,
+            "regression_reasons": op_reasons,
+        }
+
+    regressions: list[dict[str, Any]] = []
+    if overall["error_count"]["delta"] > 0:
+        b_e = overall["error_count"]["before"]
+        a_e = overall["error_count"]["after"]
+        d_e = overall["error_count"]["delta"]
+        regressions.append({
+            "kind": "failures",
+            "before": b_e,
+            "after": a_e,
+            "delta": d_e,
+            "message": f"Failed steps increased from {b_e} to {a_e} (+{d_e})",
+        })
+    if redaction_diff["delta_unredacted"] > 0:
+        b_u = redaction_diff["before_unredacted"]
+        a_u = redaction_diff["after_unredacted"]
+        d_u = redaction_diff["delta_unredacted"]
+        regressions.append({
+            "kind": "redaction",
+            "before": b_u,
+            "after": a_u,
+            "delta": d_u,
+            "message": f"Unredacted sensitive fields increased from {b_u} to {a_u} (+{d_u})",
+        })
+    p95_overall = latency_deltas["p95"]
+    if (
+        p95_overall["before"] is not None
+        and p95_overall["after"] is not None
+        and p95_overall["before"] > 0.0
+        and p95_overall["delta_pct"] is not None
+        and p95_overall["delta_pct"] > threshold_pct
+    ):
+        regressions.append({
+            "kind": "p95_latency",
+            "before_ms": p95_overall["before"],
+            "after_ms": p95_overall["after"],
+            "delta_ms": p95_overall["delta_ms"],
+            "delta_pct": p95_overall["delta_pct"],
+            "threshold_pct": threshold_pct,
+            "message": (
+                f"Overall p95 latency regressed from {p95_overall['before']}ms to {p95_overall['after']}ms "
+                f"(+{p95_overall['delta_pct']}%, threshold {threshold_pct}%)"
+            ),
+        })
+
+    ok = len(errors) == 0
+    has_regression = len(regressions) > 0
+    if not ok:
+        diff_status = "ERROR"
+    elif has_regression:
+        diff_status = "REGRESSION"
+    elif overall["error_count"]["delta"] < 0 or (
+        p95_overall["delta_pct"] is not None and p95_overall["delta_pct"] < 0.0
+    ):
+        diff_status = "IMPROVED"
+    else:
+        diff_status = "OK"
+
+    return {
+        "ok": ok,
+        "status": diff_status,
+        "before_path": before_path,
+        "after_path": after_path,
+        "latency_threshold_pct": threshold_pct,
+        "has_regression": has_regression,
+        "regressions": regressions,
+        "overall": overall,
+        "added_ops": added_ops,
+        "removed_ops": removed_ops,
+        "regressed_ops": regressed_ops,
+        "per_op": per_op,
+        "errors": errors,
+    }
+
+
+def _fmt_signed_int(val: int) -> str:
+    return f"+{val}" if val > 0 else str(val)
+
+
+def _fmt_latency_delta(entry: Mapping[str, Any]) -> str:
+    b = entry.get("before")
+    a = entry.get("after")
+    dm = entry.get("delta_ms")
+    dp = entry.get("delta_pct")
+    if b is None and a is None:
+        return "n/a"
+    if b is None or a is None or dm is None:
+        return f"{b}->{a}ms"
+    sign = "+" if dm > 0 else ""
+    pct_s = f" ({'+' if dp > 0 else ''}{dp}%)" if dp is not None else ""
+    return f"{b}->{a}ms [{sign}{dm}ms{pct_s}]"
+
+
+def format_trace_diff_text(report: Mapping[str, Any]) -> str:
+    """Format a diff_trace_files report into concise human-readable summary lines."""
+    lines = [
+        f"Trace diff [{report.get('status')}]: {report.get('before_path')} -> {report.get('after_path')}"
+    ]
+    if report.get("errors"):
+        for err in report["errors"]:
+            lines.append(f"  ERROR: {err}")
+        return "\n".join(lines)
+
+    ov = report["overall"]
+    ev = ov["total_events"]
+    er = ov["error_count"]
+    rt = ov["retried_steps"]
+    sk = ov["skipped_optional_steps"]
+    lines.append(
+        f"  steps: {ev['before']}->{ev['after']} ({_fmt_signed_int(ev['delta'])}) | "
+        f"errors: {er['before']}->{er['after']} ({_fmt_signed_int(er['delta'])}) | "
+        f"retried: {rt['before']}->{rt['after']} ({_fmt_signed_int(rt['delta'])}) | "
+        f"skipped_optional: {sk['before']}->{sk['after']} ({_fmt_signed_int(sk['delta'])})"
+    )
+    lat = ov["latency_ms"]
+    lines.append(
+        f"  latency: p50={_fmt_latency_delta(lat['p50'])} | "
+        f"p95={_fmt_latency_delta(lat['p95'])} | "
+        f"max={_fmt_latency_delta(lat['max'])}"
+    )
+    red = ov["redaction"]
+    lines.append(
+        f"  redaction: {'OK' if red['before_ok'] else 'FAILED'} -> {'OK' if red['after_ok'] else 'FAILED'} "
+        f"(unredacted {red['before_unredacted']}->{red['after_unredacted']})"
+    )
+    if report["added_ops"]:
+        lines.append("  added_ops: " + ", ".join(report["added_ops"]))
+    if report["removed_ops"]:
+        lines.append("  removed_ops: " + ", ".join(report["removed_ops"]))
+    if report["per_op"]:
+        lines.append("  per_op:")
+        for op_name, info in report["per_op"].items():
+            tag = " [REGRESSED]" if info["regressed"] else (f" [{info['status'].upper()}]" if info["status"] != "common" else "")
+            lines.append(
+                f"    - {op_name}{tag}: count {info['count']['before']}->{info['count']['after']}, "
+                f"errors {info['errors']['before']}->{info['errors']['after']}, "
+                f"p95 {_fmt_latency_delta(info['p95_ms'])}"
+            )
+    if report["regressions"]:
+        lines.append(f"  REGRESSIONS ({len(report['regressions'])}):")
+        for reg in report["regressions"]:
+            lines.append(f"    - [{reg['kind']}] {reg['message']}")
+    else:
+        lines.append(f"  regressions: none (p95 threshold={report['latency_threshold_pct']}%)")
+    return "\n".join(lines)
+
+
+def run_diff_traces(
+    before_path: str,
+    after_path: str,
+    *,
+    fail_on_regression: bool = False,
+    latency_threshold_pct: float = DEFAULT_LATENCY_THRESHOLD_PCT,
+    as_json: bool = False,
+) -> int:
+    """Compare two JSONL trace files, print text or JSON diff, and return 0, 1 (parse error), or 2 (regression)."""
+    report = diff_trace_files(before_path, after_path, latency_threshold_pct=latency_threshold_pct)
+    if as_json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_trace_diff_text(report))
+        if report["errors"]:
+            for err in report["errors"]:
+                print(f"Error: {err}", file=sys.stderr)
+    if not report["ok"]:
+        return 1
+    if fail_on_regression and report["has_regression"]:
+        return 2
+    return 0
