@@ -49,7 +49,7 @@ from cursor_overlay import CursorOverlay
 from fast_ocr import FastOCR, format_ocr_compact
 
 SERVER_NAME = "computer-use"
-SERVER_VERSION = "2.8.0"
+SERVER_VERSION = "2.9.0"
 PROTOCOL_VERSION = "2024-11-05"
 
 _LINUX_SHIFT_V_TERMINALS = (
@@ -2535,7 +2535,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "desktop_status",
-        "description": "Report OS, active backends (capture, input, windows, clipboard, a11y, ocr, cursor_overlay, background), and screen geometry.",
+        "description": "Report OS, active backends (capture, input, windows, clipboard, a11y, ocr, cursor_overlay, background), keyboard_layout, ocr_tessdata_fast, and screen geometry.",
         "inputSchema": {"type": "object", "properties": {}},
     },
 ]

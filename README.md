@@ -124,20 +124,21 @@ Pass `background: true` (after `desktop_background`) to automate apps without mo
 | `desktop_screenshot` | Capture `screen`, `active`, `window`, `area`, `ref`, or `background` with optional Set-of-Marks `[ref]` badges, `0..1000` coordinate grid, and `diff_from_last`. |
 | `desktop_windows` | List, focus, minimize, maximize, unmaximize, move/resize, close, or launch desktop windows. |
 | `desktop_clipboard` | Read, write, or clear the system clipboard. |
-| `desktop_status` | Report OS, active backends (including OCR), macOS TCC permission status, overlay status, background status, and multi-monitor geometry. |
+| `desktop_status` | Report OS, active backends (including OCR), `keyboard_layout`, `ocr_tessdata_fast`, macOS TCC permission status, overlay status, background status, and multi-monitor geometry. |
 
 ## Testing and Diagnostics
 
 ```bash
-# Print server name and version
+# Print server name and version (e.g. computer-use 2.9.0)
 python3 scripts/computer_use_mcp.py --version
 
 # Non-destructive MCP protocol and live desktop backend check (human-readable or JSON)
 python3 scripts/computer_use_mcp.py --selftest
 python3 scripts/computer_use_mcp.py --selftest --json
 
-# Live subsystem latency benchmark
+# Live subsystem latency benchmark including uncached and cached OCR (human-readable or JSON)
 python3 scripts/computer_use_mcp.py --bench
+python3 scripts/computer_use_mcp.py --bench --json
 
 # Visual non-destructive preview of the smooth cyan AI cursor + click ripples
 python3 scripts/computer_use_mcp.py --demo-cursor
@@ -146,7 +147,7 @@ python3 scripts/computer_use_mcp.py --demo-cursor
 python3 -m unittest discover -s tests -v
 ```
 
-See [CHANGELOG.md](CHANGELOG.md) for release history. Set `COMPUTER_USE_AUDIT_LOG=/path/to/audit.jsonl` to log every tool call and latency to JSONL. Set `COMPUTER_USE_OVERLAY=0` or `COMPUTER_USE_SMOOTH_CURSOR=0` to disable the custom cursor overlay or smooth glide. Set `COMPUTER_USE_HOT_RELOAD=0` to disable automatic in-process script reload on disk updates. Set `COMPUTER_USE_ENABLE_SCREENREADER=1` on Linux only if you want `org.a11y.Status.ScreenReaderEnabled` toggled on for Chromium/Electron AT-SPI2 trees (restored on exit).
+See [CHANGELOG.md](CHANGELOG.md) for release history (current release: `v2.9.0`). Set `COMPUTER_USE_AUDIT_LOG=/path/to/audit.jsonl` to log every tool call and latency to JSONL. Set `COMPUTER_USE_OVERLAY=0` or `COMPUTER_USE_SMOOTH_CURSOR=0` to disable the custom cursor overlay or smooth glide. Set `COMPUTER_USE_HOT_RELOAD=0` to disable automatic in-process script reload on disk updates. Set `COMPUTER_USE_ENABLE_SCREENREADER=1` on Linux only if you want `org.a11y.Status.ScreenReaderEnabled` toggled on for Chromium/Electron AT-SPI2 trees (restored on exit).
 
 ## Limitations
 
