@@ -119,17 +119,17 @@ Pass `background: true` (after `desktop_background`) to automate apps without mo
 | Tool | Purpose |
 | --- | --- |
 | `desktop_observe` | 1-call window list + active app AT-SPI2/UIA/`AXUIElement` `[ref]` tree (`AX_DIFF` on repeat calls) + inline `[x,y]` `OCR_TEXT` on sparse-AX apps (no image offload) + `896px` JPEG fallback when OCR has <5 words or `mode: "vision"` is requested. |
-| `desktop_act` | Execute batched steps (`launch`, `open_url`, `wait_and_click`, `click_and_type`, `keys`, `repeat`, `click`, `move`/`hover`, `drag`, `scroll`, `type`, `key`/`hotkey`, `ax_action`, `focus`, `window`, `wait`, `screenshot`) with non-blocking 120Hz cyan cursor glide, local AX+OCR text targeting, and `observe: "none"` fast bursts. Supports `background: true`. |
+| `desktop_act` | Execute batched steps (`launch`, `open_url`, `wait_and_click`, `click_and_type`, `keys`, `repeat`, `click`, `move`/`hover`, `drag`, `scroll`, `type`, `key`/`hotkey`, `ax_action`, `focus`, `window`, `wait`, `screenshot`) with pre-execution validation, `dry_run: true` plan inspection, optional sanitized JSONL `trace: true` export, non-blocking 120Hz cyan cursor glide, local AX+OCR text targeting, and `observe: "none"` fast bursts. Supports `background: true`. |
 | `desktop_background` | Start, attach, launch into, inspect, or stop a background session (`Xvfb` on Linux, `PrintWindow` + `PostMessageW` on Windows, `CGWindowList` + `AXPress`/`CGEventPostToPid` on macOS). |
 | `desktop_screenshot` | Capture `screen`, `active`, `window`, `area`, `ref`, or `background` with optional Set-of-Marks `[ref]` badges, `0..1000` coordinate grid, and `diff_from_last`. |
-| `desktop_windows` | List, focus, minimize, maximize, unmaximize, move/resize, close, or launch desktop windows. |
-| `desktop_clipboard` | Read, write, or clear the system clipboard. |
-| `desktop_status` | Report OS, active backends (including OCR), `keyboard_layout`, `ocr_tessdata_fast`, macOS TCC permission status, overlay status, background status, and multi-monitor geometry. |
+| `desktop_windows` | List, focus, minimize, maximize, unmaximize, move/resize, close, or launch desktop windows with unified cross-OS matching and ranking (`window_id`, exact > prefix > word-boundary > substring, visible/active/area tie-breakers). |
+| `desktop_clipboard` | Read (with `max_chars` truncation metadata), write (rejecting embedded NUL bytes and writes over `COMPUTER_USE_MAX_CLIPBOARD_BYTES`), or clear the system clipboard. |
+| `desktop_status` | Report OS, active backends (including OCR), `keyboard_layout`, `ocr_tessdata_fast`, session `telemetry` counters (`total_act_calls`, `total_steps_executed`, `total_captures`, `ocr_cache_hits`, `ocr_cache_misses`, `avg_capture_ms`), macOS TCC permission status, overlay status, background status, and multi-monitor geometry. |
 
 ## Testing and Diagnostics
 
 ```bash
-# Print server name and version (e.g. computer-use 2.9.0)
+# Print server name and version (e.g. computer-use 2.10.0)
 python3 scripts/computer_use_mcp.py --version
 
 # Non-destructive MCP protocol and live desktop backend check (human-readable or JSON)
@@ -140,6 +140,10 @@ python3 scripts/computer_use_mcp.py --selftest --json
 python3 scripts/computer_use_mcp.py --bench
 python3 scripts/computer_use_mcp.py --bench --json
 
+# Validate a recorded JSONL action trace without executing actions (human-readable or JSON)
+python3 scripts/computer_use_mcp.py --replay-dry-run /path/to/trace.jsonl
+python3 scripts/computer_use_mcp.py --replay-dry-run /path/to/trace.jsonl --json
+
 # Visual non-destructive preview of the smooth cyan AI cursor + click ripples
 python3 scripts/computer_use_mcp.py --demo-cursor
 
@@ -147,7 +151,7 @@ python3 scripts/computer_use_mcp.py --demo-cursor
 python3 -m unittest discover -s tests -v
 ```
 
-See [CHANGELOG.md](CHANGELOG.md) for release history (current release: `v2.9.0`). Set `COMPUTER_USE_AUDIT_LOG=/path/to/audit.jsonl` to log every tool call and latency to JSONL. Set `COMPUTER_USE_OVERLAY=0` or `COMPUTER_USE_SMOOTH_CURSOR=0` to disable the custom cursor overlay or smooth glide. Set `COMPUTER_USE_HOT_RELOAD=0` to disable automatic in-process script reload on disk updates. Set `COMPUTER_USE_ENABLE_SCREENREADER=1` on Linux only if you want `org.a11y.Status.ScreenReaderEnabled` toggled on for Chromium/Electron AT-SPI2 trees (restored on exit).
+See [CHANGELOG.md](CHANGELOG.md) for release history (current release: `v2.10.0`). Set `COMPUTER_USE_AUDIT_LOG=/path/to/audit.jsonl` to log tool calls and latency (bounded by `COMPUTER_USE_AUDIT_MAX_BYTES`, default 5 MiB, and `COMPUTER_USE_AUDIT_BACKUPS`, default 3). Set `COMPUTER_USE_TRACE_FILE=/path/to/trace.jsonl` (or pass `trace: true` on `desktop_act`) to append redacted JSONL action traces. Set `COMPUTER_USE_MAX_CLIPBOARD_BYTES` (default 4 MiB) to adjust the clipboard write cap. Set `COMPUTER_USE_OVERLAY=0` or `COMPUTER_USE_SMOOTH_CURSOR=0` to disable the custom cursor overlay or smooth glide. Set `COMPUTER_USE_HOT_RELOAD=0` to disable automatic in-process script reload on disk updates. Set `COMPUTER_USE_ENABLE_SCREENREADER=1` on Linux only if you want `org.a11y.Status.ScreenReaderEnabled` toggled on for Chromium/Electron AT-SPI2 trees (restored on exit).
 
 ## Limitations
 

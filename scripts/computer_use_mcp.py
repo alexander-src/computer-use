@@ -54,7 +54,7 @@ from fast_ocr import FastOCR, format_ocr_compact
 from uinput_driver import _split_combo_tokens
 
 SERVER_NAME = "computer-use"
-SERVER_VERSION = "2.9.0"
+SERVER_VERSION = "2.10.0"
 PROTOCOL_VERSION = "2024-11-05"
 
 _LINUX_SHIFT_V_TERMINALS = (

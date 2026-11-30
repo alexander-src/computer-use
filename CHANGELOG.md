@@ -2,6 +2,34 @@
 
 All notable changes to `computer-use` are documented here.
 
+## [2.10.0] - 2026-11-30
+
+### Audit log rotation, pre-execution validation, and dry-run plans (#17)
+
+- Added size-based rotation for `COMPUTER_USE_AUDIT_LOG` controlled by `COMPUTER_USE_AUDIT_MAX_BYTES` (default 5 MiB; `0` disables rotation) and `COMPUTER_USE_AUDIT_BACKUPS` (default `3`), enforcing `0o600` permissions and symlink refusal via `os.lstat` and `O_NOFOLLOW`.
+- Added pre-execution `validate_act_steps()` and `StepValidationError` on `desktop_act` (foreground and background) to catch malformed ops, out-of-range coordinates, invalid repeat nesting/counts, and bad field types before step 0 runs.
+- Added `dry_run: true` to `desktop_act` to return the validated execution plan without mutating desktop state.
+
+### Multi-monitor negative-origin clipping, HiDPI diffs, and fuzz invariants (#18)
+
+- Fixed `_apply_ignore_rects()` masking column/row 0 on disjoint negative-origin rects and removed the extra `+1` step over-mask; unified Linux, Windows, and macOS `diff_frames()` and `diff_from_last()` on clamped floor/ceil `_diff_bbox_logical()` so HiDPI edge pixels stay inside logical frame bounds.
+- Extracted shared `crop_frame_logical()` across MCP, Windows, and macOS background capture (plus `scrot`/`spectacle` CLI crops and `MacScreenCapture.capture()`) to preserve negative monitor origins and reject degenerate, negative-pad, or completely disjoint crops instead of returning 1px slivers.
+- Hardened `_opt_int()`, `_parse_area()`, `resolve_point()`, `tool_screenshot(scope="ref")`, `validate_act_steps()`, `_split_combo_tokens()`, `parse_key_combo()`, `match_ocr_phrase()`, `format_ocr_compact()`, and `A11yTree._wayland_coord_offset()` against `OverflowError`, boolean/null entries, duplicate shifted keycodes, `NaN` OCR confidence poisoning, and non-positive dimensions.
+- Added `tests/test_fuzz_invariants.py` with fixed-seed adversarial coverage across key combos, OCR layouts, mutated step batches, HiDPI/negative-origin diff and crop frames, and left/above monitor setups.
+
+### Unified cross-OS window matching and clipboard safety guards (#19)
+
+- Extracted deterministic `match_window()` in `scripts/windows.py` shared across Linux, Windows, and macOS `find_window()`: exact `window_id` wins immediately without falling through, case-insensitive `app`/`title` intersection ranks exact > prefix > word-boundary > substring, ties break by visible non-minimized positive-area window, active window, larger area, and original order, and empty or whitespace-only filters return `None`.
+- Added `validate_clipboard_text()` and `COMPUTER_USE_MAX_CLIPBOARD_BYTES` (default 4 MiB UTF-8) enforced across Linux, Windows, and macOS `set_text()`, `desktop_clipboard(action="set")`, and paste-mode `type`, rejecting embedded NUL (`\x00`) bytes and oversized writes before touching OS APIs.
+- Added `max_chars` (default `200000`) to `desktop_clipboard(action="get")`, returning plain text unchanged when within bounds and a second JSON metadata block (`truncated`, `returned_chars`, `total_chars`, `max_chars`) when truncated.
+
+### Sanitized action trace export, replay dry-run validator, and status telemetry (#20)
+
+- Added `COMPUTER_USE_TRACE_FILE` and `desktop_act(trace=true)` to append lock-serialized, `0o600`, symlink-safe JSONL action traces with typed text and secret/clipboard fields redacted to `<redacted:N chars>`.
+- Added CLI `--replay-dry-run <trace.jsonl>` (and `--json`) via `validate_trace_file()` to check trace schema integrity and recorded step arguments without executing desktop actions, reporting record/step counts, op breakdown, elapsed ms, and error rate.
+- Added thread-safe session telemetry counters (`total_act_calls`, `total_steps_executed`, `total_captures`, `ocr_cache_hits`, `ocr_cache_misses`, `avg_capture_ms`) exposed under `telemetry` in `desktop_status`.
+- Expanded the cross-platform test suite to 146 tests passing with zero warnings under `python3 -W error`.
+
 ## [2.9.0] - 2026-11-30
 
 ### OCR concurrency, worker timeouts, and HiDPI matching (#12)
