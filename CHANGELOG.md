@@ -2,6 +2,19 @@
 
 All notable changes to `computer-use` are documented here.
 
+## [2.13.0] - 2026-11-30
+
+### Instant `assert_gone` step op and `--diff-traces` regression CLI (#30)
+
+- Added `assert_gone` to `desktop_act` across foreground, background, AX, and OCR paths via `normalize_assert_match_mode()`, extended `_find_all_a11y_matches(..., match_mode=...)`, `_find_assert_gone_hit()`, and `_run_assert_gone()`. Supports `match` (`substring`, `exact`, `regex`), `exact`/`regex` boolean flags, `case_sensitive`, `area` ROI filtering, `near`/`occurrence` spatial anchors, `optional: true`, bounded `retry`, `repeat`, `dry_run`, `--replay-dry-run`, and `--schema`, returning `{text, absent: True, match, elapsed_ms}` with zero sleep when absent or raising `AssertionError` with matched text and `[x,y]` coordinates when present.
+- Added fast non-destructive CLI `--diff-traces <before.jsonl> <after.jsonl> [--fail-on-regression] [--latency-threshold-pct N] [--json]` via `diff_trace_files()`, `format_trace_diff_text()`, and `run_diff_traces()` in `scripts/trace_stats.py` without booting `MCPServer`. Reports overall and per-op counts, failures, retries, skipped optional steps, p50/p95/max latency deltas, redaction status, and added/removed/regressed ops (exit 0 normally, exit 1 on unreadable/malformed input, exit 2 on regression when `--fail-on-regression` is set).
+
+### Preflight `--validate-steps` linter and `--audit-summary` CLI (#31)
+
+- Added fast non-destructive CLI `--validate-steps <steps.json|-> [--json]` via `validate_steps_source()`, `format_validate_steps_text()`, and `run_validate_steps()` in `scripts/computer_use_mcp.py` (4 MiB size cap, reads JSON step arrays or `{steps, background?}` objects from file or stdin without booting `MCPServer`). Validates every step through `validate_act_steps()` (nested `repeat`, `wait_any`, `optional`/`retry` bounds, `assert_gone` regex compilation) plus active `COMPUTER_USE_ALLOW_APPS`/`DENY_APPS` policy rules, returning exit 0 when valid, exit 2 on schema/policy failure, and exit 1 on read/JSON/size errors.
+- Added fast non-destructive CLI `--audit-summary <audit.jsonl> [--json]` via `analyze_audit_log()`, `format_audit_summary_text()`, and `run_audit_summary()` in `scripts/trace_stats.py` to scan active and rotated (`.1..N`) JSONL audit logs in chronological order, reporting total events, tool/op counts, errors, policy denials, distinct apps/windows touched, `first_ts`/`last_ts` timestamp range, latency stats, and redaction integrity checks without echoing secret values.
+- Expanded the cross-platform test suite to 209 tests passing with zero warnings under `python3 -W error`.
+
 ## [2.12.0] - 2026-11-30
 
 ### Multi-branch `wait_any`, `assert_text`, and `--trace-stats` analytics (#26)
