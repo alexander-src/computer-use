@@ -149,6 +149,8 @@ def _error_report(path: str, message: str) -> dict[str, Any]:
         "ok_count": 0,
         "error_count": 0,
         "error_rate": 0.0,
+        "skipped_optional_steps": 0,
+        "retried_steps": 0,
         "op_counts": {},
         "per_op": {},
         "duration_ms": _summarize_durations([]),
@@ -163,6 +165,17 @@ def _error_report(path: str, message: str) -> dict[str, Any]:
         },
         "errors": [message],
     }
+
+
+def _is_skipped_optional(entry: Mapping[str, Any]) -> bool:
+    return entry.get("skipped_optional") is True
+
+
+def _is_retried_step(entry: Mapping[str, Any]) -> bool:
+    if entry.get("retried") is True:
+        return True
+    attempts = entry.get("attempts_used")
+    return isinstance(attempts, int) and not isinstance(attempts, bool) and attempts > 1
 
 
 def analyze_trace_file(path: str) -> dict[str, Any]:
@@ -182,6 +195,8 @@ def analyze_trace_file(path: str) -> dict[str, Any]:
     total_events = 0
     ok_count = 0
     error_count = 0
+    skipped_optional_steps = 0
+    retried_steps = 0
     modes: dict[str, int] = {}
     op_buckets: dict[str, dict[str, Any]] = {}
     event_durations: list[float] = []
@@ -193,10 +208,20 @@ def analyze_trace_file(path: str) -> dict[str, Any]:
         "violations": [],
     }
 
-    def record_event(op_name: str, ev_ok: bool | None, dur: float | None) -> None:
-        nonlocal total_events, ok_count, error_count
+    def record_event(
+        op_name: str,
+        ev_ok: bool | None,
+        dur: float | None,
+        *,
+        skipped_opt: bool = False,
+        was_retried: bool = False,
+    ) -> None:
+        nonlocal total_events, ok_count, error_count, skipped_optional_steps, retried_steps
         total_events += 1
-        bucket = op_buckets.setdefault(op_name, {"count": 0, "ok": 0, "errors": 0, "durations": []})
+        bucket = op_buckets.setdefault(
+            op_name,
+            {"count": 0, "ok": 0, "errors": 0, "skipped_optional": 0, "retried": 0, "durations": []},
+        )
         bucket["count"] += 1
         if ev_ok is True:
             ok_count += 1
@@ -204,6 +229,12 @@ def analyze_trace_file(path: str) -> dict[str, Any]:
         elif ev_ok is False:
             error_count += 1
             bucket["errors"] += 1
+        if skipped_opt:
+            skipped_optional_steps += 1
+            bucket["skipped_optional"] += 1
+        if was_retried:
+            retried_steps += 1
+            bucket["retried"] += 1
         if dur is not None:
             event_durations.append(dur)
             bucket["durations"].append(dur)
@@ -246,7 +277,13 @@ def analyze_trace_file(path: str) -> dict[str, Any]:
                 op_name = str(op_raw).strip().lower() if isinstance(op_raw, str) and op_raw.strip() else "unknown"
                 ev_ok = step_entry.get("ok") if isinstance(step_entry.get("ok"), bool) else None
                 dur = _extract_duration_ms(step_entry)
-                record_event(op_name, ev_ok, dur)
+                record_event(
+                    op_name,
+                    ev_ok,
+                    dur,
+                    skipped_opt=_is_skipped_optional(step_entry),
+                    was_retried=_is_retried_step(step_entry),
+                )
                 s_args = step_entry.get("args")
                 if isinstance(s_args, dict):
                     _audit_redaction(
@@ -270,7 +307,13 @@ def analyze_trace_file(path: str) -> dict[str, Any]:
             op_raw = rec.get("op") or rec.get("tool") or rec.get("action")
             op_name = str(op_raw).strip().lower() if isinstance(op_raw, str) and op_raw.strip() else "unknown"
             ev_ok = rec.get("ok") if isinstance(rec.get("ok"), bool) else None
-            record_event(op_name, ev_ok, rec_dur)
+            record_event(
+                op_name,
+                ev_ok,
+                rec_dur,
+                skipped_opt=_is_skipped_optional(rec),
+                was_retried=_is_retried_step(rec),
+            )
             args_obj = rec.get("args")
             if isinstance(args_obj, dict):
                 _audit_redaction(
@@ -304,6 +347,8 @@ def analyze_trace_file(path: str) -> dict[str, Any]:
             "ok": int(b["ok"]),
             "errors": errs,
             "error_rate": round(errs / cnt, 4) if cnt > 0 else 0.0,
+            "skipped_optional": int(b["skipped_optional"]),
+            "retried": int(b["retried"]),
             "p50_ms": compute_percentile(d_sorted, 50.0),
             "p95_ms": compute_percentile(d_sorted, 95.0),
             "max_ms": round(d_sorted[-1], 3) if d_sorted else None,
@@ -325,6 +370,8 @@ def analyze_trace_file(path: str) -> dict[str, Any]:
         "ok_count": ok_count,
         "error_count": error_count,
         "error_rate": round(error_count / total_events, 4) if total_events > 0 else 0.0,
+        "skipped_optional_steps": skipped_optional_steps,
+        "retried_steps": retried_steps,
         "op_counts": op_counts,
         "per_op": per_op,
         "duration_ms": _summarize_durations(primary_durations),
@@ -353,6 +400,8 @@ def format_trace_stats_text(report: Mapping[str, Any]) -> str:
         f"  records={report['valid_records']} events={report['total_events']} "
         f"(ok={report['ok_count']} errors={report['error_count']} "
         f"error_rate={report['error_rate'] * 100:.1f}%) "
+        f"skipped_optional={report.get('skipped_optional_steps', 0)} "
+        f"retried={report.get('retried_steps', 0)} "
         f"malformed={report['malformed_count']}"
     )
     dur = report["duration_ms"]

@@ -70,13 +70,18 @@ from fast_ocr import (
 from policy import (
     ALLOW_APPS_ENV as ALLOW_APPS_ENV,
     DENY_APPS_ENV as DENY_APPS_ENV,
+    VALID_POLICY_KINDS as VALID_POLICY_KINDS,
     AppPolicy,
     PolicyDecision,
     PolicyViolationError,
     check_app_policy as check_app_policy,
+    detect_policy_target_kind as detect_policy_target_kind,
     enforce_app_policy as enforce_app_policy,
+    evaluate_policy_target as evaluate_policy_target,
     extract_command_basename as extract_command_basename,
+    format_policy_check_text as format_policy_check_text,
     parse_policy_patterns as parse_policy_patterns,
+    run_check_policy as run_check_policy,
 )
 from trace_stats import (
     analyze_trace_file as analyze_trace_file,
@@ -204,9 +209,109 @@ _VALID_COORD_SCOPES = frozenset({"screen", "active", "last_image"})
 _MAX_REPEAT_DEPTH = 2
 _MAX_REPEAT_COUNT = 200
 _MAX_EXPANDED_ACT_STEPS = 1000
+_MAX_STEP_RETRY_ATTEMPTS = 5
+_MAX_STEP_RETRY_DELAY_MS = 2000
+_DEFAULT_STEP_RETRY_DELAY_MS = 100
 _TRACE_SCHEMA_VERSION = 1
 _TRACE_ALWAYS_REDACT_KEYS = frozenset({"value", "type_text", "clipboard", "password", "secret", "token"})
 _TRACE_TEXT_REDACT_OPS = frozenset({"type", "click_and_type"})
+
+_OPTIONAL_SKIP_SUBSTRINGS = (
+    "not found",
+    "did not appear",
+    "timed out",
+    "no ax or ocr element matched",
+    "unknown or stale ref",
+    "no candidate matched",
+    "anchor text",
+    "window not found",
+    "no longer exists",
+    "out of range",
+)
+
+
+class TargetNotFoundError(ValueError):
+    """Raised at runtime when an AX/OCR text target, spatial anchor, occurrence, or ref is not found."""
+
+
+def validate_optional_flag(raw: Any) -> bool:
+    """Validate optional step flag (must be bool when provided)."""
+    if raw is None:
+        return False
+    if isinstance(raw, bool):
+        return raw
+    raise ValueError(f"'optional' must be a boolean, got {type(raw).__name__}")
+
+
+def normalize_retry_spec(raw: Any) -> dict[str, Any] | None:
+    """Validate and normalize bounded step retry config: int 1..5 or {attempts: 1..5, delay_ms?: 0..2000}."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(
+            f"'retry' must be an integer (1..{_MAX_STEP_RETRY_ATTEMPTS}) or object {{attempts, delay_ms?}}"
+        )
+    if isinstance(raw, int):
+        if raw <= 0 or raw > _MAX_STEP_RETRY_ATTEMPTS:
+            raise ValueError(
+                f"retry attempts must be between 1 and {_MAX_STEP_RETRY_ATTEMPTS}, got {raw}"
+            )
+        return {"attempts": raw, "delay_ms": _DEFAULT_STEP_RETRY_DELAY_MS}
+    if isinstance(raw, dict):
+        unknown = sorted(str(k) for k in raw.keys() if k not in ("attempts", "delay_ms"))
+        if unknown:
+            raise ValueError(f"Unsupported retry field(s): {', '.join(unknown)}")
+        raw_attempts = raw.get("attempts")
+        if raw_attempts is None or isinstance(raw_attempts, bool) or not isinstance(raw_attempts, int):
+            raise ValueError(
+                f"retry.attempts must be an integer between 1 and {_MAX_STEP_RETRY_ATTEMPTS}"
+            )
+        if raw_attempts <= 0 or raw_attempts > _MAX_STEP_RETRY_ATTEMPTS:
+            raise ValueError(
+                f"retry.attempts must be between 1 and {_MAX_STEP_RETRY_ATTEMPTS}, got {raw_attempts}"
+            )
+        raw_delay = raw.get("delay_ms")
+        if raw_delay is None:
+            delay_val: int | float = _DEFAULT_STEP_RETRY_DELAY_MS
+        else:
+            if isinstance(raw_delay, bool) or not isinstance(raw_delay, (int, float)):
+                raise ValueError(
+                    f"retry.delay_ms must be a number between 0 and {_MAX_STEP_RETRY_DELAY_MS}"
+                )
+            f_delay = float(raw_delay)
+            if not math.isfinite(f_delay) or f_delay < 0.0 or f_delay > float(_MAX_STEP_RETRY_DELAY_MS):
+                raise ValueError(
+                    f"retry.delay_ms must be between 0 and {_MAX_STEP_RETRY_DELAY_MS}, got {raw_delay}"
+                )
+            delay_val = int(f_delay) if f_delay.is_integer() else round(f_delay, 2)
+        return {"attempts": raw_attempts, "delay_ms": delay_val}
+    raise ValueError(
+        f"'retry' must be an integer (1..{_MAX_STEP_RETRY_ATTEMPTS}) or object {{attempts, delay_ms?}}, "
+        f"got {type(raw).__name__}"
+    )
+
+
+def _is_optional_skippable_error(exc: BaseException) -> bool:
+    """Return True if exc is a runtime target-not-found/timeout/assertion error eligible for optional: true."""
+    if isinstance(exc, (PolicyViolationError, StepValidationError)):
+        return False
+    if isinstance(exc, (TargetNotFoundError, TimeoutError, LookupError, AssertionError)):
+        return True
+    if isinstance(exc, (ValueError, RuntimeError)):
+        msg = str(exc).lower()
+        return any(tok in msg for tok in _OPTIONAL_SKIP_SUBSTRINGS)
+    return False
+
+
+def _is_retryable_step_error(exc: BaseException) -> bool:
+    """Return True if exc is a transient/runtime failure eligible for retry (NEVER policy or validation errors)."""
+    if isinstance(exc, (PolicyViolationError, StepValidationError, TypeError)):
+        return False
+    if isinstance(exc, TargetNotFoundError):
+        return True
+    if isinstance(exc, ValueError):
+        return _is_optional_skippable_error(exc)
+    return isinstance(exc, (TimeoutError, AssertionError, LookupError, RuntimeError, OSError))
 
 
 def _sanitize_trace_step(step: Any, *, _depth: int = 0) -> Any:
@@ -246,6 +351,8 @@ def validate_trace_file(path: str) -> dict[str, Any]:
     total_steps = 0
     ok_steps = 0
     failed_steps = 0
+    skipped_optional_steps = 0
+    retried_steps = 0
     total_elapsed_ms = 0.0
 
     try:
@@ -258,6 +365,8 @@ def validate_trace_file(path: str) -> dict[str, Any]:
                 "total_steps": 0,
                 "ok_steps": 0,
                 "failed_steps": 0,
+                "skipped_optional_steps": 0,
+                "retried_steps": 0,
                 "error_rate": 0.0,
                 "ops": {},
                 "modes": {},
@@ -275,6 +384,8 @@ def validate_trace_file(path: str) -> dict[str, Any]:
             "total_steps": 0,
             "ok_steps": 0,
             "failed_steps": 0,
+            "skipped_optional_steps": 0,
+            "retried_steps": 0,
             "error_rate": 0.0,
             "ops": {},
             "modes": {},
@@ -341,6 +452,8 @@ def validate_trace_file(path: str) -> dict[str, Any]:
         is_bg = mode == "background"
         line_steps_ok = 0
         line_steps_fail = 0
+        line_skipped_optional = 0
+        line_retried = 0
         line_ops: list[str] = []
         for s_idx, st_entry in enumerate(steps):
             if not isinstance(st_entry, dict):
@@ -368,6 +481,17 @@ def validate_trace_file(path: str) -> dict[str, Any]:
             ):
                 errors.append(f"line {lineno} step[{s_idx}]: 'elapsed_ms' must be a finite number >= 0")
                 line_ok = False
+            if "skipped_optional" in st_entry and not isinstance(st_entry.get("skipped_optional"), bool):
+                errors.append(f"line {lineno} step[{s_idx}]: 'skipped_optional' must be a boolean")
+                line_ok = False
+            if "retried" in st_entry and not isinstance(st_entry.get("retried"), bool):
+                errors.append(f"line {lineno} step[{s_idx}]: 'retried' must be a boolean")
+                line_ok = False
+            if "attempts_used" in st_entry:
+                s_att = st_entry.get("attempts_used")
+                if isinstance(s_att, bool) or not isinstance(s_att, int) or s_att < 1:
+                    errors.append(f"line {lineno} step[{s_idx}]: 'attempts_used' must be an integer >= 1")
+                    line_ok = False
             s_args = st_entry.get("args")
             if s_args is not None:
                 if not isinstance(s_args, dict):
@@ -385,6 +509,13 @@ def validate_trace_file(path: str) -> dict[str, Any]:
                 line_steps_ok += 1
             elif s_ok is False:
                 line_steps_fail += 1
+            if st_entry.get("skipped_optional") is True:
+                line_skipped_optional += 1
+            s_att_val = st_entry.get("attempts_used")
+            if st_entry.get("retried") is True or (
+                isinstance(s_att_val, int) and not isinstance(s_att_val, bool) and s_att_val > 1
+            ):
+                line_retried += 1
 
         if line_ok:
             records += 1
@@ -393,6 +524,8 @@ def validate_trace_file(path: str) -> dict[str, Any]:
             total_steps += len(steps)
             ok_steps += line_steps_ok
             failed_steps += line_steps_fail
+            skipped_optional_steps += line_skipped_optional
+            retried_steps += line_retried
             for op_name in line_ops:
                 op_counts[op_name] = op_counts.get(op_name, 0) + 1
 
@@ -406,6 +539,8 @@ def validate_trace_file(path: str) -> dict[str, Any]:
         "total_steps": total_steps,
         "ok_steps": ok_steps,
         "failed_steps": failed_steps,
+        "skipped_optional_steps": skipped_optional_steps,
+        "retried_steps": retried_steps,
         "error_rate": round(failed_steps / total_steps, 4) if total_steps > 0 else 0.0,
         "ops": dict(sorted(op_counts.items())),
         "modes": dict(sorted(mode_counts.items())),
@@ -546,6 +681,12 @@ def validate_act_steps(
             raw_op = raw_step.get("op") if raw_step.get("op") is not None else raw_step.get("action")
             op = raw_op.lower() if isinstance(raw_op, str) else ""
 
+            try:
+                opt_flag = validate_optional_flag(raw_step.get("optional"))
+                retry_spec = normalize_retry_spec(raw_step.get("retry"))
+            except ValueError as exc:
+                raise StepValidationError(t_idx, op or str(raw_op or ""), str(exc), path=loc) from exc
+
             if skip_continue_on_error and depth == 0 and _opt_bool(raw_step.get("continue_on_error"), False):
                 total_expanded += 1
                 if total_expanded > max_expanded_steps:
@@ -555,7 +696,12 @@ def validate_act_steps(
                         f"Expanded step count ({total_expanded}) exceeds maximum ({max_expanded_steps})",
                         path=loc,
                     )
-                plan.append({"step": idx, "op": op or str(raw_op or ""), "continue_on_error": True})
+                coe_entry: dict[str, Any] = {"step": idx, "op": op or str(raw_op or ""), "continue_on_error": True}
+                if opt_flag:
+                    coe_entry["optional"] = True
+                if retry_spec is not None:
+                    coe_entry["retry"] = retry_spec
+                plan.append(coe_entry)
                 continue
 
             if not isinstance(raw_op, str) or not op:
@@ -567,6 +713,10 @@ def validate_act_steps(
                 raise StepValidationError(t_idx, op, f"Unknown desktop_act op: {op!r}", path=loc)
 
             entry: dict[str, Any] = {"step": idx, "op": op}
+            if opt_flag:
+                entry["optional"] = True
+            if retry_spec is not None:
+                entry["retry"] = retry_spec
             step_expanded = 1
             try:
                 if op == "click":
@@ -2007,7 +2157,7 @@ class DesktopEngine:
             rid = _opt_int(step[ref_k], 0)
             el = self.a11y.get_ref(rid)
             if el is None:
-                raise ValueError(f"Unknown or stale ref [{rid}]. Call desktop_observe first.")
+                raise TargetNotFoundError(f"Unknown or stale ref [{rid}]. Call desktop_observe first.")
             cx, cy = el["center"]
             ox = _opt_int(step.get("offset_x"), 0) if prefix == "" else 0
             oy = _opt_int(step.get("offset_y"), 0) if prefix == "" else 0
@@ -2051,8 +2201,8 @@ class DesktopEngine:
                 )
                 if hit is None:
                     if miss and (occ is not None or near_spec is not None) and miss.get("reason"):
-                        raise ValueError(miss["reason"])
-                    raise ValueError(f"No AX or OCR element matched text {q!r}. Use desktop_observe or coordinates.")
+                        raise TargetNotFoundError(miss["reason"])
+                    raise TargetNotFoundError(f"No AX or OCR element matched text {q!r}. Use desktop_observe or coordinates.")
                 if prefix == "" and (occ is not None or near_spec is not None):
                     self._last_match_meta = self._extract_match_meta(hit)
                 px, py = int(hit["center"][0]) + ox, int(hit["center"][1]) + oy
@@ -2074,8 +2224,8 @@ class DesktopEngine:
                     )
                     if hit is None:
                         if miss and (occ is not None or near_spec is not None) and miss.get("reason"):
-                            raise ValueError(miss["reason"])
-                        raise ValueError(f"No AX or OCR element matched text_target {q!r}.")
+                            raise TargetNotFoundError(miss["reason"])
+                        raise TargetNotFoundError(f"No AX or OCR element matched text_target {q!r}.")
                     if occ is not None or near_spec is not None:
                         self._last_match_meta = self._extract_match_meta(hit)
                     px, py = int(hit["center"][0]) + ox, int(hit["center"][1]) + oy
@@ -3372,50 +3522,56 @@ class DesktopEngine:
                     self._snapshot_pre_step(active_win)
             t_step = time.perf_counter()
             executed_steps += 1
-            try:
-                if bg:
-                    res, imgs = self._exec_bg_step(op, raw_step)
-                else:
-                    res, imgs, active_win = self._exec_step(
-                        op, raw_step, active_win,
-                        smooth=_opt_bool(raw_step.get("smooth"), smooth),
-                        independent_cursor=_opt_bool(raw_step.get("independent_cursor"), independent_cursor),
-                    )
-                step_ms = round((time.perf_counter() - t_step) * 1000.0, 2)
-                step_results.append({"step": idx, "op": op, "ok": True, **res})
-                trace_steps.append({
+            step_ok, res_or_err, imgs, active_win, step_exc, res_meta = self._exec_step_resilient(
+                op,
+                raw_step,
+                active_win,
+                bg=bg,
+                smooth=smooth,
+                independent_cursor=independent_cursor,
+            )
+            step_ms = round((time.perf_counter() - t_step) * 1000.0, 2)
+            if step_ok:
+                step_results.append({"step": idx, "op": op, "ok": True, **res_or_err})
+                t_entry: dict[str, Any] = {
                     "step": idx,
                     "op": op,
                     "ok": True,
                     "elapsed_ms": step_ms,
                     "args": _sanitize_trace_step(raw_step),
-                })
+                }
+                if res_meta.get("skipped_optional"):
+                    t_entry["skipped_optional"] = True
+                    t_entry["skipped_error"] = res_meta.get("skipped_error", "")
+                if res_meta.get("retry_configured"):
+                    t_entry["attempts_used"] = res_meta["attempts_used"]
+                    if res_meta.get("retried"):
+                        t_entry["retried"] = True
+                trace_steps.append(t_entry)
                 extra_images.extend(imgs)
-                last_ok_op = op
-                last_ok_submitted = bool(raw_step.get("submit"))
-                if op == "click" and isinstance(res.get("pos"), list) and len(res["pos"]) == 2:
-                    self._prev_click = (int(res["pos"][0]), int(res["pos"][1]), str(res.get("button", "left")))
-                elif op != "wait_and_click":
-                    self._prev_click = None
-            except Exception as exc:
-                step_ms = round((time.perf_counter() - t_step) * 1000.0, 2)
-                err_item: dict[str, Any] = {"step": idx, "op": op, "ok": False, "error": str(exc)}
-                if isinstance(exc, PolicyViolationError):
-                    err_item["policy_denied"] = True
-                    err_item["policy_mode"] = exc.mode
-                    err_item["policy_rule"] = exc.rule
-                elif isinstance(exc, AssertionError):
-                    err_item["assertion_failed"] = True
-                step_results.append(err_item)
-                trace_steps.append({
+                if not res_meta.get("skipped_optional"):
+                    last_ok_op = op
+                    last_ok_submitted = bool(raw_step.get("submit"))
+                    if op == "click" and isinstance(res_or_err.get("pos"), list) and len(res_or_err["pos"]) == 2:
+                        self._prev_click = (int(res_or_err["pos"][0]), int(res_or_err["pos"][1]), str(res_or_err.get("button", "left")))
+                    elif op != "wait_and_click":
+                        self._prev_click = None
+            else:
+                step_results.append({"step": idx, "op": op, "ok": False, **res_or_err})
+                t_err_entry: dict[str, Any] = {
                     "step": idx,
                     "op": op,
                     "ok": False,
                     "elapsed_ms": step_ms,
                     "args": _sanitize_trace_step(raw_step),
-                    "error": str(exc),
-                })
-                if not raw_step.get("continue_on_error"):
+                    "error": res_or_err.get("error", ""),
+                }
+                if res_meta.get("retry_configured"):
+                    t_err_entry["attempts_used"] = res_meta["attempts_used"]
+                    if res_meta.get("retried"):
+                        t_err_entry["retried"] = True
+                trace_steps.append(t_err_entry)
+                if isinstance(step_exc, PolicyViolationError) or not raw_step.get("continue_on_error"):
                     break
 
         with self._telemetry_lock:
@@ -3649,6 +3805,90 @@ class DesktopEngine:
             out_blocks.append({"type": "text", "text": "\n".join(lines)})
             out_blocks.extend(extra_images)
         return out_blocks
+
+    def _exec_step_resilient(
+        self,
+        op: str,
+        step: dict[str, Any],
+        active_win: dict[str, Any] | None,
+        *,
+        bg: bool,
+        smooth: bool,
+        independent_cursor: bool,
+        _depth: int = 0,
+    ) -> tuple[bool, dict[str, Any], list[dict[str, Any]], dict[str, Any] | None, BaseException | None, dict[str, Any]]:
+        """Execute one step with bounded retry and optional skip semantics (never bypassing policy/validation)."""
+        is_optional = validate_optional_flag(step.get("optional"))
+        retry_spec = normalize_retry_spec(step.get("retry"))
+        max_attempts = retry_spec["attempts"] if retry_spec is not None else 1
+        delay_s = (float(retry_spec["delay_ms"]) / 1000.0) if retry_spec is not None else 0.0
+
+        attempts_used = 0
+        last_exc: BaseException | None = None
+        while attempts_used < max_attempts:
+            attempts_used += 1
+            try:
+                if bg:
+                    res, imgs = self._exec_bg_step(op, step, _depth=_depth)
+                    out_aw = active_win
+                else:
+                    res, imgs, out_aw = self._exec_step(
+                        op,
+                        step,
+                        active_win,
+                        smooth=_opt_bool(step.get("smooth"), smooth),
+                        independent_cursor=_opt_bool(step.get("independent_cursor"), independent_cursor),
+                        _depth=_depth,
+                    )
+                res_out = dict(res)
+                if retry_spec is not None:
+                    res_out["attempts_used"] = attempts_used
+                meta = {
+                    "attempts_used": attempts_used,
+                    "retry_configured": retry_spec is not None,
+                    "retried": attempts_used > 1,
+                    "skipped_optional": False,
+                }
+                return True, res_out, imgs, out_aw, None, meta
+            except Exception as exc:
+                last_exc = exc
+                # Policy blocks and validation errors NEVER retry and NEVER get swallowed by optional: true.
+                if isinstance(exc, (PolicyViolationError, StepValidationError)):
+                    break
+                if attempts_used < max_attempts and _is_retryable_step_error(exc):
+                    if delay_s > 0.0:
+                        time.sleep(delay_s)
+                    continue
+                break
+
+        assert last_exc is not None
+        meta = {
+            "attempts_used": attempts_used,
+            "retry_configured": retry_spec is not None,
+            "retried": attempts_used > 1,
+            "skipped_optional": False,
+        }
+        if is_optional and _is_optional_skippable_error(last_exc):
+            skip_res: dict[str, Any] = {
+                "skipped_optional": True,
+                "skipped_error": str(last_exc),
+            }
+            if retry_spec is not None:
+                skip_res["attempts_used"] = attempts_used
+            meta["skipped_optional"] = True
+            meta["skipped_error"] = str(last_exc)
+            return True, skip_res, [], active_win, None, meta
+
+        err_res: dict[str, Any] = {"error": str(last_exc)}
+        if retry_spec is not None:
+            err_res["attempts_used"] = attempts_used
+        if isinstance(last_exc, PolicyViolationError):
+            err_res["policy_denied"] = True
+            err_res["policy_mode"] = last_exc.mode
+            err_res["policy_rule"] = last_exc.rule
+        elif isinstance(last_exc, AssertionError):
+            err_res["assertion_failed"] = True
+        return False, err_res, [], active_win, last_exc, meta
 
     def _exec_bg_step(self, op: str, step: dict[str, Any], *, _depth: int = 0) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         extra_images: list[dict[str, Any]] = []
@@ -3918,7 +4158,18 @@ class DesktopEngine:
             for r_i in range(count):
                 for sub in inner:
                     sub_op = str(sub.get("op") or sub.get("action") or "").lower()
-                    _, sub_imgs = self._exec_bg_step(sub_op, sub, _depth=_depth + 1)
+                    sub_ok, _, sub_imgs, _, sub_exc, _ = self._exec_step_resilient(
+                        sub_op,
+                        sub,
+                        None,
+                        bg=True,
+                        smooth=False,
+                        independent_cursor=False,
+                        _depth=_depth + 1,
+                    )
+                    if not sub_ok:
+                        assert sub_exc is not None
+                        raise sub_exc
                     extra_images.extend(sub_imgs)
                 if delay_s > 0 and r_i < count - 1:
                     time.sleep(delay_s)
@@ -4346,16 +4597,23 @@ class DesktopEngine:
                             nxt_op == "wait" and inner[s_idx + 1].get("text")
                         ):
                             self._snapshot_pre_step(active_win)
-                    sub_res, sub_imgs, active_win = self._exec_step(
-                        sub_op, sub, active_win,
-                        smooth=_opt_bool(sub.get("smooth"), smooth),
-                        independent_cursor=_opt_bool(sub.get("independent_cursor"), independent_cursor),
+                    sub_ok, sub_res, sub_imgs, active_win, sub_exc, sub_meta = self._exec_step_resilient(
+                        sub_op,
+                        sub,
+                        active_win,
+                        bg=False,
+                        smooth=smooth,
+                        independent_cursor=independent_cursor,
                         _depth=_depth + 1,
                     )
-                    if sub_op == "click" and isinstance(sub_res.get("pos"), list) and len(sub_res["pos"]) == 2:
-                        self._prev_click = (int(sub_res["pos"][0]), int(sub_res["pos"][1]), str(sub_res.get("button", "left")))
-                    elif sub_op != "wait_and_click":
-                        self._prev_click = None
+                    if not sub_ok:
+                        assert sub_exc is not None
+                        raise sub_exc
+                    if not sub_meta.get("skipped_optional"):
+                        if sub_op == "click" and isinstance(sub_res.get("pos"), list) and len(sub_res["pos"]) == 2:
+                            self._prev_click = (int(sub_res["pos"][0]), int(sub_res["pos"][1]), str(sub_res.get("button", "left")))
+                        elif sub_op != "wait_and_click":
+                            self._prev_click = None
                     extra_images.extend(sub_imgs)
                 if delay_s > 0 and r_i < count - 1:
                     time.sleep(delay_s)
@@ -4752,7 +5010,9 @@ TOOLS: list[dict[str, Any]] = [
                         "Ordered steps. Ops: click, click_and_type, wait_and_click, wait_any, assert_text, open_url, "
                         "keys, repeat, move/hover, drag, scroll, type, key/hotkey, ax_action, focus, window, launch, "
                         "wait, screenshot. Text targets support optional 'occurrence' (non-zero 1-based or negative index) "
-                        "and 'near' (anchor string or {text, direction?: 'any'|'right'|'left'|'below'|'above', max_dist?})."
+                        "and 'near' (anchor string or {text, direction?: 'any'|'right'|'left'|'below'|'above', max_dist?}). "
+                        "Any step also supports 'optional': true (skip target-not-found/timeout without bypassing policy) "
+                        "and 'retry': 1..5 or {attempts: 1..5, delay_ms?: 0..2000}."
                     ),
                     "items": {"type": "object"},
                 },
@@ -5376,7 +5636,9 @@ def main() -> None:
     parser.add_argument("--selftest", action="store_true", help="Run non-destructive protocol and backend checks")
     parser.add_argument("--doctor", action="store_true", help="Run non-destructive host environment and dependency diagnostics")
     parser.add_argument("--schema", action="store_true", help="Export MCP server and tool JSON Schema matching tools/list")
-    parser.add_argument("--json", action="store_true", help="Emit structured JSON output for --selftest, --bench, --doctor, --replay-dry-run, or --trace-stats")
+    parser.add_argument("--check-policy", metavar="TARGET", default=None, help="Evaluate active COMPUTER_USE_ALLOW_APPS/DENY_APPS policy against an app, command, or URL without launching anything (exit 0=allowed, 2=denied)")
+    parser.add_argument("--kind", choices=VALID_POLICY_KINDS, default=None, help="Target kind for --check-policy (app, command, or url; auto-detected if omitted)")
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON output for --selftest, --bench, --doctor, --check-policy, --replay-dry-run, or --trace-stats")
     parser.add_argument("--bench", action="store_true", help="Run non-destructive latency benchmarks")
     parser.add_argument("--replay-dry-run", metavar="TRACE_JSONL", default=None, help="Validate a recorded JSONL action trace file without executing actions")
     parser.add_argument("--trace-stats", metavar="TRACE_JSONL", default=None, help="Analyze a JSONL trace file for per-op counts, error rate, p50/p95/max duration_ms, malformed lines, and redaction integrity")
@@ -5384,18 +5646,33 @@ def main() -> None:
     parser.add_argument("--runs", type=int, default=5, help="Iterations per benchmark")
     args = parser.parse_args()
 
+    if args.kind is not None and args.check_policy is None:
+        parser.error("--kind requires --check-policy")
+
     json_modes = sum(
         bool(x)
-        for x in (args.selftest, args.bench, args.doctor, args.replay_dry_run is not None, args.trace_stats is not None)
+        for x in (
+            args.selftest,
+            args.bench,
+            args.doctor,
+            args.check_policy is not None,
+            args.replay_dry_run is not None,
+            args.trace_stats is not None,
+        )
     )
     if args.json and json_modes == 0 and not args.schema:
-        parser.error("--json requires --selftest, --bench, --doctor, --replay-dry-run, or --trace-stats")
+        parser.error("--json requires --selftest, --bench, --doctor, --check-policy, --replay-dry-run, or --trace-stats")
     if args.json and (json_modes + (1 if args.schema else 0)) > 1:
-        parser.error("--json cannot combine --selftest, --bench, --doctor, --replay-dry-run, and --trace-stats")
+        parser.error("--json cannot combine --selftest, --bench, --doctor, --check-policy, --replay-dry-run, and --trace-stats")
 
-    if (args.schema or args.doctor or args.replay_dry_run is not None or args.trace_stats is not None) and not (
-        args.selftest or args.bench or args.demo_cursor
-    ):
+    has_fast_cli = (
+        args.schema
+        or args.doctor
+        or args.check_policy is not None
+        or args.replay_dry_run is not None
+        or args.trace_stats is not None
+    )
+    if has_fast_cli and not (args.selftest or args.bench or args.demo_cursor):
         try:
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
             sys.stderr.reconfigure(encoding="utf-8", errors="replace")
@@ -5406,13 +5683,15 @@ def main() -> None:
             rc |= run_schema()
         if args.doctor:
             rc |= run_doctor(as_json=args.json)
+        if args.check_policy is not None:
+            rc |= run_check_policy(args.check_policy, kind=args.kind, as_json=args.json)
         if args.replay_dry_run is not None:
             rc |= run_replay_dry_run(args.replay_dry_run, as_json=args.json)
         if args.trace_stats is not None:
             rc |= run_trace_stats(args.trace_stats, as_json=args.json)
         sys.exit(rc)
 
-    if args.selftest or args.bench or args.demo_cursor or args.schema or args.doctor or args.replay_dry_run is not None or args.trace_stats is not None:
+    if args.selftest or args.bench or args.demo_cursor or has_fast_cli:
         # Prevent Windows cp1252 UnicodeEncodeError when printing non-ASCII window titles
         try:
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -5424,6 +5703,8 @@ def main() -> None:
             rc |= run_schema()
         if args.doctor:
             rc |= run_doctor(as_json=args.json)
+        if args.check_policy is not None:
+            rc |= run_check_policy(args.check_policy, kind=args.kind, as_json=args.json)
         if args.replay_dry_run is not None:
             rc |= run_replay_dry_run(args.replay_dry_run, as_json=args.json)
         if args.trace_stats is not None:

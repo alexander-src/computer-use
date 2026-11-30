@@ -11,18 +11,24 @@ variables are unset or empty, the policy is permissive with zero behavior change
 from __future__ import annotations
 
 import fnmatch
+import json
 import os
 import re
 import shlex
+import sys
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
+from urllib.parse import unquote, urlparse
 
 ALLOW_APPS_ENV = "COMPUTER_USE_ALLOW_APPS"
 DENY_APPS_ENV = "COMPUTER_USE_DENY_APPS"
+VALID_POLICY_KINDS = ("app", "command", "url")
 
 _GLOB_CHARS = ("*", "?", "[")
 _EXECUTABLE_SUFFIXES = (".exe", ".app", ".bat", ".cmd", ".com", ".sh")
 _SHELL_EXECUTABLES = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish", "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe"})
+_LAUNCHER_EXECUTABLES = _SHELL_EXECUTABLES | frozenset({"env", "sudo", "nohup", "setsid", "time", "nice", "ionice", "stdbuf", "flatpak", "open", "start"})
+_URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]+://")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 _SHELL_SPLIT_RE = re.compile(r"(?:&&|\|\||[;|\n])")
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:\\")
@@ -402,7 +408,7 @@ class AppPolicy:
                     # can never satisfy an ALLOW="firefox" rule while `bash -c "1password"` is still blocked.
                     deny_vals.extend(_extract_shell_inner_candidates(primary_base, rest_args))
 
-        for raw_field in (app, title):
+        for field_idx, raw_field in enumerate((app, title)):
             if isinstance(raw_field, str) and raw_field.strip():
                 s = raw_field.strip().lower()
                 allow_vals.append(s)
@@ -411,6 +417,20 @@ class AppPolicy:
                 if stem != s:
                     allow_vals.append(stem)
                     deny_vals.append(stem)
+                if field_idx == 0 and ("/" in raw_field or "\\" in raw_field or ".app" in s):
+                    base = _path_basename_lower(raw_field)
+                    if base:
+                        allow_vals.append(base)
+                        deny_vals.append(base)
+                        if not primary_base:
+                            primary_base = base
+                        bstem = _strip_exe_suffix(base)
+                        if bstem != base:
+                            allow_vals.append(bstem)
+                            deny_vals.append(bstem)
+                    for bname in _extract_app_bundle_names(raw_field):
+                        allow_vals.append(bname)
+                        deny_vals.append(bname)
 
         # wait_app is checked against DENY rules, but never lets an unallowed launch command bypass ALLOW.
         if isinstance(wait_app, str) and wait_app.strip():
@@ -561,3 +581,222 @@ def enforce_app_policy(
     """Enforce the given AppPolicy or current environment policy, raising PolicyViolationError on denial."""
     pol = policy if policy is not None else AppPolicy.from_env(env=env)
     return pol.enforce(app=app, title=title, command=command, wait_app=wait_app, window=window, action=action)
+
+
+def detect_policy_target_kind(target: str) -> str:
+    """Infer whether a CLI --check-policy target is a 'url', 'command', or 'app'."""
+    text = (target or "").strip()
+    if not text:
+        return "app"
+    low = text.lower()
+    if _URL_SCHEME_RE.match(text) or low.startswith("mailto:"):
+        return "url"
+    if (
+        "/" in text
+        or "\\" in text
+        or '"' in text
+        or "'" in text
+        or any(ch in text for ch in (";", "|", "&"))
+        or " -" in text
+        or _ENV_ASSIGN_RE.match(text)
+        or any(low.endswith(ext) for ext in _EXECUTABLE_SUFFIXES)
+    ):
+        return "command"
+    tokens = _split_command_tokens(text)
+    if tokens:
+        first_base = _path_basename_lower(tokens[0])
+        if first_base in _LAUNCHER_EXECUTABLES or _strip_exe_suffix(first_base) in _LAUNCHER_EXECUTABLES:
+            return "command"
+    return "app"
+
+
+def _evaluate_url_policy(pol: AppPolicy, target: str) -> tuple[PolicyDecision, str, str]:
+    """Evaluate a URL target against AppPolicy with host-only ALLOW matching and full-URL DENY matching."""
+    raw = (target or "").strip()
+    if not raw:
+        if not pol.active:
+            return PolicyDecision(allowed=True, mode="permissive", rule=None, reason="permissive", candidates=()), "", ""
+        if pol.allow:
+            return PolicyDecision(
+                allowed=False,
+                mode="allow",
+                rule=None,
+                reason="App policy denied check-policy:url: target '<unspecified>' did not match any allow rule",
+                candidates=(),
+            ), "", ""
+        return PolicyDecision(allowed=True, mode="deny", rule=None, reason="allowed", candidates=()), "", ""
+
+    parse_input = raw if (_URL_SCHEME_RE.match(raw) or raw.lower().startswith("mailto:")) else f"https://{raw}"
+    parsed = urlparse(parse_input)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip().lower()
+    netloc_clean = ""
+    if parsed.netloc:
+        # Strip user:pass@ userinfo so `https://allowed.com@evil.com` can never match ALLOW rules.
+        netloc_clean = parsed.netloc.rsplit("@", 1)[-1].strip().lower()
+
+    allow_vals: list[str] = []
+    deny_vals: list[str] = []
+    basename = host
+
+    if scheme == "file":
+        fpath = unquote(parsed.path or "")
+        # Normalize Windows file:///C:/... leading slash cleanly.
+        if re.match(r"^/[A-Za-z]:[/\\]", fpath):
+            fpath = fpath[1:]
+        fbase = _path_basename_lower(fpath)
+        basename = fbase or host
+        if fbase:
+            allow_vals.append(fbase)
+            deny_vals.append(fbase)
+            stem = _strip_exe_suffix(fbase)
+            if stem != fbase:
+                allow_vals.append(stem)
+                deny_vals.append(stem)
+        for bname in _extract_app_bundle_names(fpath):
+            allow_vals.append(bname)
+            deny_vals.append(bname)
+    else:
+        if host:
+            allow_vals.append(host)
+            deny_vals.append(host)
+        if netloc_clean and netloc_clean != host:
+            allow_vals.append(netloc_clean)
+            deny_vals.append(netloc_clean)
+
+    # Full URL is evaluated against DENY rules only so query/path tricks cannot spoof ALLOW.
+    deny_vals.append(raw.lower())
+
+    allow_cands = _dedupe_lower(allow_vals)
+    deny_cands = _dedupe_lower(deny_vals)
+
+    if not pol.active:
+        return PolicyDecision(allowed=True, mode="permissive", rule=None, reason="permissive", candidates=deny_cands), basename, host
+
+    for pat in pol.deny:
+        for cand in deny_cands:
+            if _pattern_matches(cand, pat):
+                return PolicyDecision(
+                    allowed=False,
+                    mode="deny",
+                    rule=pat,
+                    reason=f"App policy denied check-policy:url: target {cand!r} matched deny rule {pat!r}",
+                    candidates=deny_cands,
+                ), basename, host
+
+    if pol.allow:
+        for pat in pol.allow:
+            for cand in allow_cands:
+                if _pattern_matches(cand, pat):
+                    return PolicyDecision(
+                        allowed=True,
+                        mode="allow",
+                        rule=pat,
+                        reason=f"Allowed by rule {pat!r} (matched {cand!r})",
+                        candidates=allow_cands,
+                    ), basename, host
+        target_desc = basename or (allow_cands[0] if allow_cands else "<unspecified>")
+        return PolicyDecision(
+            allowed=False,
+            mode="allow",
+            rule=None,
+            reason=f"App policy denied check-policy:url: target {target_desc!r} did not match any allow rule",
+            candidates=allow_cands,
+        ), basename, host
+
+    return PolicyDecision(allowed=True, mode="deny", rule=None, reason="allowed", candidates=deny_cands), basename, host
+
+
+def evaluate_policy_target(
+    target: str,
+    *,
+    kind: str | None = None,
+    policy: AppPolicy | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Evaluate a target string against AppPolicy without launching apps or mutating state."""
+    if kind is not None:
+        resolved_kind = str(kind).strip().lower()
+        if resolved_kind not in VALID_POLICY_KINDS:
+            raise ValueError(
+                f"Unsupported policy check kind: {kind!r} (expected one of: {', '.join(VALID_POLICY_KINDS)})"
+            )
+    else:
+        resolved_kind = detect_policy_target_kind(target)
+
+    pol = policy if policy is not None else AppPolicy.from_env(env=env)
+    host = ""
+
+    if resolved_kind == "command":
+        basename = extract_command_basename(target)
+        decision = pol.check(command=target, action="check-policy:command")
+        if not decision.candidates:
+            _, deny_cands, _ = pol._collect_candidates(command=target)
+            cands = list(deny_cands)
+        else:
+            cands = list(decision.candidates)
+    elif resolved_kind == "url":
+        decision, basename, host = _evaluate_url_policy(pol, target)
+        cands = list(decision.candidates)
+    else:
+        basename = _path_basename_lower(target)
+        decision = pol.check(app=target, action="check-policy:app")
+        if not decision.candidates:
+            _, deny_cands, _ = pol._collect_candidates(app=target)
+            cands = list(deny_cands)
+        else:
+            cands = list(decision.candidates)
+
+    out: dict[str, Any] = {
+        "allowed": decision.allowed,
+        "verdict": "ALLOWED" if decision.allowed else "DENIED",
+        "target": target,
+        "kind": resolved_kind,
+        "basename": basename,
+        "mode": decision.mode,
+        "policy_mode": pol.mode,
+        "matched_rule": decision.rule,
+        "rule": decision.rule,
+        "reason": decision.reason,
+        "candidates": cands,
+        "allow_patterns": list(pol.allow),
+        "deny_patterns": list(pol.deny),
+    }
+    if resolved_kind == "url" and host:
+        out["host"] = host
+    return out
+
+
+def format_policy_check_text(report: Mapping[str, Any]) -> str:
+    """Format an evaluate_policy_target report into concise human-readable text."""
+    verdict = str(report.get("verdict") or ("ALLOWED" if report.get("allowed") else "DENIED"))
+    rule = report.get("matched_rule")
+    rule_part = f" rule={rule!r}" if rule else ""
+    lines = [
+        f"Policy check [{verdict}]: kind={report.get('kind')} "
+        f"basename={report.get('basename') or '<none>'} "
+        f"mode={report.get('mode')}{rule_part}",
+        f"  target: {report.get('target')}",
+        f"  reason: {report.get('reason')}",
+    ]
+    cands = report.get("candidates")
+    if cands:
+        lines.append("  candidates: " + ", ".join(str(c) for c in cands))
+    return "\n".join(lines)
+
+
+def run_check_policy(
+    target: str,
+    *,
+    kind: str | None = None,
+    as_json: bool = False,
+    policy: AppPolicy | None = None,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Evaluate policy for a target, print text or JSON verdict, and return 0 if allowed else 2."""
+    report = evaluate_policy_target(target, kind=kind, policy=policy, env=env)
+    if as_json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_policy_check_text(report))
+    return 0 if report["allowed"] else 2
