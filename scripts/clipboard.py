@@ -45,44 +45,97 @@ class Clipboard:
         return self._backend
 
     def get_text(self) -> str:
+        last_err: Exception | None = None
         if self._backend == "klipper-dbus":
             k = self._try_klipper()
             if k is not None:
-                return str(k.getClipboardContents())
-        if shutil.which("wl-paste") and os.environ.get("WAYLAND_DISPLAY"):
-            r = subprocess.run(["wl-paste", "--no-newline"], capture_output=True, text=True, timeout=2)
-            return r.stdout if r.returncode == 0 else ""
-        if shutil.which("xclip") and os.environ.get("DISPLAY"):
-            r = subprocess.run(["xclip", "-selection", "clipboard", "-o"], capture_output=True, text=True, timeout=2)
-            return r.stdout if r.returncode == 0 else ""
-        if shutil.which("xsel") and os.environ.get("DISPLAY"):
-            r = subprocess.run(["xsel", "--clipboard", "--output"], capture_output=True, text=True, timeout=2)
-            return r.stdout if r.returncode == 0 else ""
+                try:
+                    return str(k.getClipboardContents())
+                except Exception as exc:
+                    self._klipper = None
+                    last_err = exc
+        if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
+            try:
+                r = subprocess.run(["wl-paste", "--no-newline"], capture_output=True, text=True, timeout=2)
+                if self._backend == "klipper-dbus":
+                    self._backend = "wl-clipboard"
+                return r.stdout if r.returncode == 0 else ""
+            except (OSError, subprocess.SubprocessError) as exc:
+                last_err = exc
+        if os.environ.get("DISPLAY") and shutil.which("xclip"):
+            try:
+                r = subprocess.run(["xclip", "-selection", "clipboard", "-o"], capture_output=True, text=True, timeout=2)
+                if self._backend == "klipper-dbus":
+                    self._backend = "xclip"
+                return r.stdout if r.returncode == 0 else ""
+            except (OSError, subprocess.SubprocessError) as exc:
+                last_err = exc
+        if os.environ.get("DISPLAY") and shutil.which("xsel"):
+            try:
+                r = subprocess.run(["xsel", "--clipboard", "--output"], capture_output=True, text=True, timeout=2)
+                if self._backend == "klipper-dbus":
+                    self._backend = "xsel"
+                return r.stdout if r.returncode == 0 else ""
+            except (OSError, subprocess.SubprocessError) as exc:
+                last_err = exc
+        if last_err is not None:
+            raise RuntimeError(f"No working clipboard backend available: {last_err}") from last_err
         raise RuntimeError("No clipboard backend available")
 
     def set_text(self, text: str) -> None:
+        last_err: Exception | None = None
         if self._backend == "klipper-dbus":
             k = self._try_klipper()
             if k is not None:
-                k.setClipboardContents(text)
-                return
+                try:
+                    k.setClipboardContents(text)
+                    return
+                except Exception as exc:
+                    self._klipper = None
+                    last_err = exc
         # Use DEVNULL for stdout/stderr: xclip/wl-copy fork a selection owner daemon that inherits open pipes!
-        if shutil.which("wl-copy") and os.environ.get("WAYLAND_DISPLAY"):
-            subprocess.run(
-                ["wl-copy"], input=text, text=True, check=True,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2,
-            )
-            return
-        if shutil.which("xclip") and os.environ.get("DISPLAY"):
-            subprocess.run(
-                ["xclip", "-selection", "clipboard", "-i"], input=text, text=True, check=True,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2,
-            )
-            return
-        if shutil.which("xsel") and os.environ.get("DISPLAY"):
-            subprocess.run(
-                ["xsel", "--clipboard", "--input"], input=text, text=True, check=True,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2,
-            )
-            return
+        if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
+            try:
+                if text == "":
+                    subprocess.run(
+                        ["wl-copy", "--clear"], check=True,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2,
+                    )
+                else:
+                    subprocess.run(
+                        ["wl-copy"], input=text, text=True, check=True,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2,
+                    )
+                if self._backend == "klipper-dbus":
+                    self._backend = "wl-clipboard"
+                return
+            except (OSError, subprocess.SubprocessError) as exc:
+                last_err = exc
+        if os.environ.get("DISPLAY") and shutil.which("xclip"):
+            try:
+                subprocess.run(
+                    ["xclip", "-selection", "clipboard", "-i"], input=text, text=True, check=True,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2,
+                )
+                if self._backend == "klipper-dbus":
+                    self._backend = "xclip"
+                return
+            except (OSError, subprocess.SubprocessError) as exc:
+                last_err = exc
+        if os.environ.get("DISPLAY") and shutil.which("xsel"):
+            try:
+                subprocess.run(
+                    ["xsel", "--clipboard", "--input"], input=text, text=True, check=True,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2,
+                )
+                if self._backend == "klipper-dbus":
+                    self._backend = "xsel"
+                return
+            except (OSError, subprocess.SubprocessError) as exc:
+                last_err = exc
+        if last_err is not None:
+            raise RuntimeError(f"No working clipboard backend available: {last_err}") from last_err
         raise RuntimeError("No clipboard backend available")
+
+    def clear(self) -> None:
+        self.set_text("")
