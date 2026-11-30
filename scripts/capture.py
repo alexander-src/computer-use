@@ -336,6 +336,241 @@ def _diff_bbox_logical(
     return [frame.origin_x + lx0, frame.origin_y + ly0, max(1, lx1 - lx0), max(1, ly1 - ly0)]
 
 
+def extract_changed_regions(
+    diff_mask: np.ndarray,
+    frame: Frame,
+    step: int,
+    *,
+    tile_size: int = 4,
+    min_tile_pixels: int = 1,
+    merge_gap: int = 16,
+    max_regions: int = 8,
+) -> list[dict[str, Any]]:
+    """Cluster changed pixels into merged logical screen-space bounding boxes sorted by area descending.
+
+    Returns a list of ``{"x": int, "y": int, "w": int, "h": int, "changed_pct": float}`` dicts,
+    clamped strictly within the frame's logical bounds (including negative multi-monitor origins).
+    """
+    if (
+        diff_mask.size == 0
+        or diff_mask.ndim != 2
+        or frame.width <= 0
+        or frame.height <= 0
+        or step <= 0
+        or max_regions <= 0
+    ):
+        return []
+
+    h_sub, w_sub = diff_mask.shape
+    total_sub = int(diff_mask.size)
+    ts = max(1, int(tile_size))
+    min_px = max(1, int(min_tile_pixels))
+    gap = max(0, int(merge_gap))
+
+    n_ty = (h_sub + ts - 1) // ts
+    n_tx = (w_sub + ts - 1) // ts
+    pad_h = n_ty * ts - h_sub
+    pad_w = n_tx * ts - w_sub
+    mask_u8 = diff_mask.astype(np.uint8, copy=False)
+    if pad_h or pad_w:
+        padded = np.pad(mask_u8, ((0, pad_h), (0, pad_w)), mode="constant", constant_values=0)
+    else:
+        padded = mask_u8
+    tile_counts = padded.reshape(n_ty, ts, n_tx, ts).sum(axis=(1, 3))
+    active = tile_counts >= min_px
+    if not active.any():
+        return []
+
+    sc = frame.scale if (math.isfinite(frame.scale) and frame.scale > 0) else 1.0
+    log_w = frame.logical_width
+    log_h = frame.logical_height
+
+    visited = np.zeros((n_ty, n_tx), dtype=bool)
+    rects: list[list[int]] = []  # [x0, y0, x1, y1, changed_sub_pixels]
+
+    for ty0 in range(n_ty):
+        row_act = active[ty0]
+        if not row_act.any():
+            continue
+        for tx0 in range(n_tx):
+            if not row_act[tx0] or visited[ty0, tx0]:
+                continue
+            visited[ty0, tx0] = True
+            queue: list[tuple[int, int]] = [(ty0, tx0)]
+            q_idx = 0
+            min_ty = max_ty = ty0
+            min_tx = max_tx = tx0
+            reg_changed = 0
+
+            while q_idx < len(queue):
+                cy, cx = queue[q_idx]
+                q_idx += 1
+                reg_changed += int(tile_counts[cy, cx])
+                if cy < min_ty:
+                    min_ty = cy
+                if cy > max_ty:
+                    max_ty = cy
+                if cx < min_tx:
+                    min_tx = cx
+                if cx > max_tx:
+                    max_tx = cx
+                for ny in range(max(0, cy - 1), min(n_ty, cy + 2)):
+                    for nx in range(max(0, cx - 1), min(n_tx, cx + 2)):
+                        if active[ny, nx] and not visited[ny, nx]:
+                            visited[ny, nx] = True
+                            queue.append((ny, nx))
+
+            # Tighten component bounds to exact changed subsampled pixels on perimeter tiles
+            sy0 = h_sub
+            sy1 = 0
+            sx0 = w_sub
+            sx1 = 0
+            for cy, cx in queue:
+                if cy != min_ty and cy != max_ty and cx != min_tx and cx != max_tx:
+                    continue
+                ty_lo = cy * ts
+                ty_hi = min(h_sub, ty_lo + ts)
+                tx_lo = cx * ts
+                tx_hi = min(w_sub, tx_lo + ts)
+                ys_loc, xs_loc = np.nonzero(diff_mask[ty_lo:ty_hi, tx_lo:tx_hi])
+                if ys_loc.size == 0:
+                    continue
+                if cy == min_ty:
+                    v = ty_lo + int(ys_loc.min())
+                    if v < sy0:
+                        sy0 = v
+                if cy == max_ty:
+                    v = ty_lo + int(ys_loc.max()) + 1
+                    if v > sy1:
+                        sy1 = v
+                if cx == min_tx:
+                    v = tx_lo + int(xs_loc.min())
+                    if v < sx0:
+                        sx0 = v
+                if cx == max_tx:
+                    v = tx_lo + int(xs_loc.max()) + 1
+                    if v > sx1:
+                        sx1 = v
+
+            if sy1 <= sy0 or sx1 <= sx0:
+                continue
+            px0 = sx0 * step
+            py0 = sy0 * step
+            px1 = min(frame.width, sx1 * step)
+            py1 = min(frame.height, sy1 * step)
+            lx0 = max(0, min(log_w - 1, math.floor(px0 / sc)))
+            ly0 = max(0, min(log_h - 1, math.floor(py0 / sc)))
+            lx1 = min(log_w, max(lx0 + 1, math.ceil(px1 / sc)))
+            ly1 = min(log_h, max(ly0 + 1, math.ceil(py1 / sc)))
+            rects.append([frame.origin_x + lx0, frame.origin_y + ly0, frame.origin_x + lx1, frame.origin_y + ly1, reg_changed])
+
+    if not rects:
+        return []
+
+    # Transitive fixed-point merge of overlapping or nearby rectangles within merge_gap logical px
+    merged = True
+    while merged and len(rects) > 1:
+        merged = False
+        next_rects: list[list[int]] = []
+        used = [False] * len(rects)
+        for i in range(len(rects)):
+            if used[i]:
+                continue
+            ax0, ay0, ax1, ay1, ach = rects[i]
+            used[i] = True
+            changed_this = True
+            while changed_this:
+                changed_this = False
+                for j in range(i + 1, len(rects)):
+                    if used[j]:
+                        continue
+                    bx0, by0, bx1, by1, bch = rects[j]
+                    if (
+                        ax0 - gap <= bx1
+                        and bx0 - gap <= ax1
+                        and ay0 - gap <= by1
+                        and by0 - gap <= ay1
+                    ):
+                        if bx0 < ax0:
+                            ax0 = bx0
+                        if by0 < ay0:
+                            ay0 = by0
+                        if bx1 > ax1:
+                            ax1 = bx1
+                        if by1 > ay1:
+                            ay1 = by1
+                        ach += bch
+                        used[j] = True
+                        changed_this = True
+                        merged = True
+            next_rects.append([ax0, ay0, ax1, ay1, ach])
+        rects = next_rects
+
+    regions: list[dict[str, Any]] = []
+    for x0, y0, x1, y1, ch in rects:
+        regions.append({
+            "x": x0,
+            "y": y0,
+            "w": max(1, x1 - x0),
+            "h": max(1, y1 - y0),
+            "changed_pct": round(100.0 * ch / max(1, total_sub), 2),
+        })
+    regions.sort(key=lambda r: (-(r["w"] * r["h"]), -r["changed_pct"], r["y"], r["x"]))
+    return regions[: int(max_regions)]
+
+
+def diff_frame_regions(
+    before: Frame,
+    after: Frame,
+    *,
+    ignore_rects: list[tuple[int, int, int, int]] | None = None,
+    tile_size: int = 4,
+    min_tile_pixels: int = 1,
+    merge_gap: int = 16,
+    max_regions: int = 8,
+) -> list[dict[str, Any]]:
+    """Compare two frames and return merged logical screen-space changed regions sorted by area descending."""
+    if max_regions <= 0:
+        return []
+    sc_before = before.scale if (math.isfinite(before.scale) and before.scale > 0) else 1.0
+    sc_after = after.scale if (math.isfinite(after.scale) and after.scale > 0) else 1.0
+    if (
+        before.width != after.width
+        or before.height != after.height
+        or before.rgba.shape[:2] != after.rgba.shape[:2]
+        or before.origin_x != after.origin_x
+        or before.origin_y != after.origin_y
+        or abs(sc_before - sc_after) > 1e-3
+    ):
+        if after.width <= 0 or after.height <= 0 or after.rgba.size == 0:
+            return []
+        return [{
+            "x": after.origin_x,
+            "y": after.origin_y,
+            "w": after.logical_width,
+            "h": after.logical_height,
+            "changed_pct": 100.0,
+        }]
+    if after.width <= 0 or after.height <= 0 or after.rgba.size == 0:
+        return []
+    step = max(1, min(after.width, after.height) // 180)
+    a = before.rgba[::step, ::step, :3].astype(np.int16)
+    b = after.rgba[::step, ::step, :3].astype(np.int16)
+    diff = np.abs(a - b).max(axis=2) > 8
+    _apply_ignore_rects(diff, after, step, ignore_rects)
+    if not diff.any():
+        return []
+    return extract_changed_regions(
+        diff,
+        after,
+        step,
+        tile_size=tile_size,
+        min_tile_pixels=min_tile_pixels,
+        merge_gap=merge_gap,
+        max_regions=max_regions,
+    )
+
+
 def crop_frame_logical(frame: Frame, bbox: tuple[int, int, int, int], pad: int = 0) -> Frame:
     """Crop a Frame by logical screen-space bbox (x, y, w, h) with optional padding.
 
@@ -735,8 +970,11 @@ class ScreenCapture:
         after: Frame,
         *,
         ignore_rects: list[tuple[int, int, int, int]] | None = None,
+        max_regions: int = 8,
+        merge_gap: int = 16,
+        min_tile_pixels: int = 1,
     ) -> dict[str, Any]:
-        """Compute changed pixel percentage and logical screen-space bounding box in ~1.5 ms."""
+        """Compute changed pixel percentage, bounding box, and clustered changed regions in ~1.5 ms."""
         sc_before = before.scale if (math.isfinite(before.scale) and before.scale > 0) else 1.0
         sc_after = after.scale if (math.isfinite(after.scale) and after.scale > 0) else 1.0
         if (
@@ -763,9 +1001,13 @@ class ScreenCapture:
         if changed == 0:
             return {"changed_pct": 0.0, "changed_bbox": None}
         ys, xs = np.nonzero(diff)
+        regions = extract_changed_regions(
+            diff, after, step, min_tile_pixels=min_tile_pixels, merge_gap=merge_gap, max_regions=max_regions,
+        )
         return {
             "changed_pct": round(100.0 * changed / max(1, total), 2),
             "changed_bbox": _diff_bbox_logical(ys, xs, after, step),
+            "changed_regions": regions,
         }
 
     def diff_from_last(
@@ -773,6 +1015,9 @@ class ScreenCapture:
         frame: Frame,
         *,
         ignore_rects: list[tuple[int, int, int, int]] | None = None,
+        max_regions: int = 8,
+        merge_gap: int = 16,
+        min_tile_pixels: int = 1,
     ) -> dict[str, Any] | None:
         sc = frame.scale if (math.isfinite(frame.scale) and frame.scale > 0) else 1.0
         rect = (frame.origin_x, frame.origin_y, frame.width, frame.height, round(sc, 4))
@@ -788,7 +1033,12 @@ class ScreenCapture:
             if changed > 0:
                 ys, xs = np.nonzero(diff)
                 bbox = _diff_bbox_logical(ys, xs, frame, step)
-            res = {"changed_pct": pct, "changed_bbox": bbox}
+                regions = extract_changed_regions(
+                    diff, frame, step, min_tile_pixels=min_tile_pixels, merge_gap=merge_gap, max_regions=max_regions,
+                )
+                res = {"changed_pct": pct, "changed_bbox": bbox, "changed_regions": regions}
+            else:
+                res = {"changed_pct": pct, "changed_bbox": bbox}
         self._last_thumb = thumb
         self._last_frame_rect = rect
         return res
