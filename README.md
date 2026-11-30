@@ -154,6 +154,12 @@ python3 scripts/computer_use_mcp.py --export-steps /path/to/trace.jsonl --out wo
 # Filter a recorded JSONL trace by op/tool, errors, or latency (JSONL stdout, --json summary, or atomic --out)
 python3 scripts/computer_use_mcp.py --filter-trace /path/to/trace.jsonl --op click,type --errors-only --min-ms 25 --out filtered.jsonl
 
+# Render a step-by-step execution waterfall timeline (text, self-contained HTML, or JSON)
+python3 scripts/computer_use_mcp.py --trace-timeline /path/to/trace.jsonl --format html --output timeline.html
+
+# Merge multiple JSONL trace files in chronological order with source tagging and optional dedupe
+python3 scripts/computer_use_mcp.py --merge-traces run1.jsonl run2.jsonl --dedupe --output merged.jsonl
+
 # Non-destructive MCP protocol and live desktop backend check (human-readable or JSON)
 python3 scripts/computer_use_mcp.py --selftest
 python3 scripts/computer_use_mcp.py --selftest --json

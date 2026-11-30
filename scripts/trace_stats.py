@@ -7,6 +7,7 @@ latency statistics, and verifies that sensitive fields remain redacted.
 
 from __future__ import annotations
 
+import html
 import json
 import math
 import os
@@ -1714,6 +1715,648 @@ def run_filter_trace(
             print(json.dumps(summary, indent=2))
         else:
             print(f"Filtered {report['matched_records']}/{report['total_records']} record(s) from {trace_path} to {out_path}")
+        return 0
+
+    if as_json:
+        print(json.dumps(report, indent=2))
+    else:
+        for r in records:
+            print(json.dumps(r, separators=(",", ":")))
+    return 0
+
+
+VALID_TIMELINE_FORMATS = ("text", "html", "json")
+
+
+def _derive_step_status(entry: Mapping[str, Any]) -> str:
+    """Classify a trace step or record into OK, FAIL, SKIP, or DENY."""
+    raw_status = entry.get("status")
+    if isinstance(raw_status, str) and raw_status.strip().upper() in ("OK", "FAIL", "SKIP", "DENY"):
+        return raw_status.strip().upper()
+    err_str = str(entry.get("error") or "")
+    if entry.get("policy_denied") is True or "app policy denied" in err_str.lower():
+        return "DENY"
+    if entry.get("skipped_optional") is True:
+        return "SKIP"
+    if entry.get("ok") is False or bool(err_str):
+        return "FAIL"
+    return "OK"
+
+
+def _summarize_step_target(op: str, args_obj: Mapping[str, Any] | None) -> str:
+    """Build a concise, privacy-safe target label from sanitized step args."""
+    if not isinstance(args_obj, Mapping):
+        return ""
+    if op == "launch" and args_obj.get("command") is not None:
+        base = extract_command_basename(args_obj["command"])
+        return (base or str(args_obj["command"]))[:48]
+    if op in ("key", "hotkey", "press"):
+        k = args_obj.get("keys") if args_obj.get("keys") is not None else args_obj.get("key")
+        if isinstance(k, list):
+            return "+".join(str(x) for x in k)[:48]
+        if k is not None:
+            return str(k)[:48]
+    if op == "keys" and isinstance(args_obj.get("sequence"), list):
+        seq = args_obj["sequence"]
+        return f"{len(seq)} keys"
+    if op == "wait_any" and isinstance(args_obj.get("texts"), list):
+        return " | ".join(str(x) for x in args_obj["texts"][:3])[:48]
+    if op == "assert_window":
+        parts = [str(args_obj[k]) for k in ("app", "title") if args_obj.get(k)]
+        prefix = "absent:" if args_obj.get("absent") else ""
+        return (prefix + " / ".join(parts))[:48]
+    if op == "assert_clipboard":
+        m = str(args_obj.get("match") or ("regex" if args_obj.get("regex") else ("exact" if args_obj.get("exact") else "substring")))
+        prefix = "absent:" if args_obj.get("absent") else ""
+        return f"{prefix}clipboard({m})"[:48]
+    if op == "open_url" and args_obj.get("url"):
+        return str(args_obj["url"])[:48]
+    if op == "repeat":
+        cnt = args_obj.get("count", 1)
+        sub = args_obj.get("steps")
+        n_sub = len(sub) if isinstance(sub, list) else 0
+        return f"{cnt}x ({n_sub} steps)"[:48]
+    if op == "wait":
+        if args_obj.get("text"):
+            return f"text:{args_obj['text']}"[:48]
+        if args_obj.get("gone"):
+            return f"gone:{args_obj['gone']}"[:48]
+        if args_obj.get("app"):
+            return f"app:{args_obj['app']}"[:48]
+        if args_obj.get("change"):
+            return "change"
+        if args_obj.get("ms") is not None:
+            return f"{args_obj['ms']}ms"[:48]
+    for key in ("text", "target", "text_target", "app", "title"):
+        val = args_obj.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()[:48]
+    if args_obj.get("ref") is not None:
+        return f"ref[{args_obj['ref']}]"
+    if args_obj.get("x") is not None and args_obj.get("y") is not None:
+        return f"({args_obj['x']},{args_obj['y']})"
+    if args_obj.get("nx") is not None and args_obj.get("ny") is not None:
+        return f"n({args_obj['nx']},{args_obj['ny']})"
+    if args_obj.get("direction"):
+        return str(args_obj["direction"])[:48]
+    return ""
+
+
+def _read_bounded_jsonl(
+    path: str,
+    *,
+    max_bytes: int = MAX_EXPORT_TRACE_BYTES,
+) -> tuple[list[tuple[int, dict[str, Any]]], list[str]]:
+    """Read a bounded JSONL file strictly, returning ([(lineno, dict), ...], errors)."""
+    try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return [], [f"Trace path is not a regular file: {path}"]
+        if st.st_size > max_bytes:
+            return [], [f"Trace file exceeds maximum allowed size of {max_bytes} bytes ({st.st_size} bytes)"]
+        with open(path, "rb") as fh:
+            raw_bytes = fh.read(max_bytes + 1)
+        if len(raw_bytes) > max_bytes:
+            return [], [f"Trace file exceeds maximum allowed size of {max_bytes} bytes"]
+        text = raw_bytes.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return [], [f"Failed to read trace file {path}: {exc}"]
+
+    records: list[tuple[int, dict[str, Any]]] = []
+    errors: list[str] = []
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError as exc:
+            errors.append(f"{os.path.basename(path)} line {lineno}: invalid JSON ({exc.msg})")
+            continue
+        if not isinstance(rec, dict):
+            errors.append(f"{os.path.basename(path)} line {lineno}: record must be a JSON object")
+            continue
+        records.append((lineno, rec))
+    return records, errors
+
+
+def build_trace_timeline(
+    trace_path: str,
+    *,
+    max_bytes: int = MAX_EXPORT_TRACE_BYTES,
+) -> dict[str, Any]:
+    """Parse a JSONL trace file and build a deterministic waterfall timeline payload."""
+    records, errors = _read_bounded_jsonl(trace_path, max_bytes=max_bytes)
+    if errors:
+        return {"ok": False, "path": trace_path, "summary": {}, "steps": [], "errors": errors}
+
+    steps: list[dict[str, Any]] = []
+    offset_ms = 0.0
+
+    for rec_idx, (lineno, raw_rec) in enumerate(records):
+        rec, _ = _redact_trace_obj(raw_rec)
+        rec_ts = rec.get("ts")
+        rec_mode = rec.get("mode") if isinstance(rec.get("mode"), str) else None
+        nested = rec.get("steps")
+        if isinstance(nested, list):
+            for s_idx, step_entry in enumerate(nested):
+                if not isinstance(step_entry, dict):
+                    return {
+                        "ok": False,
+                        "path": trace_path,
+                        "summary": {},
+                        "steps": [],
+                        "errors": [f"{os.path.basename(trace_path)} line {lineno} step[{s_idx}]: entry must be an object"],
+                    }
+                op_raw = step_entry.get("op")
+                s_args = step_entry.get("args") if isinstance(step_entry.get("args"), dict) else None
+                if (not isinstance(op_raw, str) or not op_raw.strip()) and s_args is not None:
+                    op_raw = s_args.get("op") or s_args.get("action")
+                op_name = str(op_raw).strip().lower() if isinstance(op_raw, str) and op_raw.strip() else "unknown"
+                status = _derive_step_status(step_entry)
+                dur = _extract_duration_ms(step_entry)
+                elapsed = round(dur if dur is not None else 0.0, 3)
+                att = step_entry.get("attempts_used")
+                attempts_used = att if (isinstance(att, int) and not isinstance(att, bool) and att >= 1) else 1
+                err_val = step_entry.get("error") or step_entry.get("skipped_error")
+                steps.append({
+                    "index": len(steps),
+                    "record_index": rec_idx,
+                    "ts": rec_ts,
+                    "mode": rec_mode,
+                    "op": op_name,
+                    "target": _summarize_step_target(op_name, s_args if s_args is not None else step_entry),
+                    "status": status,
+                    "elapsed_ms": elapsed,
+                    "offset_ms": round(offset_ms, 3),
+                    "pct_of_total": 0.0,
+                    "is_slowest": False,
+                    "attempts_used": attempts_used,
+                    "error": str(err_val) if err_val else None,
+                })
+                offset_ms += elapsed
+        else:
+            op_raw = rec.get("op") or rec.get("tool") or rec.get("action")
+            s_args = rec.get("args") if isinstance(rec.get("args"), dict) else None
+            if (not isinstance(op_raw, str) or not op_raw.strip()) and s_args is not None:
+                op_raw = s_args.get("op") or s_args.get("action")
+            op_name = str(op_raw).strip().lower() if isinstance(op_raw, str) and op_raw.strip() else "unknown"
+            status = _derive_step_status(rec)
+            dur = _extract_duration_ms(rec)
+            elapsed = round(dur if dur is not None else 0.0, 3)
+            att = rec.get("attempts_used")
+            attempts_used = att if (isinstance(att, int) and not isinstance(att, bool) and att >= 1) else 1
+            err_val = rec.get("error") or rec.get("skipped_error")
+            steps.append({
+                "index": len(steps),
+                "record_index": rec_idx,
+                "ts": rec_ts,
+                "mode": rec_mode,
+                "op": op_name,
+                "target": _summarize_step_target(op_name, s_args if s_args is not None else rec),
+                "status": status,
+                "elapsed_ms": elapsed,
+                "offset_ms": round(offset_ms, 3),
+                "pct_of_total": 0.0,
+                "is_slowest": False,
+                "attempts_used": attempts_used,
+                "error": str(err_val) if err_val else None,
+            })
+            offset_ms += elapsed
+
+    if not steps:
+        return {
+            "ok": False,
+            "path": trace_path,
+            "summary": {},
+            "steps": [],
+            "errors": ["Trace file contains no timeline steps"],
+        }
+
+    durs = [s["elapsed_ms"] for s in steps]
+    sorted_durs = sorted(durs)
+    total_ms = round(sum(durs), 3)
+    max_ms = round(max(durs), 3)
+    slowest_idx = next(i for i, d in enumerate(durs) if round(d, 3) == max_ms)
+
+    ok_count = sum(1 for s in steps if s["status"] == "OK")
+    fail_count = sum(1 for s in steps if s["status"] == "FAIL")
+    skip_count = sum(1 for s in steps if s["status"] == "SKIP")
+    deny_count = sum(1 for s in steps if s["status"] == "DENY")
+
+    for s in steps:
+        s["pct_of_total"] = round((s["elapsed_ms"] / total_ms) * 100.0, 2) if total_ms > 0.0 else 0.0
+        s["is_slowest"] = s["index"] == slowest_idx
+
+    slowest = steps[slowest_idx]
+    summary = {
+        "total_steps": len(steps),
+        "ok_count": ok_count,
+        "fail_count": fail_count,
+        "skip_count": skip_count,
+        "deny_count": deny_count,
+        "total_ms": total_ms,
+        "p50_ms": compute_percentile(sorted_durs, 50.0),
+        "p95_ms": compute_percentile(sorted_durs, 95.0),
+        "max_ms": max_ms,
+        "slowest_step": {
+            "index": slowest["index"],
+            "op": slowest["op"],
+            "target": slowest["target"],
+            "elapsed_ms": slowest["elapsed_ms"],
+            "pct_of_total": slowest["pct_of_total"],
+        },
+    }
+    return {
+        "ok": True,
+        "path": trace_path,
+        "summary": summary,
+        "steps": steps,
+        "errors": [],
+    }
+
+
+def format_trace_timeline_text(report: Mapping[str, Any], *, bar_width: int = 24) -> str:
+    """Render a build_trace_timeline report as a compact terminal ASCII waterfall chart."""
+    if not report.get("ok"):
+        lines = [f"Trace timeline [ERROR]: {report.get('path')}"]
+        for err in report.get("errors", []):
+            lines.append(f"  ERROR: {err}")
+        return "\n".join(lines)
+
+    sm = report["summary"]
+    steps = report["steps"]
+    total_ms = float(sm["total_ms"])
+    slow = sm["slowest_step"]
+    slow_tgt = f" ({slow['target']})" if slow.get("target") else ""
+
+    lines = [
+        f"Trace timeline: {report['path']}",
+        (
+            f"  steps={sm['total_steps']} (OK={sm['ok_count']} FAIL={sm['fail_count']} "
+            f"SKIP={sm['skip_count']} DENY={sm['deny_count']}) | "
+            f"total={total_ms:.1f}ms p50={sm['p50_ms']}ms p95={sm['p95_ms']}ms max={sm['max_ms']}ms"
+        ),
+        f"  slowest: #{slow['index']} {slow['op']}{slow_tgt} {slow['elapsed_ms']:.1f}ms ({slow['pct_of_total']:.1f}%)",
+        "",
+        f"  {'#':<4} {'OP':<16} {'STATUS':<6} {'ELAPSED':>9} {'PCT':>6}  {'WATERFALL':<{bar_width + 2}} TARGET",
+    ]
+    w = max(8, int(bar_width))
+    for s in steps:
+        idx_s = f"{s['index']}{'*' if s['is_slowest'] else ''}"
+        op_s = str(s["op"])[:16]
+        st_s = str(s["status"])
+        el_s = f"{s['elapsed_ms']:.1f}ms"
+        pct_s = f"{s['pct_of_total']:.1f}%"
+        if total_ms > 0.0:
+            start_col = min(w - 1, int(round((s["offset_ms"] / total_ms) * w)))
+            span = max(1, int(round((s["elapsed_ms"] / total_ms) * w)))
+            end_col = min(w, start_col + span)
+            if end_col <= start_col:
+                start_col = max(0, w - 1)
+                end_col = w
+            fill_char = "#" if st_s == "OK" else ("!" if st_s in ("FAIL", "DENY") else "~")
+            bar = "." * start_col + fill_char * (end_col - start_col) + "." * (w - end_col)
+        else:
+            bar = "#" + "." * (w - 1)
+        tgt = s.get("target") or ""
+        if s.get("error"):
+            err_snip = str(s["error"])[:42]
+            tgt = f"{tgt} [{err_snip}]" if tgt else f"[{err_snip}]"
+        lines.append(f"  {idx_s:<4} {op_s:<16} {st_s:<6} {el_s:>9} {pct_s:>6}  |{bar}| {tgt}")
+    return "\n".join(lines)
+
+
+def format_trace_timeline_html(report: Mapping[str, Any]) -> str:
+    """Render a self-contained, CSP-clean, XSS-escaped dark/light HTML waterfall timeline."""
+    esc = lambda s: html.escape(str(s), quote=True)
+    sm = report["summary"]
+    steps = report["steps"]
+    total_ms = float(sm["total_ms"])
+    slow = sm["slowest_step"]
+
+    rows_html: list[str] = []
+    for s in steps:
+        st_lower = str(s["status"]).lower()
+        left_pct = (s["offset_ms"] / total_ms * 100.0) if total_ms > 0.0 else 0.0
+        width_pct = (s["elapsed_ms"] / total_ms * 100.0) if total_ms > 0.0 else 100.0
+        left_pct = max(0.0, min(99.0, left_pct))
+        width_pct = max(1.0, min(100.0 - left_pct, width_pct))
+        slow_badge = '<span class="badge badge-slow">SLOWEST</span>' if s["is_slowest"] else ""
+        err_html = f'<div class="err-msg">{esc(s["error"])}</div>' if s.get("error") else ""
+        target_html = esc(s.get("target") or "")
+        rows_html.append(
+            f'<tr class="row row-{esc(st_lower)}" data-status="{esc(st_lower)}">'
+            f'<td class="num">{int(s["index"])}</td>'
+            f'<td class="op"><code>{esc(s["op"])}</code> {slow_badge}</td>'
+            f'<td><span class="pill pill-{esc(st_lower)}">{esc(s["status"])}</span></td>'
+            f'<td class="num">{s["elapsed_ms"]:.1f} ms</td>'
+            f'<td class="num">{s["pct_of_total"]:.1f}%</td>'
+            f'<td class="bar-cell"><div class="track"><div class="bar bar-{esc(st_lower)}" '
+            f'style="left:{left_pct:.2f}%;width:{width_pct:.2f}%"></div></div></td>'
+            f'<td class="target">{target_html}{err_html}</td>'
+            f'</tr>'
+        )
+
+    title_txt = f"Trace Timeline: {os.path.basename(str(report.get('path') or 'trace.jsonl'))}"
+    return "\n".join([
+        "<!DOCTYPE html>",
+        '<html lang="en">',
+        "<head>",
+        '<meta charset="utf-8">',
+        '<meta name="viewport" content="width=device-width, initial-scale=1">',
+        '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\';">',
+        f"<title>{esc(title_txt)}</title>",
+        "<style>",
+        ":root { --bg:#ffffff; --fg:#18181b; --muted:#52525b; --card:#f4f4f5; --border:#e4e4e7; --track:#e4e4e7; --ok:#16a34a; --fail:#dc2626; --skip:#d97706; --deny:#7c3aed; --accent:#0284c7; }",
+        "@media (prefers-color-scheme: dark) { :root { --bg:#09090b; --fg:#f4f4f5; --muted:#a1a1aa; --card:#18181b; --border:#27272a; --track:#27272a; --ok:#22c55e; --fail:#ef4444; --skip:#f59e0b; --deny:#a855f7; --accent:#38bdf8; } }",
+        "* { box-sizing: border-box; }",
+        "body { margin:0; padding:24px; font:14px/1.45 system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--fg); }",
+        "h1 { margin:0 0 4px 0; font-size:20px; }",
+        ".subtitle { color:var(--muted); margin:0 0 18px 0; font-family:ui-monospace,SFMono-Regular,monospace; font-size:12px; word-break:break-all; }",
+        ".cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(135px,1fr)); gap:10px; margin-bottom:18px; }",
+        ".card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:10px 12px; }",
+        ".card .k { font-size:11px; text-transform:uppercase; color:var(--muted); letter-spacing:.04em; }",
+        ".card .v { font-size:18px; font-weight:600; margin-top:2px; }",
+        ".filters { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:14px; align-items:center; }",
+        'input[name="status-filter"] { display:none; }',
+        ".filters label { cursor:pointer; padding:4px 10px; border-radius:999px; border:1px solid var(--border); background:var(--card); font-size:12px; color:var(--fg); }",
+        "#flt-all:checked ~ .filters label[for=flt-all], #flt-ok:checked ~ .filters label[for=flt-ok], #flt-fail:checked ~ .filters label[for=flt-fail], #flt-skip:checked ~ .filters label[for=flt-skip], #flt-deny:checked ~ .filters label[for=flt-deny] { border-color:var(--accent); color:var(--accent); font-weight:600; }",
+        "#flt-ok:checked ~ .table-wrap tbody tr:not(.row-ok) { display:none; }",
+        "#flt-fail:checked ~ .table-wrap tbody tr:not(.row-fail) { display:none; }",
+        "#flt-skip:checked ~ .table-wrap tbody tr:not(.row-skip) { display:none; }",
+        "#flt-deny:checked ~ .table-wrap tbody tr:not(.row-deny) { display:none; }",
+        ".table-wrap { overflow-x:auto; border:1px solid var(--border); border-radius:8px; }",
+        "table { width:100%; border-collapse:collapse; }",
+        "th, td { padding:8px 10px; border-bottom:1px solid var(--border); text-align:left; vertical-align:middle; }",
+        "th { background:var(--card); font-size:12px; color:var(--muted); font-weight:600; }",
+        "td.num { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }",
+        "td.op { white-space:nowrap; }",
+        "td.bar-cell { min-width:180px; width:28%; }",
+        ".track { position:relative; height:12px; background:var(--track); border-radius:4px; overflow:hidden; }",
+        ".bar { position:absolute; top:0; bottom:0; border-radius:4px; }",
+        ".bar-ok { background:var(--ok); } .bar-fail { background:var(--fail); } .bar-skip { background:var(--skip); } .bar-deny { background:var(--deny); }",
+        ".pill { display:inline-block; padding:1px 7px; border-radius:999px; font-size:11px; font-weight:600; color:#fff; }",
+        ".pill-ok { background:var(--ok); } .pill-fail { background:var(--fail); } .pill-skip { background:var(--skip); } .pill-deny { background:var(--deny); }",
+        ".badge-slow { display:inline-block; margin-left:4px; padding:1px 5px; border-radius:4px; font-size:10px; font-weight:600; background:var(--accent); color:#fff; }",
+        ".err-msg { color:var(--fail); font-size:12px; margin-top:2px; font-family:ui-monospace,SFMono-Regular,monospace; }",
+        "</style>",
+        "</head>",
+        "<body>",
+        f"<h1>{esc(title_txt)}</h1>",
+        f'<p class="subtitle">{esc(report.get("path") or "")}</p>',
+        '<div class="cards">',
+        f'<div class="card"><div class="k">Total Steps</div><div class="v">{int(sm["total_steps"])}</div></div>',
+        f'<div class="card"><div class="k">OK / FAIL / SKIP / DENY</div><div class="v">{int(sm["ok_count"])} / {int(sm["fail_count"])} / {int(sm["skip_count"])} / {int(sm["deny_count"])}</div></div>',
+        f'<div class="card"><div class="k">Total Duration</div><div class="v">{total_ms:.1f} ms</div></div>',
+        f'<div class="card"><div class="k">p50 / p95</div><div class="v">{esc(sm["p50_ms"])} / {esc(sm["p95_ms"])} ms</div></div>',
+        f'<div class="card"><div class="k">Slowest Step</div><div class="v">#{int(slow["index"])} {esc(slow["op"])} ({slow["elapsed_ms"]:.1f} ms)</div></div>',
+        "</div>",
+        '<input type="radio" name="status-filter" id="flt-all" checked>',
+        '<input type="radio" name="status-filter" id="flt-ok">',
+        '<input type="radio" name="status-filter" id="flt-fail">',
+        '<input type="radio" name="status-filter" id="flt-skip">',
+        '<input type="radio" name="status-filter" id="flt-deny">',
+        '<div class="filters">',
+        f'<label for="flt-all">All ({int(sm["total_steps"])})</label>',
+        f'<label for="flt-ok">OK ({int(sm["ok_count"])})</label>',
+        f'<label for="flt-fail">FAIL ({int(sm["fail_count"])})</label>',
+        f'<label for="flt-skip">SKIP ({int(sm["skip_count"])})</label>',
+        f'<label for="flt-deny">DENY ({int(sm["deny_count"])})</label>',
+        "</div>",
+        '<div class="table-wrap">',
+        "<table>",
+        "<thead><tr><th>#</th><th>Op</th><th>Status</th><th>Elapsed</th><th>% Total</th><th>Waterfall</th><th>Target</th></tr></thead>",
+        "<tbody>",
+        *rows_html,
+        "</tbody>",
+        "</table>",
+        "</div>",
+        "</body>",
+        "</html>",
+        "",
+    ])
+
+
+def _write_text_atomic(out_path: str, content: str) -> None:
+    target = os.path.abspath(out_path)
+    if os.path.isdir(target):
+        raise IsADirectoryError(f"Output path is a directory: {out_path}")
+    parent = os.path.dirname(target)
+    if parent and not os.path.isdir(parent):
+        os.makedirs(parent, exist_ok=True)
+    data = content.encode("utf-8")
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=parent or ".",
+            prefix=".computer-use-timeline-",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def run_trace_timeline(
+    trace_path: str,
+    *,
+    fmt: str = "text",
+    out_path: str | None = None,
+) -> int:
+    """Build and render a trace waterfall timeline in text, html, or json (stdout or atomic --output)."""
+    fmt_l = (fmt or "text").strip().lower()
+    if fmt_l not in VALID_TIMELINE_FORMATS:
+        print(f"Error: unsupported timeline format {fmt!r}", file=sys.stderr)
+        return 2
+
+    report = build_trace_timeline(trace_path)
+    if not report["ok"]:
+        if fmt_l == "json":
+            print(json.dumps(report, indent=2))
+        else:
+            for err in report.get("errors", []):
+                print(f"Error: {err}", file=sys.stderr)
+        return 1
+
+    if fmt_l == "json":
+        rendered = json.dumps(report, indent=2) + "\n"
+    elif fmt_l == "html":
+        rendered = format_trace_timeline_html(report)
+    else:
+        rendered = format_trace_timeline_text(report) + "\n"
+
+    if out_path is not None:
+        try:
+            _write_text_atomic(out_path, rendered)
+        except OSError as exc:
+            err_msg = f"Failed to write timeline to {out_path}: {exc}"
+            if fmt_l == "json":
+                print(json.dumps({"ok": False, "path": trace_path, "out_path": out_path, "errors": [err_msg]}, indent=2))
+            else:
+                print(f"Error: {err_msg}", file=sys.stderr)
+            return 1
+        if fmt_l == "json":
+            print(json.dumps({
+                "ok": True,
+                "path": trace_path,
+                "out_path": out_path,
+                "format": fmt_l,
+                "summary": report["summary"],
+            }, indent=2))
+        else:
+            print(f"Wrote {fmt_l} timeline ({report['summary']['total_steps']} steps) to {out_path}")
+        return 0
+
+    sys.stdout.write(rendered)
+    return 0
+
+
+def _merge_dedupe_key(rec: Mapping[str, Any]) -> tuple[Any, ...]:
+    """Build a deterministic deduplication key for (ts, op, step, status, elapsed_ms)."""
+    ts_val = rec.get("ts")
+    ts_norm = str(ts_val) if ts_val is not None else ""
+    status = _derive_step_status(rec)
+    dur = _extract_duration_ms(rec)
+    elapsed = round(dur, 3) if dur is not None else None
+    steps = rec.get("steps")
+    if isinstance(steps, list):
+        step_sig = tuple(
+            (
+                st.get("step") if isinstance(st, Mapping) else None,
+                str((st.get("op") or (st.get("args") or {}).get("op") or "") if isinstance(st, Mapping) else "").strip().lower(),
+                _derive_step_status(st) if isinstance(st, Mapping) else "",
+                round(_extract_duration_ms(st), 3) if (isinstance(st, Mapping) and _extract_duration_ms(st) is not None) else None,
+            )
+            for st in steps
+        )
+        return (ts_norm, step_sig, status, elapsed)
+    op_raw = rec.get("op") or rec.get("tool") or rec.get("action") or ""
+    op_norm = str(op_raw).strip().lower()
+    step_num = rec.get("step")
+    return (ts_norm, op_norm, step_num, status, elapsed)
+
+
+def merge_trace_files(
+    paths: list[str] | tuple[str, ...],
+    *,
+    dedupe: bool = False,
+    max_bytes_per_file: int = MAX_EXPORT_TRACE_BYTES,
+) -> dict[str, Any]:
+    """Merge 2+ JSONL trace files in chronological order with stable tie-breaks and optional dedupe."""
+    file_list = list(paths)
+    if len(file_list) < 2:
+        return {
+            "ok": False,
+            "input_files": file_list,
+            "total_input_records": 0,
+            "emitted_records": 0,
+            "duplicates_dropped": 0,
+            "records": [],
+            "errors": ["--merge-traces requires at least 2 trace files"],
+        }
+
+    entries: list[tuple[tuple[int, float, int, int], dict[str, Any]]] = []
+    errors: list[str] = []
+    total_input = 0
+
+    for file_idx, fpath in enumerate(file_list):
+        recs, f_errs = _read_bounded_jsonl(fpath, max_bytes=max_bytes_per_file)
+        if f_errs:
+            errors.extend(f_errs)
+            continue
+        base_name = os.path.basename(fpath)
+        for lineno, raw_rec in recs:
+            total_input += 1
+            sanitized, _ = _redact_trace_obj(raw_rec)
+            if not sanitized.get("source_trace"):
+                sanitized["source_trace"] = base_name
+            epoch, _ = _parse_audit_ts(sanitized.get("ts"))
+            sort_key = (0 if epoch is not None else 1, epoch if epoch is not None else 0.0, file_idx, lineno)
+            entries.append((sort_key, sanitized))
+
+    if errors:
+        return {
+            "ok": False,
+            "input_files": file_list,
+            "total_input_records": total_input,
+            "emitted_records": 0,
+            "duplicates_dropped": 0,
+            "records": [],
+            "errors": errors,
+        }
+
+    entries.sort(key=lambda item: item[0])
+
+    merged: list[dict[str, Any]] = []
+    seen_keys: set[tuple[Any, ...]] = set()
+    duplicates_dropped = 0
+    for _, rec in entries:
+        if dedupe:
+            dk = _merge_dedupe_key(rec)
+            if dk in seen_keys:
+                duplicates_dropped += 1
+                continue
+            seen_keys.add(dk)
+        merged.append(rec)
+
+    return {
+        "ok": True,
+        "input_files": file_list,
+        "total_input_records": total_input,
+        "emitted_records": len(merged),
+        "duplicates_dropped": duplicates_dropped,
+        "records": merged,
+        "errors": [],
+    }
+
+
+def run_merge_traces(
+    paths: list[str] | tuple[str, ...],
+    *,
+    dedupe: bool = False,
+    out_path: str | None = None,
+    as_json: bool = False,
+) -> int:
+    """Merge trace files and emit clean JSONL to stdout or atomic --output (or summary JSON with --json)."""
+    report = merge_trace_files(paths, dedupe=dedupe)
+    if not report["ok"]:
+        if as_json:
+            print(json.dumps(report, indent=2))
+        else:
+            for err in report["errors"]:
+                print(f"Error: {err}", file=sys.stderr)
+        return 1
+
+    records = report["records"]
+    if out_path is not None:
+        try:
+            write_jsonl_atomic(out_path, records)
+        except OSError as exc:
+            err_msg = f"Failed to write merged trace to {out_path}: {exc}"
+            if as_json:
+                print(json.dumps({"ok": False, "input_files": list(paths), "out_path": out_path, "errors": [err_msg]}, indent=2))
+            else:
+                print(f"Error: {err_msg}", file=sys.stderr)
+            return 1
+        if as_json:
+            summary = {k: v for k, v in report.items() if k != "records"}
+            summary["out_path"] = out_path
+            print(json.dumps(summary, indent=2))
+        else:
+            dup_part = f" (dropped {report['duplicates_dropped']} duplicate(s))" if dedupe else ""
+            print(f"Merged {report['emitted_records']} record(s) from {len(paths)} trace files to {out_path}{dup_part}")
         return 0
 
     if as_json:
