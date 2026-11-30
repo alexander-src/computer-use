@@ -50,7 +50,7 @@ if _SCRIPT_DIR not in sys.path:
 from capture import Frame, crop_frame_logical
 from clipboard import DEFAULT_CLIPBOARD_GET_MAX_CHARS, validate_clipboard_text
 from cursor_overlay import CursorOverlay
-from fast_ocr import FastOCR, format_ocr_compact
+from fast_ocr import FastOCR, format_ocr_compact, group_ocr_lines
 from uinput_driver import _split_combo_tokens
 
 SERVER_NAME = "computer-use"
@@ -770,6 +770,19 @@ def normalized_to_screen(
     px = ox + int(round(fx * max(0, w - 1)))
     py = oy + int(round(fy * max(0, h - 1)))
     return px, py
+
+
+def _format_diff_regions(diff_info: dict[str, Any] | None) -> str:
+    """Format clustered changed_regions into a compact readable summary, or '' if none."""
+    if not diff_info:
+        return ""
+    regs = diff_info.get("changed_regions")
+    if not regs:
+        return ""
+    return ", ".join(
+        f"[{r['x']},{r['y']},{r['w']}x{r['h']} {r['changed_pct']}%]"
+        for r in regs
+    )
 
 
 def format_windows_compact(windows: list[dict[str, Any]], max_windows: int = 20) -> str:
@@ -1803,7 +1816,10 @@ class DesktopEngine:
             if grid:
                 header += " | GRID: 0..1000 (use nx/ny with background=true, coord_scope='last_image')"
             if diff_info is not None:
+                reg_s = _format_diff_regions(diff_info)
                 header += f" | DIFF: changed={diff_info['changed_pct']}% bbox={diff_info['changed_bbox']}"
+                if reg_s:
+                    header += f" regions={reg_s}"
             return [{"type": "text", "text": header}, img_block]
 
         if scope not in ("screen", "active", "window", "area", "ref"):
@@ -1876,7 +1892,11 @@ class DesktopEngine:
         if cursor_pos:
             header_parts.append(f"CURSOR: ({cursor_pos[0]},{cursor_pos[1]})")
         if diff_info is not None:
-            header_parts.append(f"DIFF: changed={diff_info['changed_pct']}% bbox={diff_info['changed_bbox']}")
+            reg_s = _format_diff_regions(diff_info)
+            diff_part = f"DIFF: changed={diff_info['changed_pct']}% bbox={diff_info['changed_bbox']}"
+            if reg_s:
+                diff_part += f" regions={reg_s}"
+            header_parts.append(diff_part)
         if grid:
             is_full = (frame.origin_x == vx and frame.origin_y == vy and frame.logical_width == vw and frame.logical_height == vh)
             scope_hint = "screen" if is_full else "last_image"
@@ -1906,7 +1926,8 @@ class DesktopEngine:
         max_elements = _opt_int(args.get("max_elements"), 100)
         max_width = _opt_int(args.get("max_width"), 896)
         quality = _opt_int(args.get("quality"), 62)
-        want_ocr = _opt_bool(args.get("ocr"), False) or (mode == "ocr")
+        want_ocr_lines = _opt_bool(args.get("ocr_lines"), False)
+        want_ocr = _opt_bool(args.get("ocr"), False) or want_ocr_lines or (mode == "ocr")
 
         st = self.windows.state()
         win_ms = (time.perf_counter() - t0) * 1000.0
@@ -1973,6 +1994,21 @@ class DesktopEngine:
             ocr_ms = (time.perf_counter() - t_ocr) * 1000.0
             lines.append(f"OCR_TEXT ({ocr_word_count} words, {ocr_ms:.1f}ms):")
             lines.append(format_ocr_compact(words))
+            if want_ocr_lines:
+                grouped_lines = group_ocr_lines(words)
+                compact_lines = [
+                    {
+                        "text": ln["text"],
+                        "bbox": ln["bbox"],
+                        "center": ln["center"],
+                        "conf": ln["conf"],
+                        "line_index": ln["line_index"],
+                        "column": ln["column"],
+                        "row_columns": ln["row_columns"],
+                    }
+                    for ln in grouped_lines
+                ]
+                lines.append(f"OCR_LINES ({len(compact_lines)}): " + json.dumps(compact_lines, separators=(",", ":")))
             if auto_ocr and explicit_ss is None:
                 if ocr_word_count >= 5:
                     saved = self._save_quick_screenshot(frame, cursor_pos=cursor_pos, max_width=max_width, quality=quality)
@@ -2004,6 +2040,9 @@ class DesktopEngine:
                 + (f", changed={diff_px['changed_pct']}%" if diff_px else "")
                 + ")"
             )
+            reg_s = _format_diff_regions(diff_px)
+            if reg_s:
+                lines.append(f"DIFF_REGIONS ({len(diff_px['changed_regions'])}): {reg_s}")
             content.append({"type": "text", "text": "\n".join(lines)})
             content.append(img_block)
         else:
@@ -2522,7 +2561,11 @@ class DesktopEngine:
         if bg:
             lines = [f"BG_ACT: {sum(1 for r in step_results if r.get('ok'))}/{len(raw_steps)} ok | {total_ms:.1f} ms"]
             if diff_info is not None:
-                lines.append(f"PIXEL_DIFF: changed={diff_info['changed_pct']}% bbox={diff_info['changed_bbox']}")
+                reg_s = _format_diff_regions(diff_info)
+                pdiff = f"PIXEL_DIFF: changed={diff_info['changed_pct']}% bbox={diff_info['changed_bbox']}"
+                if reg_s:
+                    pdiff += f" regions={reg_s}"
+                lines.append(pdiff)
             if explicit_trace and trace_written_path:
                 lines.append(f"TRACE: {trace_written_path}")
             lines.append("STEPS: " + json.dumps(step_results, separators=(",", ":")))
@@ -2549,7 +2592,11 @@ class DesktopEngine:
             f"ACTIVE: {(active_after['app'] + ' ' + repr(active_after['title'][:55])) if active_after else 'none'}"
         ]
         if diff_info is not None:
-            lines.append(f"PIXEL_DIFF: changed={diff_info['changed_pct']}% bbox={diff_info['changed_bbox']}")
+            reg_s = _format_diff_regions(diff_info)
+            pdiff = f"PIXEL_DIFF: changed={diff_info['changed_pct']}% bbox={diff_info['changed_bbox']}"
+            if reg_s:
+                pdiff += f" regions={reg_s}"
+            lines.append(pdiff)
         if explicit_trace and trace_written_path:
             lines.append(f"TRACE: {trace_written_path}")
         lines.append("STEPS: " + json.dumps(step_results, separators=(",", ":")))
@@ -3336,6 +3383,7 @@ TOOLS: list[dict[str, Any]] = [
                 "mode": {"type": "string", "enum": ["hybrid", "ax", "ocr", "vision", "windows"], "default": "hybrid"},
                 "background": {"type": "boolean", "default": False},
                 "ocr": {"type": "boolean", "default": False, "description": "Run local parallel OCR and return clickable [x,y] text lines."},
+                "ocr_lines": {"type": "boolean", "default": False, "description": "Include structured JSON OCR_LINES with union bboxes and multi-column splits."},
                 "find": {"type": "string", "description": "Filter AX/OCR elements and text by substring."},
                 "diff": {"oneOf": [{"type": "string", "enum": ["auto"]}, {"type": "boolean"}], "default": "auto"},
                 "screenshot": {"oneOf": [{"type": "string", "enum": ["auto"]}, {"type": "boolean"}], "default": "auto"},

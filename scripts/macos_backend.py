@@ -46,7 +46,7 @@ from typing import Any, Callable
 
 import numpy as np
 
-from capture import Frame, TurboJpegEncoder, _apply_ignore_rects, _diff_bbox_logical, crop_frame_logical
+from capture import Frame, TurboJpegEncoder, _apply_ignore_rects, _diff_bbox_logical, crop_frame_logical, extract_changed_regions
 from clipboard import validate_clipboard_text
 from win32_backend import _register_weak_atexit, blit_pill_digits_bgra
 from windows import match_window
@@ -2014,6 +2014,9 @@ class MacScreenCapture:
         after: Frame,
         *,
         ignore_rects: list[tuple[int, int, int, int]] | None = None,
+        max_regions: int = 8,
+        merge_gap: int = 16,
+        min_tile_pixels: int = 1,
     ) -> dict[str, Any]:
         sc_before = before.scale if (math.isfinite(before.scale) and before.scale > 0) else 1.0
         sc_after = after.scale if (math.isfinite(after.scale) and after.scale > 0) else 1.0
@@ -2038,13 +2041,23 @@ class MacScreenCapture:
         if changed == 0:
             return {"changed_pct": 0.0, "changed_bbox": None}
         ys, xs = np.nonzero(diff)
-        return {"changed_pct": pct, "changed_bbox": _diff_bbox_logical(ys, xs, after, step)}
+        regions = extract_changed_regions(
+            diff, after, step, min_tile_pixels=min_tile_pixels, merge_gap=merge_gap, max_regions=max_regions,
+        )
+        return {
+            "changed_pct": pct,
+            "changed_bbox": _diff_bbox_logical(ys, xs, after, step),
+            "changed_regions": regions,
+        }
 
     def diff_from_last(
         self,
         frame: Frame,
         *,
         ignore_rects: list[tuple[int, int, int, int]] | None = None,
+        max_regions: int = 8,
+        merge_gap: int = 16,
+        min_tile_pixels: int = 1,
     ) -> dict[str, Any] | None:
         thumb = self._thumbnail(frame)
         sc = frame.scale if (math.isfinite(frame.scale) and frame.scale > 0) else 1.0
@@ -2063,7 +2076,14 @@ class MacScreenCapture:
         if changed == 0:
             return {"changed_pct": 0.0, "changed_bbox": None}
         ys, xs = np.nonzero(diff)
-        return {"changed_pct": pct, "changed_bbox": _diff_bbox_logical(ys, xs, frame, step)}
+        regions = extract_changed_regions(
+            diff, frame, step, min_tile_pixels=min_tile_pixels, merge_gap=merge_gap, max_regions=max_regions,
+        )
+        return {
+            "changed_pct": pct,
+            "changed_bbox": _diff_bbox_logical(ys, xs, frame, step),
+            "changed_regions": regions,
+        }
 
     def wait_until_settled(
         self,

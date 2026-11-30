@@ -34,7 +34,7 @@ from typing import Any, Callable
 
 import numpy as np
 
-from capture import Frame, TurboJpegEncoder, _apply_ignore_rects, _diff_bbox_logical, crop_frame_logical
+from capture import Frame, TurboJpegEncoder, _apply_ignore_rects, _diff_bbox_logical, crop_frame_logical, extract_changed_regions
 from clipboard import validate_clipboard_text
 from windows import match_window
 
@@ -1217,7 +1217,16 @@ class WinScreenCapture:
         step = max(1, min(frame.width, frame.height) // 160)
         return frame.rgba[::step, ::step, :3].astype(np.int16, copy=False)
 
-    def diff_frames(self, before: Frame, after: Frame, *, ignore_rects: list[tuple[int, int, int, int]] | None = None) -> dict[str, Any]:
+    def diff_frames(
+        self,
+        before: Frame,
+        after: Frame,
+        *,
+        ignore_rects: list[tuple[int, int, int, int]] | None = None,
+        max_regions: int = 8,
+        merge_gap: int = 16,
+        min_tile_pixels: int = 1,
+    ) -> dict[str, Any]:
         sc_before = before.scale if (math.isfinite(before.scale) and before.scale > 0) else 1.0
         sc_after = after.scale if (math.isfinite(after.scale) and after.scale > 0) else 1.0
         if (
@@ -1240,9 +1249,24 @@ class WinScreenCapture:
         if changed == 0:
             return {"changed_pct": 0.0, "changed_bbox": None}
         ys, xs = np.nonzero(diff)
-        return {"changed_pct": round(100.0 * changed / max(1, diff.size), 2), "changed_bbox": _diff_bbox_logical(ys, xs, after, step)}
+        regions = extract_changed_regions(
+            diff, after, step, min_tile_pixels=min_tile_pixels, merge_gap=merge_gap, max_regions=max_regions,
+        )
+        return {
+            "changed_pct": round(100.0 * changed / max(1, diff.size), 2),
+            "changed_bbox": _diff_bbox_logical(ys, xs, after, step),
+            "changed_regions": regions,
+        }
 
-    def diff_from_last(self, frame: Frame, *, ignore_rects: list[tuple[int, int, int, int]] | None = None) -> dict[str, Any] | None:
+    def diff_from_last(
+        self,
+        frame: Frame,
+        *,
+        ignore_rects: list[tuple[int, int, int, int]] | None = None,
+        max_regions: int = 8,
+        merge_gap: int = 16,
+        min_tile_pixels: int = 1,
+    ) -> dict[str, Any] | None:
         sc = frame.scale if (math.isfinite(frame.scale) and frame.scale > 0) else 1.0
         rect = (frame.origin_x, frame.origin_y, frame.width, frame.height, round(sc, 4))
         thumb = self._thumbnail(frame)
@@ -1257,7 +1281,12 @@ class WinScreenCapture:
             if changed > 0:
                 ys, xs = np.nonzero(diff)
                 bbox = _diff_bbox_logical(ys, xs, frame, step)
-            res = {"changed_pct": pct, "changed_bbox": bbox}
+                regions = extract_changed_regions(
+                    diff, frame, step, min_tile_pixels=min_tile_pixels, merge_gap=merge_gap, max_regions=max_regions,
+                )
+                res = {"changed_pct": pct, "changed_bbox": bbox, "changed_regions": regions}
+            else:
+                res = {"changed_pct": pct, "changed_bbox": bbox}
         self._last_thumb = thumb
         self._last_frame_rect = rect
         return res

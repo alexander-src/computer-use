@@ -15,6 +15,7 @@ from __future__ import annotations
 import atexit
 import ctypes
 import ctypes.util
+import difflib
 import hashlib
 import io
 import json
@@ -91,20 +92,25 @@ def _silence_leptonica() -> None:
 
 
 def _sanitize_ocr_words(words: Any) -> list[dict[str, Any]]:
-    """Filter and normalize OCR word boxes, dropping degenerate/non-finite/empty entries."""
-    if not isinstance(words, list) or not words:
+    """Filter and normalize OCR word boxes (dict or [x, y, w, h, text[, conf]]), dropping degenerate entries."""
+    if not isinstance(words, (list, tuple)) or not words:
         return []
     clean: list[dict[str, Any]] = []
     for item in words:
-        if not isinstance(item, dict):
+        if isinstance(item, dict):
+            raw_text = item.get("text")
+            rx, ry, rw, rh = item.get("x"), item.get("y"), item.get("w"), item.get("h")
+            raw_conf = item.get("conf", 0.0)
+        elif isinstance(item, (list, tuple)) and len(item) in (5, 6):
+            rx, ry, rw, rh, raw_text = item[0], item[1], item[2], item[3], item[4]
+            raw_conf = item[5] if len(item) == 6 else 0.0
+        else:
             continue
-        raw_text = item.get("text")
         if not isinstance(raw_text, str):
             continue
         text = raw_text.strip()
         if not text:
             continue
-        rx, ry, rw, rh = item.get("x"), item.get("y"), item.get("w"), item.get("h")
         if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in (rx, ry, rw, rh)):
             continue
         fx, fy, fw, fh = float(rx), float(ry), float(rw), float(rh)
@@ -112,7 +118,6 @@ def _sanitize_ocr_words(words: Any) -> list[dict[str, Any]]:
             continue
         if fw <= 0.0 or fh <= 0.0:
             continue
-        raw_conf = item.get("conf", 0.0)
         if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float)):
             conf = 0.0
         else:
@@ -245,49 +250,232 @@ def match_ocr_phrase(
     return best[1] if best else None
 
 
-def format_ocr_compact(words: list[dict[str, Any]], *, max_lines: int = 60) -> str:
-    """Format OCR word boxes into compact clickable phrases: `[cx,cy] "Phrase"`."""
-    clean_words = _sanitize_ocr_words(words)
-    if not clean_words:
-        return "(no text detected)"
-    sorted_w = sorted(clean_words, key=lambda w: (w["y"], w["x"]))
-    lines: list[list[dict[str, Any]]] = []
+def group_ocr_lines(
+    words: list[Any],
+    *,
+    y_tolerance_ratio: float = 0.6,
+    column_gap_ratio: float = 3.0,
+    min_column_gap_px: int = 48,
+) -> list[dict[str, Any]]:
+    """Group OCR word boxes into reading-order visual lines with multi-column split detection.
+
+    Accepts either word dicts ``{text, x, y, w, h[, conf]}`` or sequences ``[x, y, w, h, text[, conf]]``.
+    Words whose vertical centers fall within a fraction of line height are clustered onto the same visual
+    row, sorted left-to-right, and split into separate column entries when horizontal gaps exceed
+    ``max(min_column_gap_px, round(row_median_height * column_gap_ratio))``.
+    """
+    clean = _sanitize_ocr_words(words)
+    if not clean:
+        return []
+
+    tol_ratio = max(0.1, float(y_tolerance_ratio))
+    col_ratio = max(0.5, float(column_gap_ratio))
+    min_col_gap = max(1, int(min_column_gap_px))
+
+    heights_sorted = sorted(w["h"] for w in clean)
+    median_h = float(heights_sorted[len(heights_sorted) // 2])
+    sorted_w = sorted(clean, key=lambda w: (w["y"] + w["h"] * 0.5, w["x"]))
+
+    # Each row entry: [words_list, sum_cy, median_or_max_h]
+    rows: list[list[dict[str, Any]]] = []
+    row_cys: list[float] = []
+    row_hs: list[float] = []
+
     for w in sorted_w:
         wy_c = w["y"] + w["h"] * 0.5
-        placed = False
-        for ln in reversed(lines[-8:]):
-            ly_c = ln[0]["y"] + ln[0]["h"] * 0.5
-            tol = max(10.0, max(w["h"], ln[0]["h"]) * 0.7)
-            if abs(wy_c - ly_c) <= tol:
-                ln.append(w)
-                placed = True
-                break
-        if not placed:
-            lines.append([w])
+        best_idx = -1
+        best_dist = float("inf")
+        start_r = max(0, len(rows) - 12)
+        for r_idx in range(len(rows) - 1, start_r - 1, -1):
+            dist = abs(wy_c - row_cys[r_idx])
+            ref_h = max(row_hs[r_idx], float(w["h"]), median_h * 0.5)
+            tol = max(4.0, ref_h * tol_ratio)
+            if dist <= tol and dist < best_dist:
+                best_dist = dist
+                best_idx = r_idx
+        if best_idx >= 0:
+            row = rows[best_idx]
+            row.append(w)
+            n = len(row)
+            row_cys[best_idx] = (row_cys[best_idx] * (n - 1) + wy_c) / n
+            if float(w["h"]) > row_hs[best_idx]:
+                row_hs[best_idx] = float(w["h"])
+        else:
+            rows.append([w])
+            row_cys.append(wy_c)
+            row_hs.append(float(w["h"]))
 
-    out_lines: list[str] = []
-    for ln in lines[:max_lines]:
-        ln.sort(key=lambda w: w["x"])
-        segs: list[list[dict[str, Any]]] = [[ln[0]]]
-        for prev, cur in zip(ln, ln[1:]):
+    # Sort visual rows strictly top-to-bottom by union top edge (then left edge)
+    row_entries: list[tuple[int, int, list[dict[str, Any]]]] = []
+    for row in rows:
+        row.sort(key=lambda w: (w["x"], w["y"]))
+        row_entries.append((min(w["y"] for w in row), row[0]["x"], row))
+    row_entries.sort(key=lambda item: (item[0], item[1]))
+
+    out: list[dict[str, Any]] = []
+    for line_idx, (_, _, row) in enumerate(row_entries):
+        r_hs = sorted(m["h"] for m in row)
+        row_med_h = float(r_hs[len(r_hs) // 2])
+        col_thresh = max(min_col_gap, int(round(row_med_h * col_ratio)))
+
+        segs: list[list[dict[str, Any]]] = [[row[0]]]
+        for prev, cur in zip(row, row[1:]):
             gap = cur["x"] - (prev["x"] + prev["w"])
-            if gap > max(48, prev["h"] * 3):
+            if gap > col_thresh:
                 segs.append([cur])
             else:
                 segs[-1].append(cur)
-        parts: list[str] = []
-        for seg in segs:
+
+        n_cols = len(segs)
+        for col_idx, seg in enumerate(segs):
             x0 = min(m["x"] for m in seg)
             y0 = min(m["y"] for m in seg)
             x1 = max(m["x"] + m["w"] for m in seg)
             y1 = max(m["y"] + m["h"] for m in seg)
-            cx = (x0 + x1) // 2
-            cy = (y0 + y1) // 2
-            txt = " ".join(m["text"] for m in seg)[:64]
-            parts.append(f'[{cx},{cy}] "{txt}"')
-        out_lines.append(" | ".join(parts))
+            bw, bh = max(1, x1 - x0), max(1, y1 - y0)
+            avg_conf = round(sum(m["conf"] for m in seg) / len(seg), 1)
+            out.append({
+                "text": " ".join(m["text"] for m in seg),
+                "bbox": [x0, y0, bw, bh],
+                "x": x0,
+                "y": y0,
+                "w": bw,
+                "h": bh,
+                "center": [x0 + bw // 2, y0 + bh // 2],
+                "conf": avg_conf,
+                "line_index": line_idx,
+                "column": col_idx,
+                "row_columns": n_cols,
+                "words": list(seg),
+            })
+    return out
+
+
+def find_ocr_line(
+    words_or_lines: list[Any],
+    query: str,
+    *,
+    min_similarity: float = 0.65,
+    y_tolerance_ratio: float = 0.6,
+    column_gap_ratio: float = 3.0,
+    min_column_gap_px: int = 48,
+) -> dict[str, Any] | None:
+    """Find the best matching OCR visual line via exact, prefix, substring, or fuzzy similarity lookup."""
+    if not isinstance(query, str):
+        return None
+    q_low = " ".join(query.strip().lower().split())
+    if not q_low or not words_or_lines:
+        return None
+
+    # Accept either pre-grouped ocr_lines dicts or raw word boxes
+    first = words_or_lines[0]
+    if (
+        isinstance(first, dict)
+        and "words" in first
+        and "bbox" in first
+        and isinstance(first.get("text"), str)
+    ):
+        lines = [ln for ln in words_or_lines if isinstance(ln, dict) and isinstance(ln.get("text"), str)]
+    else:
+        lines = group_ocr_lines(
+            words_or_lines,
+            y_tolerance_ratio=y_tolerance_ratio,
+            column_gap_ratio=column_gap_ratio,
+            min_column_gap_px=min_column_gap_px,
+        )
+    if not lines:
+        return None
+
+    q_norm = " ".join(_normalize_token(t) for t in q_low.split() if _normalize_token(t))
+    q_tokens = q_low.split()
+    n_qt = len(q_tokens)
+    sim_floor = max(0.0, min(1.0, float(min_similarity)))
+
+    best_rank = -1.0
+    best_line: dict[str, Any] | None = None
+    best_kind = ""
+
+    for ln in lines:
+        cand_low = " ".join(ln["text"].strip().lower().split())
+        if not cand_low:
+            continue
+        cand_norm = " ".join(_normalize_token(t) for t in cand_low.split() if _normalize_token(t))
+        score = -1.0
+        kind = ""
+
+        if cand_low == q_low or (q_norm and cand_norm == q_norm):
+            score = 100.0
+            kind = "exact"
+        elif cand_low.startswith(q_low) or (q_norm and cand_norm.startswith(q_norm)):
+            score = 90.0 + (len(q_low) / max(1, len(cand_low))) * 5.0
+            kind = "prefix"
+        elif q_low in cand_low or (q_norm and q_norm in cand_norm):
+            score = 75.0 + (len(q_low) / max(1, len(cand_low))) * 10.0
+            kind = "substring"
+        else:
+            sim = difflib.SequenceMatcher(None, q_low, cand_low).ratio()
+            cand_tokens = cand_low.split()
+            if n_qt < len(cand_tokens):
+                for i in range(0, len(cand_tokens) - n_qt + 1):
+                    span = " ".join(cand_tokens[i : i + n_qt])
+                    s_span = difflib.SequenceMatcher(None, q_low, span).ratio()
+                    if s_span > sim:
+                        sim = s_span
+            if sim >= sim_floor:
+                score = sim * 70.0
+                kind = "fuzzy"
+
+        if score >= 0.0:
+            conf = float(ln.get("conf", 0.0) or 0.0)
+            rank = score + (conf * 0.01 if math.isfinite(conf) else 0.0)
+            if rank > best_rank:
+                best_rank = rank
+                best_line = ln
+                best_kind = kind
+
+    if best_line is None:
+        return None
+    out = dict(best_line)
+    out["match_type"] = best_kind
+    out["score"] = round(best_rank, 2)
+    return out
+
+
+def format_ocr_lines(lines: list[dict[str, Any]], *, max_lines: int = 60) -> str:
+    """Format grouped OCR lines as `[x,y,w,h] "Line text"` entries."""
+    if not lines:
+        return "(no text detected)"
+    out_lines: list[str] = []
+    for ln in lines[:max_lines]:
+        bx, by, bw, bh = ln["bbox"]
+        txt = ln["text"][:96]
+        out_lines.append(f'[{bx},{by},{bw},{bh}] "{txt}"')
     if len(lines) > max_lines:
         out_lines.append(f"... (+{len(lines) - max_lines} more lines)")
+    return "\n".join(out_lines)
+
+
+def format_ocr_compact(words: list[dict[str, Any]], *, max_lines: int = 60) -> str:
+    """Format OCR word boxes into compact clickable phrases: `[cx,cy] "Phrase"`."""
+    grouped = group_ocr_lines(words, y_tolerance_ratio=0.7, column_gap_ratio=3.0, min_column_gap_px=48)
+    if not grouped:
+        return "(no text detected)"
+    rows: list[list[dict[str, Any]]] = []
+    last_row_idx = -1
+    for seg in grouped:
+        r_idx = seg["line_index"]
+        if r_idx != last_row_idx:
+            rows.append([seg])
+            last_row_idx = r_idx
+        else:
+            rows[-1].append(seg)
+
+    out_lines: list[str] = []
+    for row in rows[:max_lines]:
+        parts = [f'[{seg["center"][0]},{seg["center"][1]}] "{seg["text"][:64]}"' for seg in row]
+        out_lines.append(" | ".join(parts))
+    if len(rows) > max_lines:
+        out_lines.append(f"... (+{len(rows) - max_lines} more lines)")
     return "\n".join(out_lines)
 
 
@@ -1004,6 +1192,36 @@ class FastOCR:
     def find_text(self, frame, query: str) -> dict[str, Any] | None:
         words = self.scan_frame(frame)
         return match_ocr_phrase(words, query)
+
+    def scan_lines(
+        self,
+        frame,
+        *,
+        min_conf: float = 35.0,
+        y_tolerance_ratio: float = 0.6,
+        column_gap_ratio: float = 3.0,
+        min_column_gap_px: int = 48,
+    ) -> list[dict[str, Any]]:
+        """Extract reading-order visual OCR lines (with multi-column splitting) from a Frame."""
+        words = self.scan_frame(frame, min_conf=min_conf)
+        return group_ocr_lines(
+            words,
+            y_tolerance_ratio=y_tolerance_ratio,
+            column_gap_ratio=column_gap_ratio,
+            min_column_gap_px=min_column_gap_px,
+        )
+
+    def find_line(
+        self,
+        frame,
+        query: str,
+        *,
+        min_conf: float = 35.0,
+        min_similarity: float = 0.65,
+    ) -> dict[str, Any] | None:
+        """Scan a Frame and locate the best exact/substring/fuzzy matching visual OCR line."""
+        lines = self.scan_lines(frame, min_conf=min_conf)
+        return find_ocr_line(lines, query, min_similarity=min_similarity)
 
 
 def _run_worker_main(workers: int, mem_fd: int) -> int:
