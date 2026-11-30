@@ -217,7 +217,7 @@ def _redacted_path_tag(raw_path: str) -> str:
 def collect_doctor_report(
     *,
     server_name: str = "computer-use",
-    server_version: str = "2.11.0",
+    server_version: str = "2.12.0",
     platform_name: str | None = None,
     python_version: tuple[int, int, int] | None = None,
     env: Mapping[str, str] | None = None,

@@ -2,6 +2,25 @@
 
 All notable changes to `computer-use` are documented here.
 
+## [2.12.0] - 2026-11-30
+
+### Multi-branch `wait_any`, `assert_text`, and `--trace-stats` analytics (#26)
+
+- Added `wait_any` (`texts`, `click`, `offset_x`/`offset_y`, `button`, `count`, `double`, `case_sensitive`, `area`, `timeout_ms`, `poll_ms`) and `assert_text` (`text`, `present`, `timeout_ms`, `poll_ms`, `case_sensitive`, `area`) step ops to `desktop_act` across foreground, background, AX, and diff-cropped OCR paths, wired into `validate_act_steps()`, `dry_run`, and `--schema`.
+- Added `--trace-stats <trace.jsonl>` (and `--json`) via `scripts/trace_stats.py` (`analyze_trace_file()`, `compute_percentile()`, `format_trace_stats_text()`, `run_trace_stats()`) to compute per-op counts, error rates, p50/p95/max latencies, malformed line detection, and redaction checks without booting `MCPServer`.
+
+### Multi-occurrence and spatial-anchor text matching (#27)
+
+- Added `match_all_ocr_phrases()`, `filter_candidates_near()`, `select_spatial_match()`, `select_ocr_match()`, `validate_occurrence()`, `normalize_near_spec()`, and `FastOCR.find_all_text()` in `scripts/fast_ocr.py`, sorting candidates in reading order, preferring exact matches over substrings, supporting non-zero 1-based and negative `occurrence` indices, and enforcing directional `near` filters (`any`, `right`, `left`, `below`, `above`) with `max_dist` bounds and bounding-box row/column alignment.
+- Wired `occurrence` and `near` through `click`, `hover`/`move`, `type`, `click_and_type`, `wait`, `wait_and_click`, `wait_any`, `assert_text` (foreground, background, AX, and OCR), and `desktop_observe` (`MATCH:` output line), returning match metadata (`occurrence_count`, `selected_index`, `anchor_pos`, `anchor_text`, `near_direction`, `distance_px`) and validating both fields in `validate_act_steps()`, `dry_run`, `--replay-dry-run`, and `--schema`.
+
+### Optional/retry step resilience and `--check-policy` CLI (#28)
+
+- Added per-step `optional: true` and bounded `retry` (`attempts` 1..5, `delay_ms` 0..2000) to `desktop_act` across foreground, background, and `repeat` substeps via `TargetNotFoundError` and `_exec_step_resilient()`: skipped optional steps report `ok: true` with `skipped_optional: true` and continue the batch, while retried steps record `attempts_used`. `PolicyViolationError` and validation errors never retry and never get swallowed by `optional: true`.
+- Tracked `skipped_optional_steps` and `retried_steps` across `--trace-stats` and `--replay-dry-run`.
+- Added fast non-destructive CLI `--check-policy <target> [--kind app|command|url] [--json]` in `scripts/policy.py` and `scripts/computer_use_mcp.py` (exit 0 allowed, exit 2 denied, without booting `MCPServer`), covering app names, launch commands (shell-wrapper spoofing, Windows paths, macOS `.app` bundles), and URLs (host-only allow matching, full-URL deny matching).
+- Expanded the cross-platform test suite to 198 tests passing with zero warnings under `python3 -W error`.
+
 ## [2.11.0] - 2026-11-30
 
 ### Multi-region visual diff bounding boxes and spatial OCR line grouping (#22)
