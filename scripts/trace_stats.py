@@ -20,7 +20,7 @@ from typing import Any, Mapping
 from policy import extract_command_basename
 
 _ALWAYS_REDACT_KEYS = frozenset({"value", "type_text", "clipboard", "password", "secret", "token"})
-_TEXT_REDACT_OPS = frozenset({"type", "click_and_type"})
+_TEXT_REDACT_OPS = frozenset({"type", "click_and_type", "assert_clipboard"})
 _REDACTED_MARKER_RE = re.compile(r"^<redacted:\d+ chars>$")
 _AUDIT_REDACTED_MARKER_RE = re.compile(r"^<(?:redacted:)?\d+ chars>$")
 _AUDIT_LONG_TEXT_LIMIT = 40
@@ -1388,3 +1388,337 @@ def write_json_atomic(out_path: str, payload: Any) -> None:
                 os.unlink(tmp_path)
             except OSError:
                 pass
+
+
+def write_jsonl_atomic(out_path: str, records: list[dict[str, Any]]) -> None:
+    """Atomically write compact JSONL records to out_path via same-directory temp file + os.replace."""
+    target = os.path.abspath(out_path)
+    if os.path.isdir(target):
+        raise IsADirectoryError(f"Output path is a directory: {out_path}")
+    parent = os.path.dirname(target)
+    if parent and not os.path.isdir(parent):
+        os.makedirs(parent, exist_ok=True)
+    body = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in records)
+    data = body.encode("utf-8")
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=parent or ".",
+            prefix=".computer-use-filter-",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def parse_op_filter(raw_ops: list[str] | tuple[str, ...] | str | None) -> tuple[str, ...]:
+    """Parse repeatable or comma-separated --op filter strings into deduplicated lowercase names."""
+    if raw_ops is None:
+        return ()
+    items = [raw_ops] if isinstance(raw_ops, str) else list(raw_ops)
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        for part in item.split(","):
+            name = part.strip().lower()
+            if name and name not in seen:
+                seen.add(name)
+                out.append(name)
+    return tuple(out)
+
+
+def _redact_trace_obj(
+    obj: Any,
+    *,
+    inherited_op: str = "",
+    inherited_tool: str = "",
+    _depth: int = 0,
+) -> tuple[Any, int]:
+    """Recursively enforce redaction on any trace record/args object, returning (sanitized, fixed_count)."""
+    if _depth > 16:
+        return obj, 0
+    if isinstance(obj, dict):
+        raw_tool = obj.get("tool")
+        cur_tool = str(raw_tool).strip().lower() if isinstance(raw_tool, str) and raw_tool.strip() else inherited_tool
+        raw_op = obj.get("op") if obj.get("op") is not None else obj.get("action")
+        cur_op = str(raw_op).strip().lower() if isinstance(raw_op, str) and raw_op.strip() else inherited_op
+        out: dict[str, Any] = {}
+        fixed = 0
+        for k, v in obj.items():
+            kl = str(k).lower()
+            is_sensitive = (v is not None) and (
+                kl in _ALWAYS_REDACT_KEYS
+                or (
+                    kl == "text"
+                    and (
+                        cur_op in _TEXT_REDACT_OPS
+                        or (cur_tool == "desktop_clipboard" and cur_op == "set")
+                    )
+                )
+            )
+            if is_sensitive:
+                if isinstance(v, str) and _AUDIT_REDACTED_MARKER_RE.match(v):
+                    out[k] = v
+                else:
+                    out[k] = f"<redacted:{len(str(v))} chars>"
+                    fixed += 1
+            elif isinstance(v, (dict, list)):
+                child, c_fixed = _redact_trace_obj(
+                    v, inherited_op=cur_op, inherited_tool=cur_tool, _depth=_depth + 1,
+                )
+                out[k] = child
+                fixed += c_fixed
+            else:
+                out[k] = v
+        return out, fixed
+    if isinstance(obj, list):
+        out_list: list[Any] = []
+        fixed = 0
+        for item in obj:
+            child, c_fixed = _redact_trace_obj(
+                item, inherited_op=inherited_op, inherited_tool=inherited_tool, _depth=_depth + 1,
+            )
+            out_list.append(child)
+            fixed += c_fixed
+        return out_list, fixed
+    return obj, 0
+
+
+def _collect_record_ops(obj: Any, out: set[str], *, _depth: int = 0) -> None:
+    if _depth > 16:
+        return
+    if isinstance(obj, dict):
+        for k in ("tool", "op", "action"):
+            val = obj.get(k)
+            if isinstance(val, str) and val.strip():
+                out.add(val.strip().lower())
+        args_obj = obj.get("args")
+        if isinstance(args_obj, dict):
+            _collect_record_ops(args_obj, out, _depth=_depth + 1)
+        steps_obj = obj.get("steps")
+        if isinstance(steps_obj, list):
+            for st in steps_obj:
+                _collect_record_ops(st, out, _depth=_depth + 1)
+    elif isinstance(obj, list):
+        for item in obj:
+            _collect_record_ops(item, out, _depth=_depth + 1)
+
+
+def _record_is_error(rec: Mapping[str, Any]) -> bool:
+    if rec.get("ok") is False or rec.get("policy_denied") is True or bool(rec.get("error")):
+        return True
+    steps = rec.get("steps")
+    if isinstance(steps, list):
+        for st in steps:
+            if isinstance(st, Mapping) and (
+                st.get("ok") is False or st.get("policy_denied") is True or bool(st.get("error"))
+            ):
+                return True
+    return False
+
+
+def _record_duration_ms(rec: Mapping[str, Any]) -> float | None:
+    dur = _extract_duration_ms(rec)
+    if dur is not None:
+        return dur
+    steps = rec.get("steps")
+    if isinstance(steps, list):
+        step_durs = [d for st in steps if isinstance(st, Mapping) and (d := _extract_duration_ms(st)) is not None]
+        if step_durs:
+            return max(step_durs)
+    return None
+
+
+def filter_trace_file(
+    trace_path: str,
+    *,
+    ops: list[str] | tuple[str, ...] | str | None = None,
+    errors_only: bool = False,
+    min_ms: float | None = None,
+    max_bytes: int = MAX_EXPORT_TRACE_BYTES,
+) -> dict[str, Any]:
+    """Filter a bounded JSONL trace file by op/tool, errors, and min latency while enforcing redaction."""
+    if min_ms is not None:
+        if isinstance(min_ms, bool) or not isinstance(min_ms, (int, float)) or not math.isfinite(float(min_ms)) or float(min_ms) < 0.0:
+            raise ValueError(f"min_ms must be a finite number >= 0, got {min_ms!r}")
+    op_list = parse_op_filter(ops)
+    op_set = set(op_list)
+    filters_meta = {
+        "ops": list(op_list),
+        "errors_only": bool(errors_only),
+        "min_ms": float(min_ms) if min_ms is not None else None,
+    }
+
+    try:
+        st = os.stat(trace_path)
+        if not stat.S_ISREG(st.st_mode):
+            return {
+                "ok": False,
+                "trace_path": trace_path,
+                "total_records": 0,
+                "matched_records": 0,
+                "dropped_records": 0,
+                "redacted_fields_fixed": 0,
+                "filters": filters_meta,
+                "records": [],
+                "errors": [f"Trace path is not a regular file: {trace_path}"],
+            }
+        if st.st_size > max_bytes:
+            return {
+                "ok": False,
+                "trace_path": trace_path,
+                "total_records": 0,
+                "matched_records": 0,
+                "dropped_records": 0,
+                "redacted_fields_fixed": 0,
+                "filters": filters_meta,
+                "records": [],
+                "errors": [f"Trace file exceeds maximum allowed size of {max_bytes} bytes ({st.st_size} bytes)"],
+            }
+        with open(trace_path, "rb") as fh:
+            raw_bytes = fh.read(max_bytes + 1)
+        if len(raw_bytes) > max_bytes:
+            return {
+                "ok": False,
+                "trace_path": trace_path,
+                "total_records": 0,
+                "matched_records": 0,
+                "dropped_records": 0,
+                "redacted_fields_fixed": 0,
+                "filters": filters_meta,
+                "records": [],
+                "errors": [f"Trace file exceeds maximum allowed size of {max_bytes} bytes"],
+            }
+        text = raw_bytes.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return {
+            "ok": False,
+            "trace_path": trace_path,
+            "total_records": 0,
+            "matched_records": 0,
+            "dropped_records": 0,
+            "redacted_fields_fixed": 0,
+            "filters": filters_meta,
+            "records": [],
+            "errors": [f"Failed to read trace file: {exc}"],
+        }
+
+    total_records = 0
+    matched: list[dict[str, Any]] = []
+    errors: list[str] = []
+    fixed_total = 0
+
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError as exc:
+            errors.append(f"line {lineno}: invalid JSON ({exc.msg})")
+            continue
+        if not isinstance(rec, dict):
+            errors.append(f"line {lineno}: record must be a JSON object")
+            continue
+
+        total_records += 1
+        sanitized, fixed = _redact_trace_obj(rec)
+        fixed_total += fixed
+
+        if op_set:
+            rec_ops: set[str] = set()
+            _collect_record_ops(sanitized, rec_ops)
+            if not (rec_ops & op_set):
+                continue
+        if errors_only and not _record_is_error(sanitized):
+            continue
+        if min_ms is not None:
+            dur = _record_duration_ms(sanitized)
+            if dur is None or dur < float(min_ms):
+                continue
+        matched.append(sanitized)
+
+    if errors:
+        return {
+            "ok": False,
+            "trace_path": trace_path,
+            "total_records": total_records,
+            "matched_records": len(matched),
+            "dropped_records": total_records - len(matched),
+            "redacted_fields_fixed": fixed_total,
+            "filters": filters_meta,
+            "records": [],
+            "errors": errors,
+        }
+
+    return {
+        "ok": True,
+        "trace_path": trace_path,
+        "total_records": total_records,
+        "matched_records": len(matched),
+        "dropped_records": total_records - len(matched),
+        "redacted_fields_fixed": fixed_total,
+        "filters": filters_meta,
+        "records": matched,
+        "errors": [],
+    }
+
+
+def run_filter_trace(
+    trace_path: str,
+    *,
+    ops: list[str] | tuple[str, ...] | str | None = None,
+    errors_only: bool = False,
+    min_ms: float | None = None,
+    out_path: str | None = None,
+    as_json: bool = False,
+) -> int:
+    """Filter a JSONL trace file and emit JSONL or summary JSON (to stdout or atomic --out)."""
+    report = filter_trace_file(trace_path, ops=ops, errors_only=errors_only, min_ms=min_ms)
+    if not report["ok"]:
+        if as_json:
+            print(json.dumps(report, indent=2))
+        else:
+            for err in report["errors"]:
+                print(f"Error: {err}", file=sys.stderr)
+        return 1
+
+    records = report["records"]
+    if out_path is not None:
+        try:
+            write_jsonl_atomic(out_path, records)
+        except OSError as exc:
+            err_msg = f"Failed to write filtered trace to {out_path}: {exc}"
+            if as_json:
+                print(json.dumps({"ok": False, "trace_path": trace_path, "out_path": out_path, "errors": [err_msg]}, indent=2))
+            else:
+                print(f"Error: {err_msg}", file=sys.stderr)
+            return 1
+        if as_json:
+            summary = {k: v for k, v in report.items() if k != "records"}
+            summary["out_path"] = out_path
+            print(json.dumps(summary, indent=2))
+        else:
+            print(f"Filtered {report['matched_records']}/{report['total_records']} record(s) from {trace_path} to {out_path}")
+        return 0
+
+    if as_json:
+        print(json.dumps(report, indent=2))
+    else:
+        for r in records:
+            print(json.dumps(r, separators=(",", ":")))
+    return 0

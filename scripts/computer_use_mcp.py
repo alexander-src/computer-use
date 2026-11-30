@@ -92,13 +92,17 @@ from trace_stats import (
     compute_percentile as compute_percentile,
     diff_trace_files as diff_trace_files,
     extract_steps_from_trace as extract_steps_from_trace,
+    filter_trace_file as filter_trace_file,
     format_audit_summary_text as format_audit_summary_text,
     format_trace_diff_text as format_trace_diff_text,
     format_trace_stats_text as format_trace_stats_text,
+    parse_op_filter as parse_op_filter,
     run_audit_summary as run_audit_summary,
     run_diff_traces as run_diff_traces,
+    run_filter_trace as run_filter_trace,
     run_trace_stats as run_trace_stats,
     write_json_atomic as write_json_atomic,
+    write_jsonl_atomic as write_jsonl_atomic,
 )
 from uinput_driver import _split_combo_tokens
 
@@ -204,12 +208,12 @@ _AUDIT_DEFAULT_MAX_BYTES = 5 * 1024 * 1024  # 5 MiB
 _AUDIT_DEFAULT_BACKUPS = 3
 
 _FOREGROUND_ACT_OPS = frozenset({
-    "click", "click_and_type", "wait_and_click", "wait_any", "assert_text", "assert_gone", "assert_window", "open_url", "keys", "repeat",
+    "click", "click_and_type", "wait_and_click", "wait_any", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "open_url", "keys", "repeat",
     "move", "hover", "drag", "scroll", "type", "key", "hotkey", "press",
     "ax_action", "focus", "window", "launch", "wait", "screenshot",
 })
 _BACKGROUND_ACT_OPS = frozenset({
-    "click", "click_and_type", "wait_and_click", "wait_any", "assert_text", "assert_gone", "assert_window", "keys", "repeat",
+    "click", "click_and_type", "wait_and_click", "wait_any", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "keys", "repeat",
     "move", "hover", "drag", "scroll", "type", "key", "hotkey", "press",
     "launch", "wait", "screenshot",
 })
@@ -226,7 +230,7 @@ _MAX_STEP_RETRY_DELAY_MS = 2000
 _DEFAULT_STEP_RETRY_DELAY_MS = 100
 _TRACE_SCHEMA_VERSION = 1
 _TRACE_ALWAYS_REDACT_KEYS = frozenset({"value", "type_text", "clipboard", "password", "secret", "token"})
-_TRACE_TEXT_REDACT_OPS = frozenset({"type", "click_and_type"})
+_TRACE_TEXT_REDACT_OPS = frozenset({"type", "click_and_type", "assert_clipboard"})
 
 _OPTIONAL_SKIP_SUBSTRINGS = (
     "not found",
@@ -332,6 +336,31 @@ def normalize_assert_window_spec(step: dict[str, Any]) -> dict[str, Any]:
     return {
         "app": app_q,
         "title": title_q,
+        "absent": absent_flag,
+        "case_sensitive": cs_flag,
+        "match": match_mode,
+    }
+
+
+def normalize_assert_clipboard_spec(step: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize assert_clipboard parameters (text, match/exact/regex, case_sensitive, absent)."""
+    raw_q = step.get("text")
+    if not isinstance(raw_q, str) or not raw_q.strip():
+        raise ValueError("assert_clipboard requires a non-empty 'text' string")
+
+    raw_absent = step.get("absent")
+    if raw_absent is not None and not isinstance(raw_absent, bool):
+        raise ValueError(f"assert_clipboard 'absent' must be a boolean, got {type(raw_absent).__name__}")
+    absent_flag = bool(raw_absent) if raw_absent is not None else False
+
+    raw_cs = step.get("case_sensitive")
+    if raw_cs is not None and not isinstance(raw_cs, bool):
+        raise ValueError(f"assert_clipboard 'case_sensitive' must be a boolean, got {type(raw_cs).__name__}")
+    cs_flag = bool(raw_cs) if raw_cs is not None else False
+
+    match_mode = normalize_assert_match_mode(step, pattern=raw_q, case_sensitive=cs_flag)
+    return {
+        "text": raw_q,
         "absent": absent_flag,
         "case_sensitive": cs_flag,
         "match": match_mode,
@@ -1000,6 +1029,13 @@ def validate_act_steps(
                         entry["app"] = wspec["app"]
                     if wspec["title"] is not None:
                         entry["title"] = wspec["title"]
+                elif op == "assert_clipboard":
+                    cspec = normalize_assert_clipboard_spec(raw_step)
+                    entry.update({
+                        "chars": len(cspec["text"]),
+                        "absent": cspec["absent"],
+                        "match": cspec["match"],
+                    })
                 elif op == "open_url":
                     raw_url = raw_step.get("url")
                     if not isinstance(raw_url, str) or not raw_url.strip():
@@ -1476,9 +1512,14 @@ class DesktopEngine:
         if _depth > 16:
             return "<max-depth>"
         if isinstance(obj, dict):
+            step_op = str(obj.get("op") or obj.get("action") or "").strip().lower()
             out: dict[str, Any] = {}
             for k, v in obj.items():
-                if k in cls._AUDIT_REDACT_KEYS and isinstance(v, str) and len(v) > 40:
+                if (
+                    k in cls._AUDIT_REDACT_KEYS
+                    and isinstance(v, str)
+                    and (len(v) > 40 or (k == "text" and step_op == "assert_clipboard"))
+                ):
                     out[k] = f"<{len(v)} chars>"
                 else:
                     out[k] = cls._sanitize_audit_args(v, _depth + 1)
@@ -2354,6 +2395,43 @@ class DesktopEngine:
         raise AssertionError(
             f"assert_window failed: expected window matching {criteria} (match={match_mode!r}, case_sensitive={cs}) "
             f"to be present, but found 0 matching windows among {len(all_windows)} open window(s)"
+        )
+
+    def _run_assert_clipboard(self, step: dict[str, Any]) -> dict[str, Any]:
+        """Instant non-destructive clipboard content assertion (zero sleep, never leaks clipboard text)."""
+        spec = normalize_assert_clipboard_spec(step)
+        pattern: str = spec["text"]
+        expect_absent: bool = spec["absent"]
+        cs: bool = spec["case_sensitive"]
+        match_mode: str = spec["match"]
+
+        flags = 0 if cs else re.IGNORECASE
+        rx = re.compile(pattern, flags) if match_mode == "regex" else None
+        raw_clip = self.clipboard.get_text()
+        clip_text = "" if raw_clip is None else str(raw_clip)
+        clip_len = len(clip_text)
+
+        matched = self._window_field_matches(
+            clip_text,
+            pattern,
+            match_mode=match_mode,
+            case_sensitive=cs,
+            compiled_rx=rx,
+        )
+
+        if expect_absent:
+            if not matched:
+                return {"absent": True, "match": match_mode, "length": clip_len}
+            raise AssertionError(
+                f"assert_clipboard failed: clipboard (length={clip_len}) unexpectedly matched forbidden pattern "
+                f"(match={match_mode!r}, case_sensitive={cs})"
+            )
+
+        if matched:
+            return {"matched": True, "match": match_mode, "length": clip_len}
+        raise AssertionError(
+            f"assert_clipboard failed: clipboard (length={clip_len}) did not match expected pattern "
+            f"(match={match_mode!r}, case_sensitive={cs})"
         )
 
     def _find_text_match(
@@ -3956,7 +4034,7 @@ class DesktopEngine:
                     break
 
             op = str(raw_step.get("op") or raw_step.get("action") or "").lower()
-            if op not in ("wait", "assert_text", "assert_gone", "assert_window", "screenshot") and not (
+            if op not in ("wait", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "screenshot") and not (
                 op == "wait_any" and not _opt_bool(raw_step.get("click"), False)
             ):
                 had_mutation = True
@@ -4544,6 +4622,8 @@ class DesktopEngine:
             return self._run_assert_gone(step, None, background=True), extra_images
         if op == "assert_window":
             return self._run_assert_window(step), extra_images
+        if op == "assert_clipboard":
+            return self._run_assert_clipboard(step), extra_images
         if op in ("move", "hover"):
             pt = self.resolve_point(step, required=True, background=True)
             match_meta = dict(self._last_match_meta or {})
@@ -4981,6 +5061,9 @@ class DesktopEngine:
 
         if op == "assert_window":
             return self._run_assert_window(step), extra_images, active_win
+
+        if op == "assert_clipboard":
+            return self._run_assert_clipboard(step), extra_images, active_win
 
         if op == "open_url":
             url = str(step.get("url") or "").strip()
@@ -5463,7 +5546,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Execute batched desktop actions with a non-blocking 120Hz cyan AI cursor + click ripples (preserving "
             "your physical mouse). Chain full workflows in ONE call using launch, focus, open_url, wait_and_click, "
-            "wait_any, assert_text, assert_gone, assert_window, click_and_type, click(text=...), keys, repeat, and wait(change=true, timeout_ms=800). "
+            "wait_any, assert_text, assert_gone, assert_window, assert_clipboard, click_and_type, click(text=...), keys, repeat, and wait(change=true, timeout_ms=800). "
             "Text targets resolve locally via AX + 8-thread parallel OCR; pass observe='none' on intermediate bursts."
         ),
         "inputSchema": {
@@ -5472,12 +5555,13 @@ TOOLS: list[dict[str, Any]] = [
                 "steps": {
                     "type": "array",
                     "description": (
-                        "Ordered steps. Ops: click, click_and_type, wait_and_click, wait_any, assert_text, assert_gone, assert_window, open_url, "
+                        "Ordered steps. Ops: click, click_and_type, wait_and_click, wait_any, assert_text, assert_gone, assert_window, assert_clipboard, open_url, "
                         "keys, repeat, move/hover, drag, scroll, type, key/hotkey, ax_action, focus, window, launch, "
                         "wait, screenshot. Text targets support optional 'occurrence' (non-zero 1-based or negative index) "
                         "and 'near' (anchor string or {text, direction?: 'any'|'right'|'left'|'below'|'above', max_dist?}). "
                         "assert_gone verifies target text is absent (supports match: 'substring'|'exact'|'regex', exact, regex, case_sensitive, area, near, occurrence). "
                         "assert_window verifies window presence or absence by app and/or title (supports absent, match: 'substring'|'exact'|'regex', case_sensitive). "
+                        "assert_clipboard verifies clipboard content without leaking text (supports match: 'substring'|'exact'|'regex', exact, regex, case_sensitive, absent). "
                         "Any step also supports 'optional': true (skip target-not-found/timeout without bypassing policy) "
                         "and 'retry': 1..5 or {attempts: 1..5, delay_ms?: 0..2000}."
                     ),
@@ -6443,8 +6527,12 @@ def main() -> None:
     parser.add_argument("--validate-steps", metavar="STEPS_JSON", default=None, help="Preflight-validate a JSON step runbook (file path or '-' for stdin) against schema and active app policy (exit 0=valid, 2=invalid, 1=read/JSON error)")
     parser.add_argument("--audit-summary", metavar="AUDIT_JSONL", default=None, help="Summarize active and rotated JSONL audit logs with tool/op counts, policy denials, apps/windows touched, timestamp range, and redaction checks")
     parser.add_argument("--export-steps", metavar="TRACE_JSONL", default=None, help="Extract a validated replayable JSON workflow ({steps: [...]}) from a recorded JSONL trace without booting MCPServer")
-    parser.add_argument("--out", metavar="STEPS_JSON", default=None, help="Output file path for --export-steps (atomic write; defaults to stdout)")
-    parser.add_argument("--json", action="store_true", help="Emit structured JSON output for --selftest, --bench, --doctor, --check-policy, --validate-steps, --audit-summary, --export-steps, --replay-dry-run, --trace-stats, or --diff-traces")
+    parser.add_argument("--filter-trace", metavar="TRACE_JSONL", default=None, help="Filter a JSONL trace file by op/tool, errors, or latency without booting MCPServer")
+    parser.add_argument("--op", action="append", default=None, metavar="OP", help="Filter --filter-trace records by op or tool name (repeatable or comma-separated)")
+    parser.add_argument("--errors-only", action="store_true", help="Keep only failed/error records in --filter-trace")
+    parser.add_argument("--min-ms", type=float, default=None, metavar="MS", help="Keep only records with elapsed_ms >= MS in --filter-trace")
+    parser.add_argument("--out", metavar="PATH", default=None, help="Output file path for --export-steps or --filter-trace (atomic write; defaults to stdout)")
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON output for --selftest, --bench, --doctor, --check-policy, --validate-steps, --audit-summary, --export-steps, --filter-trace, --replay-dry-run, --trace-stats, or --diff-traces")
     parser.add_argument("--bench", action="store_true", help="Run non-destructive latency benchmarks")
     parser.add_argument("--replay-dry-run", metavar="TRACE_JSONL", default=None, help="Validate a recorded JSONL action trace file without executing actions")
     parser.add_argument("--trace-stats", metavar="TRACE_JSONL", default=None, help="Analyze a JSONL trace file for per-op counts, error rate, p50/p95/max duration_ms, malformed lines, and redaction integrity")
@@ -6457,8 +6545,20 @@ def main() -> None:
 
     if args.kind is not None and args.check_policy is None:
         parser.error("--kind requires --check-policy")
-    if args.out is not None and args.export_steps is None:
-        parser.error("--out requires --export-steps")
+    if args.out is not None and args.export_steps is None and args.filter_trace is None:
+        parser.error("--out requires --export-steps or --filter-trace")
+    if args.op is not None:
+        if args.filter_trace is None:
+            parser.error("--op requires --filter-trace")
+        if not parse_op_filter(args.op):
+            parser.error("--op must specify at least one non-empty op or tool name")
+    if args.errors_only and args.filter_trace is None:
+        parser.error("--errors-only requires --filter-trace")
+    if args.min_ms is not None:
+        if args.filter_trace is None:
+            parser.error("--min-ms requires --filter-trace")
+        if not math.isfinite(args.min_ms) or args.min_ms < 0.0:
+            parser.error("--min-ms must be a finite number >= 0")
     if args.fail_on_regression and args.diff_traces is None:
         parser.error("--fail-on-regression requires --diff-traces")
     if args.latency_threshold_pct is not None:
@@ -6477,15 +6577,16 @@ def main() -> None:
             args.validate_steps is not None,
             args.audit_summary is not None,
             args.export_steps is not None,
+            args.filter_trace is not None,
             args.replay_dry_run is not None,
             args.trace_stats is not None,
             args.diff_traces is not None,
         )
     )
     if args.json and json_modes == 0 and not args.schema:
-        parser.error("--json requires --selftest, --bench, --doctor, --check-policy, --validate-steps, --audit-summary, --export-steps, --replay-dry-run, --trace-stats, or --diff-traces")
+        parser.error("--json requires --selftest, --bench, --doctor, --check-policy, --validate-steps, --audit-summary, --export-steps, --filter-trace, --replay-dry-run, --trace-stats, or --diff-traces")
     if args.json and (json_modes + (1 if args.schema else 0)) > 1:
-        parser.error("--json cannot combine --selftest, --bench, --doctor, --check-policy, --validate-steps, --audit-summary, --export-steps, --replay-dry-run, --trace-stats, and --diff-traces")
+        parser.error("--json cannot combine --selftest, --bench, --doctor, --check-policy, --validate-steps, --audit-summary, --export-steps, --filter-trace, --replay-dry-run, --trace-stats, and --diff-traces")
 
     diff_threshold = DEFAULT_LATENCY_THRESHOLD_PCT if args.latency_threshold_pct is None else args.latency_threshold_pct
 
@@ -6496,6 +6597,7 @@ def main() -> None:
         or args.validate_steps is not None
         or args.audit_summary is not None
         or args.export_steps is not None
+        or args.filter_trace is not None
         or args.replay_dry_run is not None
         or args.trace_stats is not None
         or args.diff_traces is not None
@@ -6519,6 +6621,15 @@ def main() -> None:
             rc |= run_audit_summary(args.audit_summary, as_json=args.json)
         if args.export_steps is not None:
             rc |= run_export_steps(args.export_steps, out_path=args.out, as_json=args.json)
+        if args.filter_trace is not None:
+            rc |= run_filter_trace(
+                args.filter_trace,
+                ops=args.op,
+                errors_only=args.errors_only,
+                min_ms=args.min_ms,
+                out_path=args.out,
+                as_json=args.json,
+            )
         if args.replay_dry_run is not None:
             rc |= run_replay_dry_run(args.replay_dry_run, as_json=args.json)
         if args.trace_stats is not None:
@@ -6553,6 +6664,15 @@ def main() -> None:
             rc |= run_audit_summary(args.audit_summary, as_json=args.json)
         if args.export_steps is not None:
             rc |= run_export_steps(args.export_steps, out_path=args.out, as_json=args.json)
+        if args.filter_trace is not None:
+            rc |= run_filter_trace(
+                args.filter_trace,
+                ops=args.op,
+                errors_only=args.errors_only,
+                min_ms=args.min_ms,
+                out_path=args.out,
+                as_json=args.json,
+            )
         if args.replay_dry_run is not None:
             rc |= run_replay_dry_run(args.replay_dry_run, as_json=args.json)
         if args.trace_stats is not None:
