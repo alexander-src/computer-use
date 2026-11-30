@@ -2,6 +2,37 @@
 
 All notable changes to `computer-use` are documented here.
 
+## [2.9.0] - 2026-11-30
+
+### OCR concurrency, worker timeouts, and HiDPI matching (#12)
+
+- Added bounded IPC read timeouts to `_IsolatedOCRClient.start()` and `scan_gray()`, killing wedged OCR workers on timeout and restarting once cleanly before falling back to in-process `libtesseract`.
+- Serialized `FastOCR.scan_frame()` and `FastOCR.close()` with `_scan_lock` so teardown never frees Tesseract handles while an OCR scan is active.
+- Replaced sparse frame cache sampling with a `160x90` `blake2b` frame fingerprint including origin, dimensions, scale, and `min_conf`, and scaled strip overlap and source DPI by `frame.scale`.
+- Made `match_ocr_phrase()` punctuation-safe when matching multi-word labels containing punctuation or symbols.
+
+### Overlay diff masking and multi-monitor HiDPI framing (#13)
+
+- Stopped `CursorOverlay.active_dirty_rect()` from reporting stale rects when the overlay backend is unavailable, headless, disabled, dead, or capture-excluded via Windows `WDA_EXCLUDEFROMCAPTURE`, preventing pixel diffs over clicked buttons from being masked out.
+- Checked full rectangle containment of `active_after` inside `obs_frame` in `DesktopEngine.tool_act()`, recapturing the active window when focus moves outside `obs_frame`, and switched `_crop_frame_logical()` (and `observe="crop_changed"`) to `math.floor`/`math.ceil` for fractional HiDPI scales.
+- Returned `changed_pct=100.0` on `(origin_x, origin_y)` or `scale` mismatches in `diff_frames()` across Linux, Windows, and macOS, and included `scale` in `diff_from_last()` rect keys.
+- Derived HiDPI scale and scaled `spectacle`/`scrot` post-crops in `ScreenCapture._capture_cli()`, switched `WinScreenCapture.encode()` to `frame.logical_width`/`frame.logical_height` for overlay scaling and metadata, and computed unclamped right/bottom edges before clamping `x0`/`y0` in `WinBackgroundSession.capture()`.
+
+### Lifecycle safety, hot-reload rollback, and resource hygiene (#14)
+
+- Pre-validated changed `.py` files with `compile()` inside `MCPServer._maybe_hot_reload()` before calling `DesktopEngine.shutdown()` and preserved prior `mtimes` on failure so transient syntax errors during edits do not shut down the running server.
+- Added idempotent `close()` methods to `ScreenCapture`, `WinScreenCapture`, and `MacScreenCapture` (releasing TurboJPEG and GDI+ handles) and wired `self.capture.close()` into `DesktopEngine.shutdown()`.
+- Replaced strong `atexit.register(self.close/stop)` references with weakref callbacks that unregister on `close()`/`stop()` across `a11y`, `capture`, `cursor_overlay`, `fast_ocr`, `linux_bg`, `uinput_driver`, `win32_backend`, and `macos_backend`.
+- Scoped quick-screenshot temp files by PID (`computer-use-last-{uid}-{pid}.jpg`) using `O_NOFOLLOW` where supported and unlinked the session file in `DesktopEngine.shutdown()`.
+- Pruned expired TTL entries in `A11yTree._sparse_cache`, reaped exited child processes in `LinuxBackgroundSession.launch()` and `status()`, and populated `MacA11yTree._ref_map` and `_ref_to_elem` for all live elements before applying `find` filters.
+
+### Key combo parsing, JSON null coercion, and benchmark JSON (#15)
+
+- Fixed `_split_combo_tokens()` so literal space (`" "`, `"ctrl+ "`, `["ctrl", " "]`), spaced `"+"` (`"ctrl + +"`), and nested combo tokens inside lists parse consistently across Linux, X11, Windows, and macOS.
+- Added `_opt_int()`, `_opt_float()`, `_opt_bool()`, and `_opt_str()` coercion helpers across MCP tool handlers and step executors so explicit JSON `null` falls back to defaults while invalid non-null values still raise clear errors.
+- Added `FastOCR.tessdata_fast` and `FastOCR.clear_cache()`, exposed `keyboard_layout` and `ocr_tessdata_fast` in `desktop_status`, benchmarked both uncached and cached OCR in `run_bench()`, and added `--bench --json` CLI output.
+- Expanded the cross-platform unit test suite to 116 tests passing with zero warnings under `python3 -W error`.
+
 ## v2.8.0
 
 ### CLI and diagnostics
