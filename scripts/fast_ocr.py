@@ -132,30 +132,89 @@ def _sanitize_ocr_words(words: Any) -> list[dict[str, Any]]:
     return clean
 
 
-def match_ocr_phrase(
+VALID_NEAR_DIRECTIONS = frozenset({"any", "right", "left", "below", "above"})
+DEFAULT_NEAR_MAX_DIST = 400.0
+
+
+def validate_occurrence(occurrence: Any) -> int | None:
+    """Validate optional 1-based (or negative-from-end) occurrence index, rejecting 0 and booleans."""
+    if occurrence is None:
+        return None
+    if isinstance(occurrence, bool) or not isinstance(occurrence, int):
+        raise ValueError(f"occurrence must be a non-zero integer, got {occurrence!r}")
+    if occurrence == 0:
+        raise ValueError("occurrence must be non-zero (1-based index, or negative from end)")
+    return int(occurrence)
+
+
+def normalize_near_spec(near: Any) -> dict[str, Any] | None:
+    """Validate and normalize a spatial anchor spec (string shorthand or {text, direction?, max_dist?, occurrence?})."""
+    if near is None:
+        return None
+    if isinstance(near, str):
+        anchor_text = near.strip()
+        if not anchor_text:
+            raise ValueError("'near' anchor text must be a non-empty string")
+        return {
+            "text": anchor_text,
+            "direction": "any",
+            "max_dist": DEFAULT_NEAR_MAX_DIST,
+            "occurrence": None,
+        }
+    if not isinstance(near, dict):
+        raise ValueError("'near' must be a string or object {text, direction?, max_dist?}")
+    raw_text = near.get("text")
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        raise ValueError("near.text must be a non-empty string")
+    raw_dir = near.get("direction")
+    if raw_dir is None:
+        direction = "any"
+    elif isinstance(raw_dir, str):
+        direction = raw_dir.strip().lower() or "any"
+    else:
+        raise ValueError(f"near.direction must be a string, got {type(raw_dir).__name__}")
+    if direction not in VALID_NEAR_DIRECTIONS:
+        raise ValueError(
+            f"Unsupported near.direction: {direction!r} (expected one of: any, right, left, below, above)"
+        )
+    raw_dist = near.get("max_dist")
+    if raw_dist is None:
+        max_dist = DEFAULT_NEAR_MAX_DIST
+    elif isinstance(raw_dist, bool) or not isinstance(raw_dist, (int, float)):
+        raise ValueError(f"near.max_dist must be a positive number, got {raw_dist!r}")
+    else:
+        max_dist = float(raw_dist)
+        if not math.isfinite(max_dist) or max_dist <= 0.0:
+            raise ValueError(f"near.max_dist must be a positive finite number, got {raw_dist!r}")
+    anchor_occ = validate_occurrence(near.get("occurrence"))
+    return {
+        "text": raw_text.strip(),
+        "direction": direction,
+        "max_dist": max_dist,
+        "occurrence": anchor_occ,
+    }
+
+
+def _collect_ocr_phrase_matches(
     words: list[dict[str, Any]],
     query: str,
     *,
     case_sensitive: bool = False,
-) -> dict[str, Any] | None:
-    """Find best exact or substring match (single word or multi-word phrase) in OCR word boxes.
-
-    Each word dict has keys: text, x, y, w, h, conf.
-    Returns {text, bbox: [x, y, w, h], center: [cx, cy], conf, match_type} or None.
-    """
+) -> list[tuple[float, int, int, dict[str, Any]]]:
+    """Collect all phrase/word matches as (rank, line_idx, x0, match_dict) in reading order."""
     if not isinstance(query, str):
-        return None
+        return []
     q_raw = query.strip() if case_sensitive else query.strip().lower()
     if not q_raw or not words:
-        return None
+        return []
     clean_words = _sanitize_ocr_words(words)
     if not clean_words:
-        return None
+        return []
     q_norm = [t for t in (_normalize_token(p, case_sensitive=case_sensitive) for p in q_raw.split()) if _has_alnum(t)]
     use_raw = not q_norm
     q_tokens = q_raw.split() if use_raw else q_norm
 
-    # Group words into visual lines (words whose vertical centers lie within ~0.7 * median height)
+    # Group words into visual lines (words whose vertical centers lie within ~0.7 * max height)
     sorted_w = sorted(clean_words, key=lambda w: (w["y"], w["x"]))
     lines: list[list[dict[str, Any]]] = []
     for w in sorted_w:
@@ -171,12 +230,15 @@ def match_ocr_phrase(
         if not placed:
             lines.append([w])
     for ln in lines:
-        ln.sort(key=lambda w: w["x"])
+        ln.sort(key=lambda w: (w["x"], w["y"]))
+    lines.sort(key=lambda ln: (sum(w["y"] + w["h"] * 0.5 for w in ln) / len(ln), ln[0]["x"]))
 
-    best: tuple[float, dict[str, Any]] | None = None
+    def _is_isolated(ln: list[dict[str, Any]], start: int, end: int) -> bool:
+        left_ok = (start == 0) or (ln[start]["x"] - (ln[start - 1]["x"] + ln[start - 1]["w"]) > 32)
+        right_ok = (end >= len(ln)) or (ln[end]["x"] - (ln[end - 1]["x"] + ln[end - 1]["w"]) > 32)
+        return left_ok and right_ok
 
-    def consider(score: float, matched_words: list[dict[str, Any]], kind: str) -> None:
-        nonlocal best
+    def _build_hit(score: float, matched_words: list[dict[str, Any]], kind: str) -> tuple[float, dict[str, Any]]:
         x0 = min(m["x"] for m in matched_words)
         y0 = min(m["y"] for m in matched_words)
         x1 = max(m["x"] + m["w"] for m in matched_words)
@@ -184,25 +246,20 @@ def match_ocr_phrase(
         bw, bh = max(1, x1 - x0), max(1, y1 - y0)
         avg_conf = sum(m["conf"] for m in matched_words) / len(matched_words)
         rank = score + avg_conf * 0.01
-        if best is None or rank > best[0]:
-            best = (
-                rank,
-                {
-                    "text": " ".join(m["text"] for m in matched_words),
-                    "bbox": [x0, y0, bw, bh],
-                    "center": [x0 + bw // 2, y0 + bh // 2],
-                    "conf": round(avg_conf, 1),
-                    "match_type": kind,
-                },
-            )
+        return (
+            rank,
+            {
+                "text": " ".join(m["text"] for m in matched_words),
+                "bbox": [x0, y0, bw, bh],
+                "center": [x0 + bw // 2, y0 + bh // 2],
+                "conf": round(avg_conf, 1),
+                "match_type": kind,
+            },
+        )
 
-    def _is_isolated(ln: list[dict[str, Any]], start: int, end: int) -> bool:
-        left_ok = (start == 0) or (ln[start]["x"] - (ln[start - 1]["x"] + ln[start - 1]["w"]) > 32)
-        right_ok = (end >= len(ln)) or (ln[end]["x"] - (ln[end - 1]["x"] + ln[end - 1]["w"]) > 32)
-        return left_ok and right_ok
-
+    out: list[tuple[float, int, int, dict[str, Any]]] = []
     n_qt = len(q_tokens)
-    for ln in lines:
+    for line_idx, ln in enumerate(lines):
         norm_ln = [_normalize_token(m["text"], case_sensitive=case_sensitive) for m in ln]
         raw_ln = [m["text"] if case_sensitive else m["text"].lower() for m in ln]
         n = len(ln)
@@ -212,20 +269,25 @@ def match_ocr_phrase(
                 iso_bonus = 5.0 if _is_isolated(ln, i, i + 1) else 0.0
                 cand = raw_ln[i] if use_raw else norm_ln[i]
                 if raw_ln[i] == q_raw or (cand and cand == qt):
-                    consider(100.0 + iso_bonus, [ln[i]], "exact")
+                    rank, hit = _build_hit(100.0 + iso_bonus, [ln[i]], "exact")
+                    out.append((rank, line_idx, hit["bbox"][0], hit))
                 elif qt and cand and qt in cand:
                     ratio = len(qt) / max(1, len(cand))
-                    consider(60.0 + ratio * 25.0 + iso_bonus * 0.5, [ln[i]], "substring")
+                    rank, hit = _build_hit(60.0 + ratio * 25.0 + iso_bonus * 0.5, [ln[i]], "substring")
+                    out.append((rank, line_idx, hit["bbox"][0], hit))
         else:
             if use_raw:
                 filtered = [(i, raw_ln[i]) for i in range(n) if raw_ln[i]]
             else:
                 filtered = [(i, norm_ln[i]) for i in range(n) if _has_alnum(norm_ln[i])]
             n_f = len(filtered)
+            used_word_indices: set[int] = set()
             for i in range(0, n_f - n_qt + 1):
                 matched_indices = [filtered[k][0] for k in range(i, i + n_qt)]
                 orig_start = matched_indices[0]
                 orig_end = matched_indices[-1] + 1
+                if any(wi in used_word_indices for wi in range(orig_start, orig_end)):
+                    continue
                 span_words = ln[orig_start:orig_end]
                 too_far = False
                 for j in range(n_qt - 1):
@@ -246,11 +308,258 @@ def match_ocr_phrase(
                 wn = [filtered[k][1] for k in range(i, i + n_qt)]
                 iso_bonus = 5.0 if _is_isolated(ln, orig_start, orig_end) else 0.0
                 if wn == q_tokens:
-                    consider(110.0 + iso_bonus, span_words, "phrase_exact")
+                    rank, hit = _build_hit(110.0 + iso_bonus, span_words, "phrase_exact")
+                    out.append((rank, line_idx, hit["bbox"][0], hit))
+                    used_word_indices.update(range(orig_start, orig_end))
                 elif all(q_tokens[j] in wn[j] for j in range(n_qt)):
-                    consider(80.0 + iso_bonus * 0.5, span_words, "phrase_sub")
+                    rank, hit = _build_hit(80.0 + iso_bonus * 0.5, span_words, "phrase_sub")
+                    out.append((rank, line_idx, hit["bbox"][0], hit))
+                    used_word_indices.update(range(orig_start, orig_end))
 
-    return best[1] if best else None
+    return out
+
+
+def match_ocr_phrase(
+    words: list[dict[str, Any]],
+    query: str,
+    *,
+    case_sensitive: bool = False,
+) -> dict[str, Any] | None:
+    """Find best exact or substring match (single word or multi-word phrase) in OCR word boxes.
+
+    Each word dict has keys: text, x, y, w, h, conf.
+    Returns {text, bbox: [x, y, w, h], center: [cx, cy], conf, match_type} or None.
+    """
+    matches = _collect_ocr_phrase_matches(words, query, case_sensitive=case_sensitive)
+    if not matches:
+        return None
+    best = max(matches, key=lambda item: item[0])
+    return dict(best[3])
+
+
+def match_all_ocr_phrases(
+    words: list[dict[str, Any]],
+    query: str,
+    *,
+    case_sensitive: bool = False,
+) -> list[dict[str, Any]]:
+    """Find all non-overlapping matches for query in top-to-bottom, left-to-right reading order.
+
+    When exact matches exist, incidental substring matches are filtered out so occurrence
+    indices match the exact target labels predictably.
+    """
+    raw = _collect_ocr_phrase_matches(words, query, case_sensitive=case_sensitive)
+    if not raw:
+        return []
+    exact = [item for item in raw if item[3]["match_type"] in ("exact", "phrase_exact")]
+    chosen = exact if exact else raw
+    chosen.sort(key=lambda item: (item[1], item[2], item[3]["bbox"][1]))
+    return [dict(item[3]) for item in chosen]
+
+
+def filter_candidates_near(
+    candidates: list[dict[str, Any]],
+    anchor: dict[str, Any],
+    *,
+    direction: str = "any",
+    max_dist: float = DEFAULT_NEAR_MAX_DIST,
+) -> list[tuple[float, dict[str, Any]]]:
+    """Filter candidate matches by directional cone and distance relative to an anchor bbox/center.
+
+    Returns [(distance_px, candidate_dict), ...] sorted by (distance_px, y, x).
+    """
+    ab = anchor.get("bbox")
+    ac = anchor.get("center")
+    if ab and len(ab) == 4:
+        ax, ay, aw, ah = float(ab[0]), float(ab[1]), max(1.0, float(ab[2])), max(1.0, float(ab[3]))
+    elif ac and len(ac) >= 2:
+        ax, ay, aw, ah = float(ac[0]), float(ac[1]), 1.0, 1.0
+    else:
+        return []
+    acx = float(ac[0]) if (ac and len(ac) >= 2) else (ax + aw * 0.5)
+    acy = float(ac[1]) if (ac and len(ac) >= 2) else (ay + ah * 0.5)
+
+    scored: list[tuple[float, int, int, dict[str, Any]]] = []
+    for cand in candidates:
+        tb = cand.get("bbox")
+        tc = cand.get("center")
+        if tb and len(tb) == 4:
+            tx, ty, tw, th = float(tb[0]), float(tb[1]), max(1.0, float(tb[2])), max(1.0, float(tb[3]))
+        elif tc and len(tc) >= 2:
+            tx, ty, tw, th = float(tc[0]), float(tc[1]), 1.0, 1.0
+        else:
+            continue
+        tcx = float(tc[0]) if (tc and len(tc) >= 2) else (tx + tw * 0.5)
+        tcy = float(tc[1]) if (tc and len(tc) >= 2) else (ty + th * 0.5)
+
+        dx = tcx - acx
+        dy = tcy - acy
+        dist = math.hypot(dx, dy)
+        if dist > max_dist:
+            continue
+
+        if direction == "right":
+            if dx <= 0.0:
+                continue
+            v_pad = max(20.0, max(ah, th) * 0.75)
+            v_gap = max(0.0, max(ay - (ty + th), ty - (ay + ah)))
+            if v_gap > v_pad:
+                continue
+        elif direction == "left":
+            if dx >= 0.0:
+                continue
+            v_pad = max(20.0, max(ah, th) * 0.75)
+            v_gap = max(0.0, max(ay - (ty + th), ty - (ay + ah)))
+            if v_gap > v_pad:
+                continue
+        elif direction == "below":
+            if dy <= 0.0:
+                continue
+            h_pad = max(48.0, max(aw, tw) * 0.5)
+            h_gap = max(0.0, max(ax - (tx + tw), tx - (ax + aw)))
+            if h_gap > h_pad and abs(dx) > max(60.0, abs(dy)):
+                continue
+        elif direction == "above":
+            if dy >= 0.0:
+                continue
+            h_pad = max(48.0, max(aw, tw) * 0.5)
+            h_gap = max(0.0, max(ax - (tx + tw), tx - (ax + aw)))
+            if h_gap > h_pad and abs(dx) > max(60.0, abs(dy)):
+                continue
+
+        scored.append((dist, int(round(ty)), int(round(tx)), cand))
+
+    scored.sort(key=lambda item: (item[0], item[1], item[2]))
+    return [(item[0], item[3]) for item in scored]
+
+
+def select_spatial_match(
+    candidates: list[dict[str, Any]],
+    query: str,
+    *,
+    occurrence: int | None = None,
+    near: str | dict[str, Any] | None = None,
+    anchor_candidates: list[dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Select one match from reading-order candidates using optional near anchor and occurrence index.
+
+    Returns (selected_match_dict, None) on success or (None, diagnostic_dict) on miss.
+    """
+    occ = validate_occurrence(occurrence)
+    near_spec = normalize_near_spec(near)
+
+    anchor_hit: dict[str, Any] | None = None
+    pool = list(candidates)
+    distances: list[float] | None = None
+
+    if near_spec is not None:
+        a_list = list(anchor_candidates or [])
+        if not a_list:
+            return None, {
+                "reason": f"Anchor text {near_spec['text']!r} not found for near matching of {query!r}",
+                "occurrence_count": len(candidates),
+                "anchor_found": False,
+            }
+        a_occ = near_spec.get("occurrence")
+        if a_occ is not None:
+            a_idx = (a_occ - 1) if a_occ > 0 else (len(a_list) + a_occ)
+            if not (0 <= a_idx < len(a_list)):
+                return None, {
+                    "reason": (
+                        f"Anchor occurrence {a_occ} out of range for {near_spec['text']!r}: "
+                        f"found {len(a_list)} anchor match(es)"
+                    ),
+                    "occurrence_count": len(candidates),
+                    "anchor_found": False,
+                }
+            anchor_hit = a_list[a_idx]
+        else:
+            anchor_hit = a_list[0]
+
+        filtered = filter_candidates_near(
+            candidates,
+            anchor_hit,
+            direction=near_spec["direction"],
+            max_dist=near_spec["max_dist"],
+        )
+        if not filtered:
+            dir_desc = "near" if near_spec["direction"] == "any" else f"{near_spec['direction']} of"
+            return None, {
+                "reason": (
+                    f"No match for {query!r} found {dir_desc} {near_spec['text']!r} within "
+                    f"{int(round(near_spec['max_dist']))}px (found {len(candidates)} candidate(s) overall)"
+                ),
+                "occurrence_count": 0,
+                "total_candidates": len(candidates),
+                "anchor_found": True,
+                "anchor_pos": list(anchor_hit["center"]),
+            }
+        distances = [d for d, _ in filtered]
+        pool = [c for _, c in filtered]
+
+    n_pool = len(pool)
+    if n_pool == 0:
+        return None, {
+            "reason": f"No match found for {query!r}",
+            "occurrence_count": 0,
+            "anchor_found": anchor_hit is not None,
+        }
+
+    if occ is not None:
+        idx = (occ - 1) if occ > 0 else (n_pool + occ)
+        if not (0 <= idx < n_pool):
+            scope_note = (
+                f" matching near {near_spec['text']!r} ({near_spec['direction']})"
+                if near_spec is not None
+                else ""
+            )
+            return None, {
+                "reason": (
+                    f"Occurrence {occ} out of range for {query!r}{scope_note}: "
+                    f"found {n_pool} match(es)"
+                ),
+                "occurrence_count": n_pool,
+                "anchor_found": anchor_hit is not None,
+                "anchor_pos": list(anchor_hit["center"]) if anchor_hit is not None else None,
+            }
+    else:
+        idx = 0
+
+    chosen = dict(pool[idx])
+    chosen["occurrence_count"] = n_pool
+    chosen["selected_index"] = idx + 1
+    if anchor_hit is not None and near_spec is not None:
+        chosen["anchor_pos"] = [int(anchor_hit["center"][0]), int(anchor_hit["center"][1])]
+        chosen["anchor_text"] = near_spec["text"]
+        chosen["near_direction"] = near_spec["direction"]
+        if distances is not None:
+            chosen["distance_px"] = round(distances[idx], 1)
+    return chosen, None
+
+
+def select_ocr_match(
+    words: list[dict[str, Any]],
+    query: str,
+    *,
+    case_sensitive: bool = False,
+    occurrence: int | None = None,
+    near: str | dict[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Match query against OCR words with optional near anchor and occurrence selection."""
+    occ = validate_occurrence(occurrence)
+    near_spec = normalize_near_spec(near)
+    if occ is None and near_spec is None:
+        hit = match_ocr_phrase(words, query, case_sensitive=case_sensitive)
+        if hit is None:
+            return None, {"reason": f"No match found for {query!r}", "occurrence_count": 0}
+        return hit, None
+    cands = match_all_ocr_phrases(words, query, case_sensitive=case_sensitive)
+    anchors = (
+        match_all_ocr_phrases(words, near_spec["text"], case_sensitive=case_sensitive)
+        if near_spec is not None
+        else None
+    )
+    return select_spatial_match(cands, query, occurrence=occ, near=near_spec, anchor_candidates=anchors)
 
 
 def group_ocr_lines(
@@ -1192,9 +1501,31 @@ class FastOCR:
             self._cache_words = cached
             return [dict(item) for item in cached]
 
-    def find_text(self, frame, query: str, *, case_sensitive: bool = False) -> dict[str, Any] | None:
+    def find_all_text(
+        self,
+        frame,
+        query: str,
+        *,
+        case_sensitive: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Find all reading-order OCR phrase matches in a Frame."""
         words = self.scan_frame(frame)
-        return match_ocr_phrase(words, query, case_sensitive=case_sensitive)
+        return match_all_ocr_phrases(words, query, case_sensitive=case_sensitive)
+
+    def find_text(
+        self,
+        frame,
+        query: str,
+        *,
+        case_sensitive: bool = False,
+        occurrence: int | None = None,
+        near: str | dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        words = self.scan_frame(frame)
+        if occurrence is None and near is None:
+            return match_ocr_phrase(words, query, case_sensitive=case_sensitive)
+        hit, _ = select_ocr_match(words, query, case_sensitive=case_sensitive, occurrence=occurrence, near=near)
+        return hit
 
     def scan_lines(
         self,
