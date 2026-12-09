@@ -441,6 +441,43 @@ def collect_doctor_report(
             remediation="Install Xvfb and xdotool for off-screen desktop_background mode (e.g. 'sudo apt install xvfb xdotool').",
         )
 
+        if str(env_map.get("SWAYSOCK", "") or "").strip():
+            swaymsg_bin = _which("swaymsg")
+            wl_so = posixpath.join(root_dir, "scripts", "libagcu_wl.so")
+            wl_c = posixpath.join(root_dir, "scripts", "wl_bg_native.c")
+            has_so = _is_file(wl_so)
+            has_src = _is_file(wl_c)
+            gcc_bin = _which("gcc")
+            wl_client = _find_lib("wayland-client")
+            xkb_lib = _find_lib("xkbcommon")
+            wl_ready = bool(swaymsg_bin and (has_so or (has_src and gcc_bin and wl_client and xkb_lib)))
+            if has_so and swaymsg_bin:
+                wl_detail = f"swaymsg={swaymsg_bin}, native bridge={wl_so}"
+            elif wl_ready:
+                wl_detail = f"swaymsg={swaymsg_bin}, gcc={gcc_bin}, wayland-client+xkbcommon ready (on-demand compile)"
+            else:
+                missing = []
+                if not swaymsg_bin:
+                    missing.append("swaymsg")
+                if not has_so and not gcc_bin:
+                    missing.append("gcc")
+                if not has_so and not wl_client:
+                    missing.append("libwayland-client")
+                if not has_so and not xkb_lib:
+                    missing.append("libxkbcommon")
+                if not has_so and not has_src:
+                    missing.append("wl_bg_native.c")
+                wl_detail = "Sway Wayland background attach incomplete (missing: " + ", ".join(missing) + ")"
+            add_check(
+                "linux_wayland_bg",
+                "platform",
+                "Linux Wayland window-attach (Sway ext-image-copy-capture + transient seat)",
+                "pass" if wl_ready else "warn",
+                wl_detail,
+                critical=False,
+                remediation="Install gcc, wayland-client, and libxkbcommon development packages and re-run ./install.sh to build libagcu_wl.so.",
+            )
+
         gi_found = _find_spec("gi") is not None
         atspi_lib = _find_lib("atspi")
         gi_atspi_ok = _check_gi_atspi() if gi_found else False

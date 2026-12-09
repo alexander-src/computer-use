@@ -23,7 +23,7 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           mkdir -p dist/computer-use
-          cp -r scripts assets agents rules skills install.sh install.ps1 INSTALL.md README.md CHANGELOG.md LICENSE mcp_config.json plugin.json glama.json dist/computer-use/
+          cp -r scripts assets agents rules skills docs install.sh install.ps1 INSTALL.md README.md CHANGELOG.md LICENSE mcp_config.json plugin.json glama.json dist/computer-use/
           tar -czf "computer-use-${TAG}.tar.gz" -C dist computer-use
           (cd dist && zip -qr "../computer-use-${TAG}.zip" computer-use)
           sha256sum "computer-use-${TAG}.tar.gz" "computer-use-${TAG}.zip" > SHA256SUMS.txt

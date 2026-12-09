@@ -169,8 +169,38 @@ if [[ "$REPO_REAL" != "$TARGET_REAL" ]]; then
   cp -f "$REPO_DIR/rules/AGENTS.md" "$TARGET_DIR/rules/AGENTS.md"
   cp -f "$REPO_DIR/skills/computer-use/SKILL.md" "$TARGET_DIR/skills/computer-use/SKILL.md"
   cp -f "$REPO_DIR"/scripts/*.py "$TARGET_DIR/scripts/"
+  if [[ -f "$REPO_DIR/scripts/wl_bg_native.c" ]]; then
+    cp -f "$REPO_DIR/scripts/wl_bg_native.c" "$TARGET_DIR/scripts/wl_bg_native.c"
+  fi
+  if [[ -d "$REPO_DIR/scripts/wl_proto" ]]; then
+    mkdir -p "$TARGET_DIR/scripts/wl_proto"
+    cp -f "$REPO_DIR"/scripts/wl_proto/* "$TARGET_DIR/scripts/wl_proto/"
+  fi
 fi
 chmod +x "$TARGET_DIR/scripts/computer_use_mcp.py"
+if [[ -f "$TARGET_DIR/scripts/bg_proxy.py" ]]; then
+  chmod +x "$TARGET_DIR/scripts/bg_proxy.py"
+fi
+
+# Opportunistically compile native Wayland multi-seat + ext-image-copy-capture bridge on Linux
+if [[ "$OS_NAME" == "Linux" ]] && [[ -f "$TARGET_DIR/scripts/wl_bg_native.c" ]] && [[ -d "$TARGET_DIR/scripts/wl_proto" ]] && command -v gcc >/dev/null 2>&1; then
+  WL_SO="$TARGET_DIR/scripts/libagcu_wl.so"
+  WL_PROTO="$TARGET_DIR/scripts/wl_proto"
+  if gcc -O2 -fPIC -shared \
+    "$TARGET_DIR/scripts/wl_bg_native.c" \
+    "$WL_PROTO/ext-transient-seat-v1-protocol.c" \
+    "$WL_PROTO/wlr-virtual-pointer-v1-protocol.c" \
+    "$WL_PROTO/virtual-keyboard-v1-protocol.c" \
+    "$WL_PROTO/ext-foreign-toplevel-list-v1-protocol.c" \
+    "$WL_PROTO/ext-image-capture-source-v1-protocol.c" \
+    "$WL_PROTO/ext-image-copy-capture-v1-protocol.c" \
+    "-I$WL_PROTO" -lwayland-client -lxkbcommon -o "$WL_SO.tmp" 2>/dev/null; then
+    mv -f "$WL_SO.tmp" "$WL_SO"
+    echo "Built native Wayland background bridge: $WL_SO"
+  else
+    rm -f "$WL_SO.tmp"
+  fi
+fi
 
 # Install 4 MB tessdata_fast eng.traineddata (~5x faster local OCR than 23 MB distro tessdata_best)
 TESS_DST="$TARGET_DIR/assets/tessdata/eng.traineddata"
@@ -287,6 +317,7 @@ fi
 
 echo
 echo "Installed standalone MCP launcher: $BIN_DIR/computer-use-mcp"
+echo "  Gemini CLI  : gemini mcp add -s user computer-use $BIN_DIR/computer-use-mcp"
 echo "  Claude Code : claude mcp add computer-use -- $BIN_DIR/computer-use-mcp"
 echo "  Codex CLI   : codex mcp add computer-use -- $BIN_DIR/computer-use-mcp"
 echo "  Antigravity : restart Antigravity if installed under ~/.gemini/config/plugins/"

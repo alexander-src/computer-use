@@ -2,6 +2,17 @@
 
 All notable changes to `computer-use` are documented here.
 
+## [2.16.0] - 2026-12-09
+
+### Native Linux Wayland/X11 window-attach background engine and Gemini CLI config helper
+
+- Ported the native Linux Wayland and X11 window-attach engine into `scripts/linux_bg.py`, `scripts/wl_bg_native.c`, `scripts/bg_proxy.py`, and `scripts/wl_proto/`. On Sway/Wayland, `desktop_background(action="attach")` keeps visible windows in place using an isolated `ext-transient-seat-v1` seat (`zwlr_virtual_pointer_v1` + `zwp_virtual_keyboard_v1`) and `ext-image-copy-capture-v1`, automatically migrating occluded windows to a `HEADLESS-*` output with a clickable `[AI Background]` proxy tab that restores the window on click. Pure X11 sessions use `XGetImage` and child-window `XSendEvent`, alongside the existing authenticated `Xvfb` backend.
+- Wired Linux `action="attach"` (with app policy enforcement) and optional `wait_app`/`timeout_ms` on Linux `launch` in `DesktopEngine.tool_background()`, preserving weakref `atexit` cleanup, upfront input validation, and guaranteed button release in `finally`.
+- Added `--print-config <gemini|claude|codex|cursor|antigravity> [--json]` (`build_client_config()`, `format_client_config_text()`, `run_print_config()`) to emit ready-to-run MCP registration commands (including `gemini mcp add -s user computer-use ...`) and JSON snippets without booting desktop backends.
+- Extended `install.sh` to copy `wl_bg_native.c`, `bg_proxy.py`, and `wl_proto/`, build `libagcu_wl.so` opportunistically when Wayland/xkbcommon headers are installed, and print Gemini CLI setup instructions in both `install.sh` and `install.ps1`.
+- Extended `--doctor` (`scripts/doctor.py`) with `linux_wayland_bg` diagnostics when `SWAYSOCK` is present.
+- Tightened `README.md` (moving the full diagnostic/trace CLI reference to `docs/CLI.md`) and expanded the cross-platform test suite to 250 tests passing with zero warnings under `python3 -W error`.
+
 ## [2.15.0] - 2026-11-30
 
 ### Waterfall `--trace-timeline` report and `--merge-traces` CLI (#36)

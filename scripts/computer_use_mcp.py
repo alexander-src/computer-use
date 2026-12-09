@@ -13,8 +13,10 @@ Highlights:
 - Independent AI Cursor + Smooth Glide: Custom click-through cyan AI pointer & animated click
   ripples (Wayland zwlr_layer_shell_v1 / Win32 WS_EX_LAYERED+WDA_EXCLUDEFROMCAPTURE / macOS AppKit
   NSWindow+NSWindowSharingNone) that smoothly glides while preserving your physical mouse position.
-- Background Computer Use: Isolated Xvfb virtual desktop (Linux), child-HWND PrintWindow +
-  PostMessageW (Windows), and occluded CGWindowList + AXPress / CGEventPostToPid (macOS).
+- Background Computer Use: Sway/Wayland hybrid window-attach (ext-image-copy-capture-v1 +
+  ext-transient-seat-v1 + HEADLESS proxy tab), X11 window-attach, and isolated Xvfb (Linux),
+  child-HWND PrintWindow + PostMessageW (Windows), and occluded CGWindowList + AXPress /
+  CGEventPostToPid (macOS).
 - Semantic Accessibility: AT-SPI2 (Linux), native MTA IUIAutomation COM (Windows), and native
   ApplicationServices AXUIElement (macOS) with stable [ref] IDs, AX_DIFF, and mouse-free actions.
 """
@@ -114,7 +116,7 @@ from trace_stats import (
 from uinput_driver import _split_combo_tokens
 
 SERVER_NAME = "computer-use"
-SERVER_VERSION = "2.15.0"
+SERVER_VERSION = "2.16.0"
 PROTOCOL_VERSION = "2024-11-05"
 
 _LINUX_SHIFT_V_TERMINALS = (
@@ -1339,7 +1341,7 @@ class DesktopEngine:
                 screen_size_fn=self.windows.screen_size,
                 virtual_bounds_fn=self.windows.virtual_bounds,
             )
-            self.background = background or LinuxBackgroundSession()
+            self.background = background or LinuxBackgroundSession(win_mgr=self.windows)
 
         self.overlay = overlay if overlay is not None else CursorOverlay()
         self.ocr = ocr if ocr is not None else FastOCR()
@@ -1850,7 +1852,7 @@ class DesktopEngine:
         if background:
             if self.last_bg_image_rect is not None:
                 return self.last_bg_image_rect
-            if (self._is_windows or self._is_macos) and self.background.active and hasattr(self.background, "window_rect"):
+            if self.background.active and hasattr(self.background, "window_rect"):
                 return self.background.window_rect()
             if not (self._is_windows or self._is_macos) and self.background.active:
                 bw, bh = self.background.size
@@ -3082,6 +3084,27 @@ class DesktopEngine:
             os_name = "macOS" if self._is_macos else "Windows"
             raise ValueError(f"Unsupported {os_name} background action: {action!r}")
         else:
+            if action == "attach":
+                self._enforce_window_target_policy(
+                    "desktop_background",
+                    args,
+                    window_id=args.get("window_id"),
+                    app=args.get("app"),
+                    title=args.get("title"),
+                    action="background:attach",
+                )
+                self.last_bg_image_rect = None
+                attach_kw: dict[str, Any] = {
+                    "window_id": args.get("window_id"),
+                    "app": args.get("app"),
+                    "title": args.get("title"),
+                }
+                if args.get("width") is not None:
+                    attach_kw["width"] = _opt_int(args.get("width"), 1920)
+                if args.get("height") is not None:
+                    attach_kw["height"] = _opt_int(args.get("height"), 1080)
+                res = self.background.attach(**attach_kw)
+                return [{"type": "text", "text": json.dumps(res, indent=2)}]
             if action == "start":
                 if args.get("command"):
                     self._enforce_app_policy(
@@ -3107,9 +3130,14 @@ class DesktopEngine:
                     wait_app=_opt_str(args.get("wait_app"), "") or None,
                     action="background:launch",
                 )
-                res = self.background.launch(cmd, wait_ms=_opt_int(args.get("wait_ms"), 500))
+                launch_kw_linux: dict[str, Any] = {"wait_ms": _opt_int(args.get("wait_ms"), 500)}
+                if args.get("wait_app") is not None:
+                    launch_kw_linux["wait_app"] = args.get("wait_app")
+                if args.get("timeout_ms") is not None:
+                    launch_kw_linux["timeout_ms"] = _opt_int(args.get("timeout_ms"), 5000)
+                res = self.background.launch(cmd, **launch_kw_linux)
                 return [{"type": "text", "text": json.dumps(res, indent=2)}]
-            raise ValueError(f"Unsupported Linux background action: {action!r} (use start, launch, status, stop)")
+            raise ValueError(f"Unsupported Linux background action: {action!r} (use start, attach, launch, status, stop)")
 
     def tool_windows(self, args: dict[str, Any]) -> list[dict[str, Any]]:
         action = str(args.get("action") or "list").lower()
@@ -5650,8 +5678,9 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "desktop_background",
         "description": (
-            "Manage zero-touch background computer use: starts an authenticated isolated Xvfb virtual desktop on Linux, "
-            "attaches child-HWND PrintWindow + PostMessageW on Windows, or attaches occluded CGWindowList + AXPress / "
+            "Manage zero-touch background computer use: Sway/Wayland hybrid window-attach (ext-image-copy-capture-v1 + "
+            "ext-transient-seat-v1 + HEADLESS live swap-back proxy tab), X11 window-attach, or isolated Xvfb on Linux; "
+            "child-HWND PrintWindow + PostMessageW on Windows; or occluded CGWindowList + AXPress / "
             "CGEventPostToPid on macOS without moving your mouse or stealing focus."
         ),
         "inputSchema": {
@@ -6510,6 +6539,110 @@ def run_schema() -> int:
     return 0
 
 
+VALID_CONFIG_CLIENTS = ("gemini", "claude", "codex", "cursor", "antigravity")
+
+
+def build_client_config(
+    client: str,
+    *,
+    python_exe: str | None = None,
+    server_script: str | None = None,
+    launcher_path: str | None = None,
+    platform_name: str | None = None,
+) -> dict[str, Any]:
+    """Build client-specific MCP registration command and JSON config snippet."""
+    key = str(client).strip().lower()
+    if key not in VALID_CONFIG_CLIENTS:
+        raise ValueError(f"Unsupported client: {client!r} (choose from {', '.join(VALID_CONFIG_CLIENTS)})")
+    plat = platform_name or sys.platform
+    py_bin = python_exe or sys.executable
+    script = server_script or os.path.abspath(__file__)
+    if launcher_path:
+        launcher = launcher_path
+    elif plat == "win32":
+        launcher = r"%USERPROFILE%\.local\bin\computer-use-mcp.cmd"
+    else:
+        launcher = "~/.local/bin/computer-use-mcp"
+
+    mcp_entry = {
+        "command": py_bin,
+        "args": [script],
+        "env": {"OMP_THREAD_LIMIT": "1"},
+    }
+    config_json: dict[str, Any] = {"mcpServers": {SERVER_NAME: mcp_entry}}
+
+    cli_command: str | None = None
+    config_path: str
+    notes: str
+    if key == "gemini":
+        cli_command = f"gemini mcp add -s user {SERVER_NAME} {launcher}"
+        config_path = "~/.gemini/settings.json"
+        notes = "Registers computer-use globally in Gemini CLI (~/.gemini/settings.json)."
+    elif key == "claude":
+        cli_command = f"claude mcp add {SERVER_NAME} -- {launcher}"
+        config_path = "~/.claude.json"
+        notes = "Registers computer-use in Claude Code via stdio."
+    elif key == "codex":
+        cli_command = f"codex mcp add {SERVER_NAME} -- {launcher}"
+        config_path = "~/.codex/config.toml"
+        notes = "Registers computer-use in Codex CLI via stdio."
+    elif key == "cursor":
+        config_path = "~/.cursor/mcp.json"
+        notes = "Add the mcpServers entry to ~/.cursor/mcp.json (or .cursor/mcp.json per project)."
+    else:
+        config_path = "~/.gemini/config/plugins/computer-use/mcp_config.json"
+        notes = "Run ./install.sh (or install.ps1 on Windows) and restart Antigravity."
+
+    return {
+        "client": key,
+        "server": SERVER_NAME,
+        "version": SERVER_VERSION,
+        "cli_command": cli_command,
+        "config_path": config_path,
+        "config": config_json,
+        "notes": notes,
+    }
+
+
+def format_client_config_text(payload: dict[str, Any]) -> str:
+    """Format build_client_config() output as a concise terminal setup block."""
+    lines = [
+        f"Client: {payload['client']} ({payload['server']} {payload['version']})",
+        f"Config path: {payload['config_path']}",
+    ]
+    if payload.get("cli_command"):
+        lines.append(f"CLI command: {payload['cli_command']}")
+    lines.append("")
+    lines.append(json.dumps(payload["config"], indent=2))
+    lines.append("")
+    lines.append(payload["notes"])
+    return "\n".join(lines)
+
+
+def run_print_config(
+    client: str,
+    *,
+    as_json: bool = False,
+    python_exe: str | None = None,
+    server_script: str | None = None,
+    launcher_path: str | None = None,
+    platform_name: str | None = None,
+) -> int:
+    """Print ready-to-use MCP client registration config without booting desktop backends."""
+    payload = build_client_config(
+        client,
+        python_exe=python_exe,
+        server_script=server_script,
+        launcher_path=launcher_path,
+        platform_name=platform_name,
+    )
+    if as_json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(format_client_config_text(payload))
+    return 0
+
+
 def run_doctor(*, as_json: bool = False, **kwargs: Any) -> int:
     """Run non-destructive host diagnostics and return 0 when core runtime checks pass."""
     return _run_doctor_impl(
@@ -6529,6 +6662,7 @@ def main() -> None:
     parser.add_argument("--selftest", action="store_true", help="Run non-destructive protocol and backend checks")
     parser.add_argument("--doctor", action="store_true", help="Run non-destructive host environment and dependency diagnostics")
     parser.add_argument("--schema", action="store_true", help="Export MCP server and tool JSON Schema matching tools/list")
+    parser.add_argument("--print-config", choices=VALID_CONFIG_CLIENTS, default=None, metavar="CLIENT", help="Print ready-to-use MCP registration command and JSON config for gemini, claude, codex, cursor, or antigravity")
     parser.add_argument("--check-policy", metavar="TARGET", default=None, help="Evaluate active COMPUTER_USE_ALLOW_APPS/DENY_APPS policy against an app, command, or URL without launching anything (exit 0=allowed, 2=denied)")
     parser.add_argument("--kind", choices=VALID_POLICY_KINDS, default=None, help="Target kind for --check-policy (app, command, or url; auto-detected if omitted)")
     parser.add_argument("--validate-steps", metavar="STEPS_JSON", default=None, help="Preflight-validate a JSON step runbook (file path or '-' for stdin) against schema and active app policy (exit 0=valid, 2=invalid, 1=read/JSON error)")
@@ -6543,7 +6677,7 @@ def main() -> None:
     parser.add_argument("--merge-traces", nargs="+", metavar="TRACE_JSONL", default=None, help="Merge two or more JSONL trace files in chronological order without booting MCPServer")
     parser.add_argument("--dedupe", action="store_true", help="Drop exact duplicate (ts, op, step, status, elapsed_ms) records in --merge-traces")
     parser.add_argument("--out", "--output", dest="out", metavar="PATH", default=None, help="Output file path for --export-steps, --filter-trace, --trace-timeline, or --merge-traces (atomic write; defaults to stdout)")
-    parser.add_argument("--json", action="store_true", help="Emit structured JSON output for --selftest, --bench, --doctor, --check-policy, --validate-steps, --audit-summary, --export-steps, --filter-trace, --trace-timeline, --merge-traces, --replay-dry-run, --trace-stats, or --diff-traces")
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON output for --selftest, --bench, --doctor, --print-config, --check-policy, --validate-steps, --audit-summary, --export-steps, --filter-trace, --trace-timeline, --merge-traces, --replay-dry-run, --trace-stats, or --diff-traces")
     parser.add_argument("--bench", action="store_true", help="Run non-destructive latency benchmarks")
     parser.add_argument("--replay-dry-run", metavar="TRACE_JSONL", default=None, help="Validate a recorded JSONL action trace file without executing actions")
     parser.add_argument("--trace-stats", metavar="TRACE_JSONL", default=None, help="Analyze a JSONL trace file for per-op counts, error rate, p50/p95/max duration_ms, malformed lines, and redaction integrity")
@@ -6592,6 +6726,7 @@ def main() -> None:
             args.selftest,
             args.bench,
             args.doctor,
+            args.print_config is not None,
             args.check_policy is not None,
             args.validate_steps is not None,
             args.audit_summary is not None,
@@ -6615,6 +6750,7 @@ def main() -> None:
     has_fast_cli = (
         args.schema
         or args.doctor
+        or args.print_config is not None
         or args.check_policy is not None
         or args.validate_steps is not None
         or args.audit_summary is not None
@@ -6637,6 +6773,8 @@ def main() -> None:
             rc |= run_schema()
         if args.doctor:
             rc |= run_doctor(as_json=args.json)
+        if args.print_config is not None:
+            rc |= run_print_config(args.print_config, as_json=args.json)
         if args.check_policy is not None:
             rc |= run_check_policy(args.check_policy, kind=args.kind, as_json=args.json)
         if args.validate_steps is not None:
@@ -6684,6 +6822,8 @@ def main() -> None:
             rc |= run_schema()
         if args.doctor:
             rc |= run_doctor(as_json=args.json)
+        if args.print_config is not None:
+            rc |= run_print_config(args.print_config, as_json=args.json)
         if args.check_policy is not None:
             rc |= run_check_policy(args.check_policy, kind=args.kind, as_json=args.json)
         if args.validate_steps is not None:

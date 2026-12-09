@@ -152,6 +152,7 @@ if ($SkipSelftest) {
 
 Write-Host ""
 Write-Host "Installed standalone MCP launcher: $CmdLauncherPath"
+Write-Host "  Gemini CLI  : gemini mcp add -s user computer-use `"$CmdLauncherPath`""
 Write-Host "  Claude Code : claude mcp add computer-use -- $CmdLauncherPath"
 Write-Host "  Codex CLI   : codex mcp add computer-use -- $CmdLauncherPath"
 Write-Host "  Antigravity : restart Antigravity if installed under ~/.gemini/config/plugins/"

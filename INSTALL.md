@@ -68,6 +68,12 @@ Pass `-Prefix <DIR>` or `-BinDir <DIR>` to customize where the server files and 
 
 `install.sh` (pass `--prefix <DIR>` or `--bin-dir <DIR>` to customize paths) and `install.ps1` automatically install the Antigravity plugin bundle when `~/.gemini/config/plugins/` exists, and write a standalone `computer-use-mcp` launcher into `~/.local/bin` (`.cmd` and `.ps1` on Windows). Restart Antigravity once to load a newly installed or updated MCP server.
 
+For Gemini CLI:
+
+```bash
+gemini mcp add -s user computer-use ~/.local/bin/computer-use-mcp
+```
+
 For Claude Code:
 
 ```bash
@@ -80,7 +86,13 @@ For Codex CLI:
 codex mcp add computer-use -- ~/.local/bin/computer-use-mcp
 ```
 
-For Cursor, Gemini CLI, or any stdio MCP host, add to your MCP config JSON:
+Or print the resolved command and JSON snippet for any supported client (`gemini`, `claude`, `codex`, `cursor`, `antigravity`):
+
+```bash
+~/.local/bin/computer-use-mcp --print-config gemini
+```
+
+For Cursor or any stdio MCP host, add to your MCP config JSON:
 
 ```json
 {

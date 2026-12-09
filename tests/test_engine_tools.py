@@ -604,8 +604,13 @@ class TestDesktopWindowsAndBackground(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "Missing 'command'"):
             eng.tool_background({"action": "launch"})
+        eng.last_bg_image_rect = (0, 0, 800, 600)
+        att_linux = json.loads(eng.tool_background({"action": "attach", "app": "gedit"})[0]["text"])
+        self.assertTrue(att_linux["attached"])
+        self.assertEqual(att_linux["app"], "gedit")
+        self.assertIsNone(eng.last_bg_image_rect)
         with self.assertRaisesRegex(ValueError, "Unsupported Linux background action"):
-            eng.tool_background({"action": "attach"})
+            eng.tool_background({"action": "bogus"})
 
         # Windows attach, start+command, launch, invalid action
         eng._is_windows = True

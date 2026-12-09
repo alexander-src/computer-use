@@ -7,3 +7,4 @@ venv/
 *.jsonl
 *.log
 assets/tessdata/
+scripts/libagcu_wl.so
