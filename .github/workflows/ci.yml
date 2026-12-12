@@ -107,7 +107,7 @@ jobs:
           $initResp | python -c "import json, os, sys; resp = json.loads(sys.stdin.readline()); assert resp['id'] == 1 and resp['result']['serverInfo']['name'] == 'computer-use', resp; d = json.load(open(os.path.join(r'$tmp', 'mcp_config.json'), encoding='utf-8')); srv = d['mcpServers']['computer-use']; assert srv['env']['OMP_THREAD_LIMIT'] == '1'; assert isinstance(srv['args'], list) and len(srv['args']) == 1 and os.path.isfile(srv['args'][0]); print('install.ps1 verified OK')"
 
   macos:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v5
       - name: Set up Python
