@@ -9,9 +9,10 @@ All diagnostic and trace subcommands run non-destructively without starting a de
 computer-use-mcp --version
 computer-use-mcp --schema
 
-# Print client setup command and JSON config (gemini, claude, codex, cursor, antigravity)
+# Print client setup command and JSON config (gemini, claude, claude-desktop, codex, cursor, windsurf, cline, antigravity, or all)
 computer-use-mcp --print-config gemini
-computer-use-mcp --print-config claude --json
+computer-use-mcp --print-config claude-desktop --json
+computer-use-mcp --print-config all
 
 # Host dependency, OCR, permission, Wayland/Xvfb, and policy diagnostics
 computer-use-mcp --doctor

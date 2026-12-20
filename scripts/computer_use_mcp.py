@@ -116,7 +116,7 @@ from trace_stats import (
 from uinput_driver import _split_combo_tokens
 
 SERVER_NAME = "computer-use"
-SERVER_VERSION = "2.16.0"
+SERVER_VERSION = "2.17.0"
 PROTOCOL_VERSION = "2024-11-05"
 
 _LINUX_SHIFT_V_TERMINALS = (
@@ -217,12 +217,12 @@ _AUDIT_DEFAULT_MAX_BYTES = 5 * 1024 * 1024  # 5 MiB
 _AUDIT_DEFAULT_BACKUPS = 3
 
 _FOREGROUND_ACT_OPS = frozenset({
-    "click", "click_and_type", "wait_and_click", "wait_any", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "open_url", "keys", "repeat",
+    "click", "click_and_type", "wait_and_click", "wait_any", "wait_window", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "open_url", "keys", "repeat",
     "move", "hover", "drag", "scroll", "type", "key", "hotkey", "press",
     "ax_action", "focus", "window", "launch", "wait", "screenshot",
 })
 _BACKGROUND_ACT_OPS = frozenset({
-    "click", "click_and_type", "wait_and_click", "wait_any", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "keys", "repeat",
+    "click", "click_and_type", "wait_and_click", "wait_any", "wait_window", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "keys", "repeat",
     "move", "hover", "drag", "scroll", "type", "key", "hotkey", "press",
     "launch", "wait", "screenshot",
 })
@@ -309,27 +309,27 @@ def normalize_assert_match_mode(step: dict[str, Any], *, pattern: str, case_sens
     return mode
 
 
-def normalize_assert_window_spec(step: dict[str, Any]) -> dict[str, Any]:
-    """Validate and normalize assert_window step parameters (app/title, absent, case_sensitive, match)."""
+def _normalize_window_match_spec(step: dict[str, Any], *, op_name: str) -> dict[str, Any]:
+    """Validate shared window match fields (app/title, absent, case_sensitive, match)."""
     raw_app = step.get("app")
     raw_title = step.get("title")
     if raw_app is not None and (not isinstance(raw_app, str) or not raw_app.strip()):
-        raise ValueError("assert_window 'app' must be a non-empty string when provided")
+        raise ValueError(f"{op_name} 'app' must be a non-empty string when provided")
     if raw_title is not None and (not isinstance(raw_title, str) or not raw_title.strip()):
-        raise ValueError("assert_window 'title' must be a non-empty string when provided")
+        raise ValueError(f"{op_name} 'title' must be a non-empty string when provided")
     app_q = raw_app.strip() if isinstance(raw_app, str) else None
     title_q = raw_title.strip() if isinstance(raw_title, str) else None
     if app_q is None and title_q is None:
-        raise ValueError("assert_window requires at least one of 'app' or 'title'")
+        raise ValueError(f"{op_name} requires at least one of 'app' or 'title'")
 
     raw_absent = step.get("absent")
     if raw_absent is not None and not isinstance(raw_absent, bool):
-        raise ValueError(f"assert_window 'absent' must be a boolean, got {type(raw_absent).__name__}")
+        raise ValueError(f"{op_name} 'absent' must be a boolean, got {type(raw_absent).__name__}")
     absent_flag = bool(raw_absent) if raw_absent is not None else False
 
     raw_cs = step.get("case_sensitive")
     if raw_cs is not None and not isinstance(raw_cs, bool):
-        raise ValueError(f"assert_window 'case_sensitive' must be a boolean, got {type(raw_cs).__name__}")
+        raise ValueError(f"{op_name} 'case_sensitive' must be a boolean, got {type(raw_cs).__name__}")
     cs_flag = bool(raw_cs) if raw_cs is not None else False
 
     # Validate match mode and compile any regex patterns upfront
@@ -349,6 +349,40 @@ def normalize_assert_window_spec(step: dict[str, Any]) -> dict[str, Any]:
         "case_sensitive": cs_flag,
         "match": match_mode,
     }
+
+
+def normalize_assert_window_spec(step: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize assert_window step parameters (app/title, absent, case_sensitive, match)."""
+    return _normalize_window_match_spec(step, op_name="assert_window")
+
+
+def normalize_wait_window_spec(step: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize wait_window parameters (app/title, absent, case_sensitive, match, timeout_ms, poll_ms)."""
+    spec = _normalize_window_match_spec(step, op_name="wait_window")
+
+    raw_timeout = step.get("timeout_ms")
+    if raw_timeout is None:
+        timeout_ms = 3000
+    elif isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+        raise ValueError(f"wait_window 'timeout_ms' must be a number >= 0, got {type(raw_timeout).__name__}")
+    elif not math.isfinite(float(raw_timeout)) or float(raw_timeout) < 0:
+        raise ValueError(f"wait_window 'timeout_ms' must be finite and >= 0, got {raw_timeout!r}")
+    else:
+        timeout_ms = int(round(float(raw_timeout)))
+
+    raw_poll = step.get("poll_ms")
+    if raw_poll is None:
+        poll_ms = 25.0
+    elif isinstance(raw_poll, bool) or not isinstance(raw_poll, (int, float)):
+        raise ValueError(f"wait_window 'poll_ms' must be a number >= 0, got {type(raw_poll).__name__}")
+    elif not math.isfinite(float(raw_poll)) or float(raw_poll) < 0:
+        raise ValueError(f"wait_window 'poll_ms' must be finite and >= 0, got {raw_poll!r}")
+    else:
+        poll_ms = float(raw_poll)
+
+    spec["timeout_ms"] = timeout_ms
+    spec["poll_ms"] = poll_ms
+    return spec
 
 
 def normalize_assert_clipboard_spec(step: dict[str, Any]) -> dict[str, Any]:
@@ -1034,6 +1068,18 @@ def validate_act_steps(
                 elif op == "assert_window":
                     wspec = normalize_assert_window_spec(raw_step)
                     entry.update({"absent": wspec["absent"], "match": wspec["match"]})
+                    if wspec["app"] is not None:
+                        entry["app"] = wspec["app"]
+                    if wspec["title"] is not None:
+                        entry["title"] = wspec["title"]
+                elif op == "wait_window":
+                    wspec = normalize_wait_window_spec(raw_step)
+                    entry.update({
+                        "absent": wspec["absent"],
+                        "match": wspec["match"],
+                        "timeout_ms": wspec["timeout_ms"],
+                        "poll_ms": wspec["poll_ms"],
+                    })
                     if wspec["app"] is not None:
                         entry["app"] = wspec["app"]
                     if wspec["title"] is not None:
@@ -2342,6 +2388,40 @@ class DesktopEngine:
             return (candidate == pattern) if case_sensitive else (candidate.lower() == pattern.lower())
         return (pattern in candidate) if case_sensitive else (pattern.lower() in candidate.lower())
 
+    @staticmethod
+    def _compact_window_info(w: dict[str, Any]) -> dict[str, Any]:
+        return {
+            k: w[k]
+            for k in ("id", "app", "title", "x", "y", "w", "h", "active", "minimized", "fullscreen")
+            if k in w
+        }
+
+    def _find_matching_windows(
+        self,
+        *,
+        app_q: str | None,
+        title_q: str | None,
+        match_mode: str,
+        case_sensitive: bool,
+        app_rx: re.Pattern[str] | None,
+        title_rx: re.Pattern[str] | None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        st = self.windows.state()
+        raw_windows = st.get("windows") if isinstance(st, dict) else []
+        all_windows = [w for w in (raw_windows or []) if isinstance(w, dict)]
+        matches: list[dict[str, Any]] = []
+        for w in all_windows:
+            if app_q is not None:
+                w_app = str(w.get("app") or "")
+                if not self._window_field_matches(w_app, app_q, match_mode=match_mode, case_sensitive=case_sensitive, compiled_rx=app_rx):
+                    continue
+            if title_q is not None:
+                w_title = str(w.get("title") or "")
+                if not self._window_field_matches(w_title, title_q, match_mode=match_mode, case_sensitive=case_sensitive, compiled_rx=title_rx):
+                    continue
+            matches.append(w)
+        return matches, len(all_windows)
+
     def _run_assert_window(self, step: dict[str, Any]) -> dict[str, Any]:
         """Instant non-destructive window presence/absence assertion (zero sleep, works foreground & background)."""
         spec = normalize_assert_window_spec(step)
@@ -2355,28 +2435,14 @@ class DesktopEngine:
         app_rx = re.compile(app_q, flags) if (match_mode == "regex" and app_q is not None) else None
         title_rx = re.compile(title_q, flags) if (match_mode == "regex" and title_q is not None) else None
 
-        st = self.windows.state()
-        raw_windows = st.get("windows") if isinstance(st, dict) else []
-        all_windows = [w for w in (raw_windows or []) if isinstance(w, dict)]
-
-        matches: list[dict[str, Any]] = []
-        for w in all_windows:
-            if app_q is not None:
-                w_app = str(w.get("app") or "")
-                if not self._window_field_matches(w_app, app_q, match_mode=match_mode, case_sensitive=cs, compiled_rx=app_rx):
-                    continue
-            if title_q is not None:
-                w_title = str(w.get("title") or "")
-                if not self._window_field_matches(w_title, title_q, match_mode=match_mode, case_sensitive=cs, compiled_rx=title_rx):
-                    continue
-            matches.append(w)
-
-        def _compact_win(w: dict[str, Any]) -> dict[str, Any]:
-            return {
-                k: w[k]
-                for k in ("id", "app", "title", "x", "y", "w", "h", "active", "minimized", "fullscreen")
-                if k in w
-            }
+        matches, total_windows = self._find_matching_windows(
+            app_q=app_q,
+            title_q=title_q,
+            match_mode=match_mode,
+            case_sensitive=cs,
+            app_rx=app_rx,
+            title_rx=title_rx,
+        )
 
         criteria_parts: list[str] = []
         if app_q is not None:
@@ -2389,7 +2455,7 @@ class DesktopEngine:
             if not matches:
                 return {"absent": True, "count": 0, "match": match_mode}
             ranked = sorted(matches, key=lambda w: (0 if w.get("active") else 1, 1 if w.get("minimized") else 0))
-            best = _compact_win(ranked[0])
+            best = self._compact_window_info(ranked[0])
             raise AssertionError(
                 f"assert_window failed: expected window matching {criteria} (match={match_mode!r}, case_sensitive={cs}) "
                 f"to be absent, but found {len(matches)} matching window(s) "
@@ -2398,12 +2464,96 @@ class DesktopEngine:
 
         if matches:
             ranked = sorted(matches, key=lambda w: (0 if w.get("active") else 1, 1 if w.get("minimized") else 0))
-            best = _compact_win(ranked[0])
+            best = self._compact_window_info(ranked[0])
             return {"matched": True, "count": len(matches), "match": match_mode, "window": best}
 
         raise AssertionError(
             f"assert_window failed: expected window matching {criteria} (match={match_mode!r}, case_sensitive={cs}) "
-            f"to be present, but found 0 matching windows among {len(all_windows)} open window(s)"
+            f"to be present, but found 0 matching windows among {total_windows} open window(s)"
+        )
+
+    def _run_wait_window(self, step: dict[str, Any]) -> dict[str, Any]:
+        """Poll window list until a matching window appears or disappears (zero sleep when already satisfied)."""
+        spec = normalize_wait_window_spec(step)
+        app_q: str | None = spec["app"]
+        title_q: str | None = spec["title"]
+        expect_absent: bool = spec["absent"]
+        cs: bool = spec["case_sensitive"]
+        match_mode: str = spec["match"]
+        timeout_ms: int = spec["timeout_ms"]
+        poll_s: float = float(spec["poll_ms"]) / 1000.0
+
+        flags = 0 if cs else re.IGNORECASE
+        app_rx = re.compile(app_q, flags) if (match_mode == "regex" and app_q is not None) else None
+        title_rx = re.compile(title_q, flags) if (match_mode == "regex" and title_q is not None) else None
+
+        criteria_parts: list[str] = []
+        if app_q is not None:
+            criteria_parts.append(f"app={app_q!r}")
+        if title_q is not None:
+            criteria_parts.append(f"title={title_q!r}")
+        criteria = ", ".join(criteria_parts)
+
+        t_start = time.monotonic()
+        deadline = t_start + (timeout_ms / 1000.0)
+        polls = 0
+        last_matches: list[dict[str, Any]] = []
+        last_total = 0
+
+        while True:
+            polls += 1
+            matches, total_windows = self._find_matching_windows(
+                app_q=app_q,
+                title_q=title_q,
+                match_mode=match_mode,
+                case_sensitive=cs,
+                app_rx=app_rx,
+                title_rx=title_rx,
+            )
+            last_matches = matches
+            last_total = total_windows
+            waited_ms = round((time.monotonic() - t_start) * 1000.0, 1)
+
+            if expect_absent:
+                if not matches:
+                    return {
+                        "absent": True,
+                        "count": 0,
+                        "match": match_mode,
+                        "waited_ms": waited_ms,
+                        "polls": polls,
+                    }
+            else:
+                if matches:
+                    ranked = sorted(matches, key=lambda w: (0 if w.get("active") else 1, 1 if w.get("minimized") else 0))
+                    best = self._compact_window_info(ranked[0])
+                    return {
+                        "matched": True,
+                        "count": len(matches),
+                        "match": match_mode,
+                        "window": best,
+                        "waited_ms": waited_ms,
+                        "polls": polls,
+                    }
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            if poll_s > 0.0:
+                time.sleep(min(poll_s, remaining))
+
+        if expect_absent:
+            ranked = sorted(last_matches, key=lambda w: (0 if w.get("active") else 1, 1 if w.get("minimized") else 0))
+            best = self._compact_window_info(ranked[0])
+            raise TargetNotFoundError(
+                f"wait_window timed out after {timeout_ms}ms: window matching {criteria} "
+                f"(match={match_mode!r}, case_sensitive={cs}) is still present "
+                f"({len(last_matches)} matching; first: app={best.get('app')!r}, title={best.get('title')!r}, id={best.get('id')!r})"
+            )
+
+        raise TargetNotFoundError(
+            f"wait_window timed out after {timeout_ms}ms: no window matching {criteria} "
+            f"(match={match_mode!r}, case_sensitive={cs}) appeared among {last_total} open window(s)"
         )
 
     def _run_assert_clipboard(self, step: dict[str, Any]) -> dict[str, Any]:
@@ -4069,7 +4219,7 @@ class DesktopEngine:
                     break
 
             op = str(raw_step.get("op") or raw_step.get("action") or "").lower()
-            if op not in ("wait", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "screenshot") and not (
+            if op not in ("wait", "wait_window", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "screenshot") and not (
                 op == "wait_any" and not _opt_bool(raw_step.get("click"), False)
             ):
                 had_mutation = True
@@ -4657,6 +4807,8 @@ class DesktopEngine:
             return self._run_assert_gone(step, None, background=True), extra_images
         if op == "assert_window":
             return self._run_assert_window(step), extra_images
+        if op == "wait_window":
+            return self._run_wait_window(step), extra_images
         if op == "assert_clipboard":
             return self._run_assert_clipboard(step), extra_images
         if op in ("move", "hover"):
@@ -5096,6 +5248,9 @@ class DesktopEngine:
 
         if op == "assert_window":
             return self._run_assert_window(step), extra_images, active_win
+
+        if op == "wait_window":
+            return self._run_wait_window(step), extra_images, active_win
 
         if op == "assert_clipboard":
             return self._run_assert_clipboard(step), extra_images, active_win
@@ -5581,7 +5736,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Execute batched desktop actions with a non-blocking 120Hz cyan AI cursor + click ripples (preserving "
             "your physical mouse). Chain full workflows in ONE call using launch, focus, open_url, wait_and_click, "
-            "wait_any, assert_text, assert_gone, assert_window, assert_clipboard, click_and_type, click(text=...), keys, repeat, and wait(change=true, timeout_ms=800). "
+            "wait_any, wait_window, assert_text, assert_gone, assert_window, assert_clipboard, click_and_type, click(text=...), keys, repeat, and wait(change=true, timeout_ms=800). "
             "Text targets resolve locally via AX + 8-thread parallel OCR; pass observe='none' on intermediate bursts."
         ),
         "inputSchema": {
@@ -5590,12 +5745,13 @@ TOOLS: list[dict[str, Any]] = [
                 "steps": {
                     "type": "array",
                     "description": (
-                        "Ordered steps. Ops: click, click_and_type, wait_and_click, wait_any, assert_text, assert_gone, assert_window, assert_clipboard, open_url, "
+                        "Ordered steps. Ops: click, click_and_type, wait_and_click, wait_any, wait_window, assert_text, assert_gone, assert_window, assert_clipboard, open_url, "
                         "keys, repeat, move/hover, drag, scroll, type, key/hotkey, ax_action, focus, window, launch, "
                         "wait, screenshot. Text targets support optional 'occurrence' (non-zero 1-based or negative index) "
                         "and 'near' (anchor string or {text, direction?: 'any'|'right'|'left'|'below'|'above', max_dist?}). "
                         "assert_gone verifies target text is absent (supports match: 'substring'|'exact'|'regex', exact, regex, case_sensitive, area, near, occurrence). "
                         "assert_window verifies window presence or absence by app and/or title (supports absent, match: 'substring'|'exact'|'regex', case_sensitive). "
+                        "wait_window polls until a window matching app and/or title appears or disappears (supports absent, match: 'substring'|'exact'|'regex', case_sensitive, timeout_ms, poll_ms). "
                         "assert_clipboard verifies clipboard content without leaking text (supports match: 'substring'|'exact'|'regex', exact, regex, case_sensitive, absent). "
                         "Any step also supports 'optional': true (skip target-not-found/timeout without bypassing policy) "
                         "and 'retry': 1..5 or {attempts: 1..5, delay_ms?: 0..2000}."
@@ -6539,7 +6695,16 @@ def run_schema() -> int:
     return 0
 
 
-VALID_CONFIG_CLIENTS = ("gemini", "claude", "codex", "cursor", "antigravity")
+VALID_CONFIG_CLIENTS = (
+    "gemini",
+    "claude",
+    "claude-desktop",
+    "codex",
+    "cursor",
+    "windsurf",
+    "cline",
+    "antigravity",
+)
 
 
 def build_client_config(
@@ -6576,21 +6741,44 @@ def build_client_config(
     notes: str
     if key == "gemini":
         cli_command = f"gemini mcp add -s user {SERVER_NAME} {launcher}"
-        config_path = "~/.gemini/settings.json"
-        notes = "Registers computer-use globally in Gemini CLI (~/.gemini/settings.json)."
+        config_path = r"%USERPROFILE%\.gemini\settings.json" if plat == "win32" else "~/.gemini/settings.json"
+        notes = f"Registers computer-use globally in Gemini CLI ({config_path})."
     elif key == "claude":
         cli_command = f"claude mcp add {SERVER_NAME} -- {launcher}"
-        config_path = "~/.claude.json"
+        config_path = r"%USERPROFILE%\.claude.json" if plat == "win32" else "~/.claude.json"
         notes = "Registers computer-use in Claude Code via stdio."
+    elif key == "claude-desktop":
+        if plat == "darwin":
+            config_path = "~/Library/Application Support/Claude/claude_desktop_config.json"
+        elif plat == "win32":
+            config_path = r"%APPDATA%\Claude\claude_desktop_config.json"
+        else:
+            config_path = "~/.config/Claude/claude_desktop_config.json"
+        notes = f"Merge the mcpServers entry into {config_path} and restart Claude Desktop."
     elif key == "codex":
         cli_command = f"codex mcp add {SERVER_NAME} -- {launcher}"
-        config_path = "~/.codex/config.toml"
+        config_path = r"%USERPROFILE%\.codex\config.toml" if plat == "win32" else "~/.codex/config.toml"
         notes = "Registers computer-use in Codex CLI via stdio."
     elif key == "cursor":
-        config_path = "~/.cursor/mcp.json"
-        notes = "Add the mcpServers entry to ~/.cursor/mcp.json (or .cursor/mcp.json per project)."
+        config_path = r"%USERPROFILE%\.cursor\mcp.json" if plat == "win32" else "~/.cursor/mcp.json"
+        notes = f"Add the mcpServers entry to {config_path} (or .cursor/mcp.json per project)."
+    elif key == "windsurf":
+        config_path = r"%USERPROFILE%\.codeium\windsurf\mcp_config.json" if plat == "win32" else "~/.codeium/windsurf/mcp_config.json"
+        notes = f"Add the mcpServers entry to {config_path} and reload Windsurf MCP servers."
+    elif key == "cline":
+        if plat == "darwin":
+            config_path = "~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"
+        elif plat == "win32":
+            config_path = r"%APPDATA%\Code\User\globalStorage\saoudrizwan.claude-dev\settings\cline_mcp_settings.json"
+        else:
+            config_path = "~/.config/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"
+        notes = f"Add the mcpServers entry to {config_path} and refresh MCP servers in Cline."
     else:
-        config_path = "~/.gemini/config/plugins/computer-use/mcp_config.json"
+        config_path = (
+            r"%USERPROFILE%\.gemini\config\plugins\computer-use\mcp_config.json"
+            if plat == "win32"
+            else "~/.gemini/config/plugins/computer-use/mcp_config.json"
+        )
         notes = "Run ./install.sh (or install.ps1 on Windows) and restart Antigravity."
 
     return {
@@ -6601,6 +6789,31 @@ def build_client_config(
         "config_path": config_path,
         "config": config_json,
         "notes": notes,
+    }
+
+
+def build_all_client_configs(
+    *,
+    python_exe: str | None = None,
+    server_script: str | None = None,
+    launcher_path: str | None = None,
+    platform_name: str | None = None,
+) -> dict[str, Any]:
+    """Build MCP registration configs for every supported client."""
+    return {
+        "server": SERVER_NAME,
+        "version": SERVER_VERSION,
+        "platform": platform_name or sys.platform,
+        "clients": [
+            build_client_config(
+                client,
+                python_exe=python_exe,
+                server_script=server_script,
+                launcher_path=launcher_path,
+                platform_name=platform_name,
+            )
+            for client in VALID_CONFIG_CLIENTS
+        ],
     }
 
 
@@ -6619,6 +6832,12 @@ def format_client_config_text(payload: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_all_client_configs_text(payload: dict[str, Any]) -> str:
+    """Format build_all_client_configs() output for terminal display."""
+    blocks = [format_client_config_text(item) for item in payload["clients"]]
+    return "\n\n---\n\n".join(blocks)
+
+
 def run_print_config(
     client: str,
     *,
@@ -6629,6 +6848,19 @@ def run_print_config(
     platform_name: str | None = None,
 ) -> int:
     """Print ready-to-use MCP client registration config without booting desktop backends."""
+    key = str(client).strip().lower()
+    if key == "all":
+        payload = build_all_client_configs(
+            python_exe=python_exe,
+            server_script=server_script,
+            launcher_path=launcher_path,
+            platform_name=platform_name,
+        )
+        if as_json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(format_all_client_configs_text(payload))
+        return 0
     payload = build_client_config(
         client,
         python_exe=python_exe,
@@ -6662,7 +6894,7 @@ def main() -> None:
     parser.add_argument("--selftest", action="store_true", help="Run non-destructive protocol and backend checks")
     parser.add_argument("--doctor", action="store_true", help="Run non-destructive host environment and dependency diagnostics")
     parser.add_argument("--schema", action="store_true", help="Export MCP server and tool JSON Schema matching tools/list")
-    parser.add_argument("--print-config", choices=VALID_CONFIG_CLIENTS, default=None, metavar="CLIENT", help="Print ready-to-use MCP registration command and JSON config for gemini, claude, codex, cursor, or antigravity")
+    parser.add_argument("--print-config", choices=(*VALID_CONFIG_CLIENTS, "all"), default=None, metavar="CLIENT", help="Print ready-to-use MCP registration command and JSON config for gemini, claude, claude-desktop, codex, cursor, windsurf, cline, antigravity, or all")
     parser.add_argument("--check-policy", metavar="TARGET", default=None, help="Evaluate active COMPUTER_USE_ALLOW_APPS/DENY_APPS policy against an app, command, or URL without launching anything (exit 0=allowed, 2=denied)")
     parser.add_argument("--kind", choices=VALID_POLICY_KINDS, default=None, help="Target kind for --check-policy (app, command, or url; auto-detected if omitted)")
     parser.add_argument("--validate-steps", metavar="STEPS_JSON", default=None, help="Preflight-validate a JSON step runbook (file path or '-' for stdin) against schema and active app policy (exit 0=valid, 2=invalid, 1=read/JSON error)")
@@ -6740,9 +6972,9 @@ def main() -> None:
         )
     )
     if args.json and json_modes == 0 and not args.schema:
-        parser.error("--json requires --selftest, --bench, --doctor, --check-policy, --validate-steps, --audit-summary, --export-steps, --filter-trace, --trace-timeline, --merge-traces, --replay-dry-run, --trace-stats, or --diff-traces")
+        parser.error("--json requires --selftest, --bench, --doctor, --print-config, --check-policy, --validate-steps, --audit-summary, --export-steps, --filter-trace, --trace-timeline, --merge-traces, --replay-dry-run, --trace-stats, or --diff-traces")
     if args.json and (json_modes + (1 if args.schema else 0)) > 1:
-        parser.error("--json cannot combine --selftest, --bench, --doctor, --check-policy, --validate-steps, --audit-summary, --export-steps, --filter-trace, --trace-timeline, --merge-traces, --replay-dry-run, --trace-stats, and --diff-traces")
+        parser.error("--json cannot combine --selftest, --bench, --doctor, --print-config, --check-policy, --validate-steps, --audit-summary, --export-steps, --filter-trace, --trace-timeline, --merge-traces, --replay-dry-run, --trace-stats, and --diff-traces")
 
     diff_threshold = DEFAULT_LATENCY_THRESHOLD_PCT if args.latency_threshold_pct is None else args.latency_threshold_pct
     timeline_fmt = "json" if (args.json and args.format is None) else (args.format or "text")

@@ -1761,7 +1761,7 @@ def _summarize_step_target(op: str, args_obj: Mapping[str, Any] | None) -> str:
         return f"{len(seq)} keys"
     if op == "wait_any" and isinstance(args_obj.get("texts"), list):
         return " | ".join(str(x) for x in args_obj["texts"][:3])[:48]
-    if op == "assert_window":
+    if op in ("assert_window", "wait_window"):
         parts = [str(args_obj[k]) for k in ("app", "title") if args_obj.get(k)]
         prefix = "absent:" if args_obj.get("absent") else ""
         return (prefix + " / ".join(parts))[:48]

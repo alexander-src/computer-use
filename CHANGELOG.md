@@ -2,6 +2,14 @@
 
 All notable changes to `computer-use` are documented here.
 
+## [2.17.0] - 2026-12-20
+
+### Polling `wait_window` step op and expanded `--print-config` client coverage
+
+- Added `wait_window` to `desktop_act` across foreground and background modes via `normalize_wait_window_spec()` and `_run_wait_window()`, sharing window-matching logic with `assert_window`. Polls for window appearance (`absent: false`) or closure (`absent: true`) by `app` and/or `title` (`match`: `substring`, `exact`, or `regex`, plus `case_sensitive`, `timeout_ms`, and `poll_ms`), returning `{matched, count, match, window, waited_ms, polls}` or `{absent, count: 0, match, waited_ms, polls}` with zero sleep when already satisfied, and raising `TargetNotFoundError` on timeout so `optional: true` and bounded `retry` work cleanly. Wired into `validate_act_steps()`, `dry_run`, `--validate-steps`, `--export-steps`, `--trace-timeline`, and `--schema`.
+- Expanded `--print-config` (`VALID_CONFIG_CLIENTS`, `build_client_config()`, `build_all_client_configs()`, `format_all_client_configs_text()`, `run_print_config()`) to cover `claude-desktop`, `windsurf`, `cline`, and `all` alongside `gemini`, `claude`, `codex`, `cursor`, and `antigravity`, with platform-specific config paths on Linux, macOS, and Windows.
+- Added cross-platform unit and CLI tests in `tests/test_wait_window_and_print_config.py`.
+
 ## [2.16.0] - 2026-12-09
 
 ### Native Linux Wayland/X11 window-attach background engine and Gemini CLI config helper
