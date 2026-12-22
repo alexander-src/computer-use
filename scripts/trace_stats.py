@@ -1765,6 +1765,16 @@ def _summarize_step_target(op: str, args_obj: Mapping[str, Any] | None) -> str:
         parts = [str(args_obj[k]) for k in ("app", "title") if args_obj.get(k)]
         prefix = "absent:" if args_obj.get("absent") else ""
         return (prefix + " / ".join(parts))[:48]
+    if op == "wait_stable":
+        parts = [f"stable={args_obj.get('stable_ms', 350)}ms"]
+        if args_obj.get("scope"):
+            parts.append(f"scope={args_obj['scope']}")
+        for k in ("app", "title"):
+            if args_obj.get(k):
+                parts.append(f"{k}={args_obj[k]}")
+        if args_obj.get("area"):
+            parts.append(f"area={args_obj['area']}")
+        return " ".join(parts)[:48]
     if op == "assert_clipboard":
         m = str(args_obj.get("match") or ("regex" if args_obj.get("regex") else ("exact" if args_obj.get("exact") else "substring")))
         prefix = "absent:" if args_obj.get("absent") else ""

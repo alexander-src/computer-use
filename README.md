@@ -90,7 +90,7 @@ Measured live on Arch Linux (KDE Plasma 6 Wayland, `1920x1080`) with `python3 sc
 | Tool | What it does |
 | --- | --- |
 | `desktop_observe` | Returns windows, AT-SPI2/UIA/AX `[ref]` diff tree, inline `[x,y]` OCR text, optional window/area ROI crop, and JPEG fallback when OCR is sparse. |
-| `desktop_act` | Runs batched steps (`launch`, `open_url`, `click`, `click_and_type`, `wait_and_click`, `wait_any`, `wait_window`, `assert_text`, `assert_gone`, `assert_window`, `assert_clipboard`, `drag`, `scroll`, `type`, `keys`, `repeat`, `ax_action`, `window`, `wait`) with `dry_run`, `optional`/`retry`, policy checks, and `background: true`. |
+| `desktop_act` | Runs batched steps (`launch`, `open_url`, `click`, `click_and_type`, `wait_and_click`, `wait_any`, `wait_window`, `wait_stable`, `assert_text`, `assert_gone`, `assert_window`, `assert_clipboard`, `drag`, `scroll`, `type`, `keys`, `repeat`, `ax_action`, `window`, `wait`) with `dry_run`, `optional`/`retry`, policy checks, and `background: true`. |
 | `desktop_background` | Starts, attaches to an existing window, launches into, inspects, or stops a background session without stealing focus or moving your mouse. |
 | `desktop_screenshot` | Captures `screen`, `active`, `window`, `area`, `ref`, or `background` with optional `[ref]` badges, `0..1000` grid, and `diff_from_last`. |
 | `desktop_windows` | Lists, focuses, resizes, minimizes/maximizes, closes, or launches windows with unified cross-OS matching and app policy guards. |
@@ -106,7 +106,7 @@ computer-use-mcp --demo-cursor
 python3 -m unittest discover -s tests -v
 ```
 
-Full CLI reference (`--schema`, `--print-config`, `--check-policy`, `--validate-steps`, `--trace-stats`, `--trace-timeline`, `--diff-traces`, `--filter-trace`, `--export-steps`, `--merge-traces`, `--audit-summary`) and environment variables (`COMPUTER_USE_ALLOW_APPS`, `COMPUTER_USE_DENY_APPS`, `COMPUTER_USE_AUDIT_LOG`, `COMPUTER_USE_TRACE_FILE`) are documented in [docs/CLI.md](docs/CLI.md). See [CHANGELOG.md](CHANGELOG.md) for release notes (`v2.17.0`).
+Full CLI reference (`--schema`, `--print-config`, `--check-policy`, `--validate-steps`, `--trace-stats`, `--trace-timeline`, `--diff-traces`, `--filter-trace`, `--export-steps`, `--merge-traces`, `--audit-summary`) and environment variables (`COMPUTER_USE_ALLOW_APPS`, `COMPUTER_USE_DENY_APPS`, `COMPUTER_USE_AUDIT_LOG`, `COMPUTER_USE_TRACE_FILE`) are documented in [docs/CLI.md](docs/CLI.md). See [CHANGELOG.md](CHANGELOG.md) for release notes (`v2.18.0`).
 
 ## Limitations
 

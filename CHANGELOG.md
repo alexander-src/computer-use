@@ -2,6 +2,14 @@
 
 All notable changes to `computer-use` are documented here.
 
+## [2.18.0] - 2026-12-22
+
+### Visual settle `wait_stable` step op across foreground and background modes
+
+- Added `wait_stable` to `desktop_act` (`normalize_wait_stable_spec()` and `DesktopEngine._run_wait_stable()`), polling consecutive captures via `capture.diff_frames()` until frame deltas remain at or below `threshold_pct` (default `0.15%`) for `stable_ms` (default `350ms`). Supports foreground `scope` (`screen`, `active`, `window`, `area`), background capture (`screen`, `area`), `window_id`/`app`/`title` filtering, `timeout_ms`, and `poll_ms`, raising `TargetNotFoundError` on timeout or missing target window so `optional: true` and `retry` work consistently.
+- Wired `wait_stable` into `validate_act_steps()`, `dry_run`, `--validate-steps`, `--export-steps`, `--trace-timeline`, `scripts/trace_stats.py`, and `--schema`, and bumped `SERVER_VERSION` and `plugin.json` to `2.18.0`.
+- Added cross-platform unit, mock-capture, trace, and CLI tests in `tests/test_wait_stable.py`.
+
 ## [2.17.0] - 2026-12-20
 
 ### Polling `wait_window` step op and expanded `--print-config` client coverage

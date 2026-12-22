@@ -116,7 +116,7 @@ from trace_stats import (
 from uinput_driver import _split_combo_tokens
 
 SERVER_NAME = "computer-use"
-SERVER_VERSION = "2.17.0"
+SERVER_VERSION = "2.18.0"
 PROTOCOL_VERSION = "2024-11-05"
 
 _LINUX_SHIFT_V_TERMINALS = (
@@ -217,12 +217,12 @@ _AUDIT_DEFAULT_MAX_BYTES = 5 * 1024 * 1024  # 5 MiB
 _AUDIT_DEFAULT_BACKUPS = 3
 
 _FOREGROUND_ACT_OPS = frozenset({
-    "click", "click_and_type", "wait_and_click", "wait_any", "wait_window", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "open_url", "keys", "repeat",
+    "click", "click_and_type", "wait_and_click", "wait_any", "wait_window", "wait_stable", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "open_url", "keys", "repeat",
     "move", "hover", "drag", "scroll", "type", "key", "hotkey", "press",
     "ax_action", "focus", "window", "launch", "wait", "screenshot",
 })
 _BACKGROUND_ACT_OPS = frozenset({
-    "click", "click_and_type", "wait_and_click", "wait_any", "wait_window", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "keys", "repeat",
+    "click", "click_and_type", "wait_and_click", "wait_any", "wait_window", "wait_stable", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "keys", "repeat",
     "move", "hover", "drag", "scroll", "type", "key", "hotkey", "press",
     "launch", "wait", "screenshot",
 })
@@ -383,6 +383,92 @@ def normalize_wait_window_spec(step: dict[str, Any]) -> dict[str, Any]:
     spec["timeout_ms"] = timeout_ms
     spec["poll_ms"] = poll_ms
     return spec
+
+
+def normalize_wait_stable_spec(step: dict[str, Any], *, background: bool = False) -> dict[str, Any]:
+    """Validate and normalize wait_stable parameters (stable_ms, timeout_ms, poll_ms, threshold_pct, scope, area, window filters)."""
+    raw_stable = step.get("stable_ms")
+    if raw_stable is None:
+        stable_ms = 350
+    elif isinstance(raw_stable, bool) or not isinstance(raw_stable, (int, float)):
+        raise ValueError(f"wait_stable 'stable_ms' must be a number >= 0, got {type(raw_stable).__name__}")
+    elif not math.isfinite(float(raw_stable)) or float(raw_stable) < 0:
+        raise ValueError(f"wait_stable 'stable_ms' must be finite and >= 0, got {raw_stable!r}")
+    else:
+        stable_ms = int(round(float(raw_stable)))
+
+    raw_timeout = step.get("timeout_ms")
+    if raw_timeout is None:
+        timeout_ms = 5000
+    elif isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+        raise ValueError(f"wait_stable 'timeout_ms' must be a number >= 0, got {type(raw_timeout).__name__}")
+    elif not math.isfinite(float(raw_timeout)) or float(raw_timeout) < 0:
+        raise ValueError(f"wait_stable 'timeout_ms' must be finite and >= 0, got {raw_timeout!r}")
+    else:
+        timeout_ms = int(round(float(raw_timeout)))
+
+    raw_poll = step.get("poll_ms")
+    if raw_poll is None:
+        poll_ms = 40.0
+    elif isinstance(raw_poll, bool) or not isinstance(raw_poll, (int, float)):
+        raise ValueError(f"wait_stable 'poll_ms' must be a number >= 0, got {type(raw_poll).__name__}")
+    elif not math.isfinite(float(raw_poll)) or float(raw_poll) < 0:
+        raise ValueError(f"wait_stable 'poll_ms' must be finite and >= 0, got {raw_poll!r}")
+    else:
+        poll_ms = float(raw_poll)
+
+    raw_thresh = step.get("threshold_pct")
+    if raw_thresh is None:
+        threshold_pct = 0.15
+    elif isinstance(raw_thresh, bool) or not isinstance(raw_thresh, (int, float)):
+        raise ValueError(f"wait_stable 'threshold_pct' must be a number in [0, 100], got {type(raw_thresh).__name__}")
+    elif not math.isfinite(float(raw_thresh)) or not (0.0 <= float(raw_thresh) <= 100.0):
+        raise ValueError(f"wait_stable 'threshold_pct' must be finite in [0, 100], got {raw_thresh!r}")
+    else:
+        threshold_pct = float(raw_thresh)
+
+    for fk in ("window_id", "app", "title"):
+        rv = step.get(fk)
+        if rv is not None and not isinstance(rv, str):
+            raise ValueError(f"wait_stable '{fk}' must be a string, got {type(rv).__name__}")
+    win_id = _opt_str(step.get("window_id"), "") or None
+    app_q = _opt_str(step.get("app"), "") or None
+    title_q = _opt_str(step.get("title"), "") or None
+
+    raw_scope = step.get("scope")
+    if raw_scope is None:
+        if step.get("area") is not None:
+            scope = "area"
+        elif not background and any(v is not None for v in (win_id, app_q, title_q)):
+            scope = "window"
+        else:
+            scope = "screen"
+    elif not isinstance(raw_scope, str):
+        raise ValueError(f"wait_stable 'scope' must be a string, got {type(raw_scope).__name__}")
+    else:
+        scope = raw_scope.strip().lower() or "screen"
+
+    valid_scopes = ("screen", "area") if background else ("screen", "active", "window", "area")
+    if scope not in valid_scopes:
+        raise ValueError(
+            f"Unsupported wait_stable scope for {'background' if background else 'foreground'}: {scope!r}"
+        )
+
+    area = DesktopEngine._parse_area(step.get("area"), required=(scope == "area"))
+    if scope == "window" and not any(v is not None for v in (win_id, app_q, title_q)):
+        raise ValueError("wait_stable with scope='window' requires at least one of 'window_id', 'app', or 'title'")
+
+    return {
+        "stable_ms": stable_ms,
+        "timeout_ms": timeout_ms,
+        "poll_ms": poll_ms,
+        "threshold_pct": threshold_pct,
+        "scope": scope,
+        "area": area,
+        "window_id": win_id,
+        "app": app_q,
+        "title": title_q,
+    }
 
 
 def normalize_assert_clipboard_spec(step: dict[str, Any]) -> dict[str, Any]:
@@ -1084,6 +1170,23 @@ def validate_act_steps(
                         entry["app"] = wspec["app"]
                     if wspec["title"] is not None:
                         entry["title"] = wspec["title"]
+                elif op == "wait_stable":
+                    sspec = normalize_wait_stable_spec(raw_step, background=background)
+                    entry.update({
+                        "scope": sspec["scope"],
+                        "stable_ms": sspec["stable_ms"],
+                        "timeout_ms": sspec["timeout_ms"],
+                        "poll_ms": sspec["poll_ms"],
+                        "threshold_pct": sspec["threshold_pct"],
+                    })
+                    if sspec["area"] is not None:
+                        entry["area"] = list(sspec["area"])
+                    if sspec["window_id"] is not None:
+                        entry["window_id"] = sspec["window_id"]
+                    if sspec["app"] is not None:
+                        entry["app"] = sspec["app"]
+                    if sspec["title"] is not None:
+                        entry["title"] = sspec["title"]
                 elif op == "assert_clipboard":
                     cspec = normalize_assert_clipboard_spec(raw_step)
                     entry.update({
@@ -2554,6 +2657,116 @@ class DesktopEngine:
         raise TargetNotFoundError(
             f"wait_window timed out after {timeout_ms}ms: no window matching {criteria} "
             f"(match={match_mode!r}, case_sensitive={cs}) appeared among {last_total} open window(s)"
+        )
+
+    def _run_wait_stable(
+        self,
+        step: dict[str, Any],
+        active_win: dict[str, Any] | None = None,
+        *,
+        background: bool = False,
+    ) -> dict[str, Any]:
+        """Poll screen, active/named window, area, or background frame until consecutive diffs stay <= threshold_pct for stable_ms."""
+        spec = normalize_wait_stable_spec(step, background=background)
+        stable_ms: int = max(0, min(15000, spec["stable_ms"]))
+        timeout_ms: int = max(0, min(30000, spec["timeout_ms"]))
+        poll_s: float = max(0.0, min(1.0, float(spec["poll_ms"]) / 1000.0))
+        threshold_pct: float = float(spec["threshold_pct"])
+        scope: str = spec["scope"]
+        area: tuple[int, int, int, int] | None = spec["area"]
+
+        wid: str | None = None
+        active_rect: tuple[int, int, int, int] | None = None
+        ignore_rects: list[tuple[int, int, int, int]] = []
+        if not background:
+            ignore_rects = self._overlay_ignore_rects()
+            if scope == "active":
+                if active_win and all(k in active_win for k in ("x", "y", "w", "h")):
+                    active_rect = (
+                        int(active_win["x"]),
+                        int(active_win["y"]),
+                        int(active_win["w"]),
+                        int(active_win["h"]),
+                    )
+            elif scope == "window":
+                win = self.windows.find_window(
+                    window_id=spec["window_id"],
+                    app=spec["app"],
+                    title=spec["title"],
+                )
+                if win is None:
+                    raise TargetNotFoundError(
+                        f"wait_stable: target window not found (window_id={spec['window_id']!r}, "
+                        f"app={spec['app']!r}, title={spec['title']!r})"
+                    )
+                wid = win.get("id")
+                if all(k in win for k in ("x", "y", "w", "h")):
+                    active_rect = (int(win["x"]), int(win["y"]), int(win["w"]), int(win["h"]))
+
+        def _cap() -> Frame:
+            if background:
+                return self._capture_background(area=area)
+            return self._capture_screen(
+                scope=scope,
+                area=area,
+                window_id=wid,
+                active_rect=active_rect,
+                include_cursor=False,
+            )
+
+        t_start = time.monotonic()
+        deadline = t_start + (timeout_ms / 1000.0)
+        stable_req_s = stable_ms / 1000.0
+
+        prev_frame = _cap()
+        settled_since = time.monotonic()
+        captures = 1
+        resets = 0
+        last_changed_pct = 0.0
+        max_changed_pct = 0.0
+
+        while True:
+            remaining = deadline - time.monotonic()
+            if captures >= 2 and remaining <= 0.0:
+                break
+            if poll_s > 0.0 and remaining > 0.0:
+                time.sleep(min(poll_s, remaining))
+
+            cur_frame = _cap()
+            captures += 1
+            now = time.monotonic()
+            d = self.capture.diff_frames(prev_frame, cur_frame, ignore_rects=ignore_rects)
+            changed_pct = float(d.get("changed_pct", 0.0))
+            last_changed_pct = changed_pct
+            if changed_pct > max_changed_pct:
+                max_changed_pct = changed_pct
+
+            if changed_pct > threshold_pct:
+                settled_since = now
+                resets += 1
+            else:
+                stable_elapsed_s = now - settled_since
+                if stable_elapsed_s >= stable_req_s:
+                    return {
+                        "stable": True,
+                        "scope": scope,
+                        "stable_ms": round(stable_elapsed_s * 1000.0, 1),
+                        "waited_ms": round((now - t_start) * 1000.0, 1),
+                        "captures": captures,
+                        "resets": resets,
+                        "changed_pct": round(last_changed_pct, 3),
+                        "max_changed_pct": round(max_changed_pct, 3),
+                        "threshold_pct": threshold_pct,
+                    }
+
+            prev_frame = cur_frame
+            if time.monotonic() >= deadline:
+                break
+
+        raise TargetNotFoundError(
+            f"wait_stable timed out after {timeout_ms}ms: display did not stay within "
+            f"threshold_pct={threshold_pct}% for {stable_ms}ms "
+            f"(scope={scope!r}, captures={captures}, resets={resets}, last_changed_pct={last_changed_pct:.2f})"
         )
 
     def _run_assert_clipboard(self, step: dict[str, Any]) -> dict[str, Any]:
@@ -4219,7 +4432,7 @@ class DesktopEngine:
                     break
 
             op = str(raw_step.get("op") or raw_step.get("action") or "").lower()
-            if op not in ("wait", "wait_window", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "screenshot") and not (
+            if op not in ("wait", "wait_window", "wait_stable", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "screenshot") and not (
                 op == "wait_any" and not _opt_bool(raw_step.get("click"), False)
             ):
                 had_mutation = True
@@ -4809,6 +5022,8 @@ class DesktopEngine:
             return self._run_assert_window(step), extra_images
         if op == "wait_window":
             return self._run_wait_window(step), extra_images
+        if op == "wait_stable":
+            return self._run_wait_stable(step, None, background=True), extra_images
         if op == "assert_clipboard":
             return self._run_assert_clipboard(step), extra_images
         if op in ("move", "hover"):
@@ -5251,6 +5466,9 @@ class DesktopEngine:
 
         if op == "wait_window":
             return self._run_wait_window(step), extra_images, active_win
+
+        if op == "wait_stable":
+            return self._run_wait_stable(step, active_win, background=False), extra_images, active_win
 
         if op == "assert_clipboard":
             return self._run_assert_clipboard(step), extra_images, active_win
@@ -5736,7 +5954,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Execute batched desktop actions with a non-blocking 120Hz cyan AI cursor + click ripples (preserving "
             "your physical mouse). Chain full workflows in ONE call using launch, focus, open_url, wait_and_click, "
-            "wait_any, wait_window, assert_text, assert_gone, assert_window, assert_clipboard, click_and_type, click(text=...), keys, repeat, and wait(change=true, timeout_ms=800). "
+            "wait_any, wait_window, wait_stable, assert_text, assert_gone, assert_window, assert_clipboard, click_and_type, click(text=...), keys, repeat, and wait(change=true, timeout_ms=800). "
             "Text targets resolve locally via AX + 8-thread parallel OCR; pass observe='none' on intermediate bursts."
         ),
         "inputSchema": {
@@ -5745,13 +5963,14 @@ TOOLS: list[dict[str, Any]] = [
                 "steps": {
                     "type": "array",
                     "description": (
-                        "Ordered steps. Ops: click, click_and_type, wait_and_click, wait_any, wait_window, assert_text, assert_gone, assert_window, assert_clipboard, open_url, "
+                        "Ordered steps. Ops: click, click_and_type, wait_and_click, wait_any, wait_window, wait_stable, assert_text, assert_gone, assert_window, assert_clipboard, open_url, "
                         "keys, repeat, move/hover, drag, scroll, type, key/hotkey, ax_action, focus, window, launch, "
                         "wait, screenshot. Text targets support optional 'occurrence' (non-zero 1-based or negative index) "
                         "and 'near' (anchor string or {text, direction?: 'any'|'right'|'left'|'below'|'above', max_dist?}). "
                         "assert_gone verifies target text is absent (supports match: 'substring'|'exact'|'regex', exact, regex, case_sensitive, area, near, occurrence). "
                         "assert_window verifies window presence or absence by app and/or title (supports absent, match: 'substring'|'exact'|'regex', case_sensitive). "
                         "wait_window polls until a window matching app and/or title appears or disappears (supports absent, match: 'substring'|'exact'|'regex', case_sensitive, timeout_ms, poll_ms). "
+                        "wait_stable polls until consecutive captures stay within threshold_pct (default 0.15%) for stable_ms (default 350ms, supports scope: 'screen'|'active'|'window'|'area', area, app/title/window_id, timeout_ms, poll_ms). "
                         "assert_clipboard verifies clipboard content without leaking text (supports match: 'substring'|'exact'|'regex', exact, regex, case_sensitive, absent). "
                         "Any step also supports 'optional': true (skip target-not-found/timeout without bypassing policy) "
                         "and 'retry': 1..5 or {attempts: 1..5, delay_ms?: 0..2000}."
