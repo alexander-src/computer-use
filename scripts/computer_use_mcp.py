@@ -116,7 +116,7 @@ from trace_stats import (
 from uinput_driver import _split_combo_tokens
 
 SERVER_NAME = "computer-use"
-SERVER_VERSION = "2.18.0"
+SERVER_VERSION = "2.19.0"
 PROTOCOL_VERSION = "2024-11-05"
 
 _LINUX_SHIFT_V_TERMINALS = (
@@ -217,12 +217,12 @@ _AUDIT_DEFAULT_MAX_BYTES = 5 * 1024 * 1024  # 5 MiB
 _AUDIT_DEFAULT_BACKUPS = 3
 
 _FOREGROUND_ACT_OPS = frozenset({
-    "click", "click_and_type", "wait_and_click", "wait_any", "wait_window", "wait_stable", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "open_url", "keys", "repeat",
+    "click", "click_and_type", "wait_and_click", "wait_any", "wait_window", "wait_stable", "wait_clipboard", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "open_url", "keys", "repeat",
     "move", "hover", "drag", "scroll", "type", "key", "hotkey", "press",
     "ax_action", "focus", "window", "launch", "wait", "screenshot",
 })
 _BACKGROUND_ACT_OPS = frozenset({
-    "click", "click_and_type", "wait_and_click", "wait_any", "wait_window", "wait_stable", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "keys", "repeat",
+    "click", "click_and_type", "wait_and_click", "wait_any", "wait_window", "wait_stable", "wait_clipboard", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "keys", "repeat",
     "move", "hover", "drag", "scroll", "type", "key", "hotkey", "press",
     "launch", "wait", "screenshot",
 })
@@ -239,7 +239,7 @@ _MAX_STEP_RETRY_DELAY_MS = 2000
 _DEFAULT_STEP_RETRY_DELAY_MS = 100
 _TRACE_SCHEMA_VERSION = 1
 _TRACE_ALWAYS_REDACT_KEYS = frozenset({"value", "type_text", "clipboard", "password", "secret", "token"})
-_TRACE_TEXT_REDACT_OPS = frozenset({"type", "click_and_type", "assert_clipboard"})
+_TRACE_TEXT_REDACT_OPS = frozenset({"type", "click_and_type", "assert_clipboard", "wait_clipboard"})
 
 _OPTIONAL_SKIP_SUBSTRINGS = (
     "not found",
@@ -356,30 +356,43 @@ def normalize_assert_window_spec(step: dict[str, Any]) -> dict[str, Any]:
     return _normalize_window_match_spec(step, op_name="assert_window")
 
 
-def normalize_wait_window_spec(step: dict[str, Any]) -> dict[str, Any]:
-    """Validate and normalize wait_window parameters (app/title, absent, case_sensitive, match, timeout_ms, poll_ms)."""
-    spec = _normalize_window_match_spec(step, op_name="wait_window")
-
+def _normalize_poll_timeout_params(
+    step: dict[str, Any],
+    *,
+    op_name: str,
+    default_timeout_ms: int,
+    default_poll_ms: float = 25.0,
+) -> tuple[int, float]:
+    """Validate and normalize finite non-negative timeout_ms and poll_ms parameters."""
     raw_timeout = step.get("timeout_ms")
     if raw_timeout is None:
-        timeout_ms = 3000
+        timeout_ms = default_timeout_ms
     elif isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
-        raise ValueError(f"wait_window 'timeout_ms' must be a number >= 0, got {type(raw_timeout).__name__}")
+        raise ValueError(f"{op_name} 'timeout_ms' must be a number >= 0, got {type(raw_timeout).__name__}")
     elif not math.isfinite(float(raw_timeout)) or float(raw_timeout) < 0:
-        raise ValueError(f"wait_window 'timeout_ms' must be finite and >= 0, got {raw_timeout!r}")
+        raise ValueError(f"{op_name} 'timeout_ms' must be finite and >= 0, got {raw_timeout!r}")
     else:
         timeout_ms = int(round(float(raw_timeout)))
 
     raw_poll = step.get("poll_ms")
     if raw_poll is None:
-        poll_ms = 25.0
+        poll_ms = default_poll_ms
     elif isinstance(raw_poll, bool) or not isinstance(raw_poll, (int, float)):
-        raise ValueError(f"wait_window 'poll_ms' must be a number >= 0, got {type(raw_poll).__name__}")
+        raise ValueError(f"{op_name} 'poll_ms' must be a number >= 0, got {type(raw_poll).__name__}")
     elif not math.isfinite(float(raw_poll)) or float(raw_poll) < 0:
-        raise ValueError(f"wait_window 'poll_ms' must be finite and >= 0, got {raw_poll!r}")
+        raise ValueError(f"{op_name} 'poll_ms' must be finite and >= 0, got {raw_poll!r}")
     else:
         poll_ms = float(raw_poll)
 
+    return timeout_ms, poll_ms
+
+
+def normalize_wait_window_spec(step: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize wait_window parameters (app/title, absent, case_sensitive, match, timeout_ms, poll_ms)."""
+    spec = _normalize_window_match_spec(step, op_name="wait_window")
+    timeout_ms, poll_ms = _normalize_poll_timeout_params(
+        step, op_name="wait_window", default_timeout_ms=3000, default_poll_ms=25.0,
+    )
     spec["timeout_ms"] = timeout_ms
     spec["poll_ms"] = poll_ms
     return spec
@@ -471,20 +484,20 @@ def normalize_wait_stable_spec(step: dict[str, Any], *, background: bool = False
     }
 
 
-def normalize_assert_clipboard_spec(step: dict[str, Any]) -> dict[str, Any]:
-    """Validate and normalize assert_clipboard parameters (text, match/exact/regex, case_sensitive, absent)."""
+def _normalize_clipboard_match_spec(step: dict[str, Any], *, op_name: str) -> dict[str, Any]:
+    """Validate and normalize shared clipboard matching parameters for assert_clipboard and wait_clipboard."""
     raw_q = step.get("text")
     if not isinstance(raw_q, str) or not raw_q.strip():
-        raise ValueError("assert_clipboard requires a non-empty 'text' string")
+        raise ValueError(f"{op_name} requires a non-empty 'text' string")
 
     raw_absent = step.get("absent")
     if raw_absent is not None and not isinstance(raw_absent, bool):
-        raise ValueError(f"assert_clipboard 'absent' must be a boolean, got {type(raw_absent).__name__}")
+        raise ValueError(f"{op_name} 'absent' must be a boolean, got {type(raw_absent).__name__}")
     absent_flag = bool(raw_absent) if raw_absent is not None else False
 
     raw_cs = step.get("case_sensitive")
     if raw_cs is not None and not isinstance(raw_cs, bool):
-        raise ValueError(f"assert_clipboard 'case_sensitive' must be a boolean, got {type(raw_cs).__name__}")
+        raise ValueError(f"{op_name} 'case_sensitive' must be a boolean, got {type(raw_cs).__name__}")
     cs_flag = bool(raw_cs) if raw_cs is not None else False
 
     match_mode = normalize_assert_match_mode(step, pattern=raw_q, case_sensitive=cs_flag)
@@ -494,6 +507,22 @@ def normalize_assert_clipboard_spec(step: dict[str, Any]) -> dict[str, Any]:
         "case_sensitive": cs_flag,
         "match": match_mode,
     }
+
+
+def normalize_assert_clipboard_spec(step: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize assert_clipboard parameters (text, match/exact/regex, case_sensitive, absent)."""
+    return _normalize_clipboard_match_spec(step, op_name="assert_clipboard")
+
+
+def normalize_wait_clipboard_spec(step: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize wait_clipboard parameters (text, match/exact/regex, case_sensitive, absent, timeout_ms, poll_ms)."""
+    spec = _normalize_clipboard_match_spec(step, op_name="wait_clipboard")
+    timeout_ms, poll_ms = _normalize_poll_timeout_params(
+        step, op_name="wait_clipboard", default_timeout_ms=2500, default_poll_ms=25.0,
+    )
+    spec["timeout_ms"] = timeout_ms
+    spec["poll_ms"] = poll_ms
+    return spec
 
 
 def normalize_retry_spec(raw: Any) -> dict[str, Any] | None:
@@ -1194,6 +1223,15 @@ def validate_act_steps(
                         "absent": cspec["absent"],
                         "match": cspec["match"],
                     })
+                elif op == "wait_clipboard":
+                    cspec = normalize_wait_clipboard_spec(raw_step)
+                    entry.update({
+                        "chars": len(cspec["text"]),
+                        "absent": cspec["absent"],
+                        "match": cspec["match"],
+                        "timeout_ms": cspec["timeout_ms"],
+                        "poll_ms": cspec["poll_ms"],
+                    })
                 elif op == "open_url":
                     raw_url = raw_step.get("url")
                     if not isinstance(raw_url, str) or not raw_url.strip():
@@ -1676,7 +1714,7 @@ class DesktopEngine:
                 if (
                     k in cls._AUDIT_REDACT_KEYS
                     and isinstance(v, str)
-                    and (len(v) > 40 or (k == "text" and step_op == "assert_clipboard"))
+                    and (len(v) > 40 or (k == "text" and step_op in ("assert_clipboard", "wait_clipboard")))
                 ):
                     out[k] = f"<{len(v)} chars>"
                 else:
@@ -2769,41 +2807,87 @@ class DesktopEngine:
             f"(scope={scope!r}, captures={captures}, resets={resets}, last_changed_pct={last_changed_pct:.2f})"
         )
 
+    def _eval_clipboard_spec(
+        self,
+        spec: dict[str, Any],
+        compiled_rx: re.Pattern[str] | None,
+    ) -> tuple[bool, int]:
+        """Evaluate clipboard text against a normalized clipboard spec without exposing content."""
+        raw_clip = self.clipboard.get_text()
+        clip_text = "" if raw_clip is None else str(raw_clip)
+        matched = self._window_field_matches(
+            clip_text,
+            spec["text"],
+            match_mode=spec["match"],
+            case_sensitive=spec["case_sensitive"],
+            compiled_rx=compiled_rx,
+        )
+        ok = (not matched) if spec["absent"] else matched
+        return ok, len(clip_text)
+
     def _run_assert_clipboard(self, step: dict[str, Any]) -> dict[str, Any]:
         """Instant non-destructive clipboard content assertion (zero sleep, never leaks clipboard text)."""
         spec = normalize_assert_clipboard_spec(step)
-        pattern: str = spec["text"]
-        expect_absent: bool = spec["absent"]
-        cs: bool = spec["case_sensitive"]
         match_mode: str = spec["match"]
-
-        flags = 0 if cs else re.IGNORECASE
-        rx = re.compile(pattern, flags) if match_mode == "regex" else None
-        raw_clip = self.clipboard.get_text()
-        clip_text = "" if raw_clip is None else str(raw_clip)
-        clip_len = len(clip_text)
-
-        matched = self._window_field_matches(
-            clip_text,
-            pattern,
-            match_mode=match_mode,
-            case_sensitive=cs,
-            compiled_rx=rx,
-        )
+        cs: bool = spec["case_sensitive"]
+        expect_absent: bool = spec["absent"]
+        rx = re.compile(spec["text"], 0 if cs else re.IGNORECASE) if match_mode == "regex" else None
+        ok, clip_len = self._eval_clipboard_spec(spec, rx)
 
         if expect_absent:
-            if not matched:
+            if ok:
                 return {"absent": True, "match": match_mode, "length": clip_len}
             raise AssertionError(
                 f"assert_clipboard failed: clipboard (length={clip_len}) unexpectedly matched forbidden pattern "
                 f"(match={match_mode!r}, case_sensitive={cs})"
             )
 
-        if matched:
+        if ok:
             return {"matched": True, "match": match_mode, "length": clip_len}
         raise AssertionError(
             f"assert_clipboard failed: clipboard (length={clip_len}) did not match expected pattern "
             f"(match={match_mode!r}, case_sensitive={cs})"
+        )
+
+    def _run_wait_clipboard(self, step: dict[str, Any]) -> dict[str, Any]:
+        """Poll clipboard until expected text appears or clears (zero sleep when already satisfied)."""
+        spec = normalize_wait_clipboard_spec(step)
+        match_mode: str = spec["match"]
+        cs: bool = spec["case_sensitive"]
+        expect_absent: bool = spec["absent"]
+        timeout_ms: int = spec["timeout_ms"]
+        poll_s: float = float(spec["poll_ms"]) / 1000.0
+        rx = re.compile(spec["text"], 0 if cs else re.IGNORECASE) if match_mode == "regex" else None
+
+        t_start = time.monotonic()
+        deadline = t_start + (timeout_ms / 1000.0)
+        polls = 0
+        last_len = 0
+
+        while True:
+            polls += 1
+            ok, last_len = self._eval_clipboard_spec(spec, rx)
+            waited_ms = round((time.monotonic() - t_start) * 1000.0, 1)
+            if ok:
+                key = "absent" if expect_absent else "matched"
+                return {
+                    key: True,
+                    "match": match_mode,
+                    "length": last_len,
+                    "waited_ms": waited_ms,
+                    "polls": polls,
+                }
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            if poll_s > 0.0:
+                time.sleep(min(poll_s, remaining))
+
+        state_desc = "matched forbidden pattern" if expect_absent else "did not match expected pattern"
+        raise TargetNotFoundError(
+            f"wait_clipboard timed out after {timeout_ms}ms: clipboard (length={last_len}) "
+            f"{state_desc} (match={match_mode!r}, case_sensitive={cs}, polls={polls})"
         )
 
     def _find_text_match(
@@ -4432,7 +4516,7 @@ class DesktopEngine:
                     break
 
             op = str(raw_step.get("op") or raw_step.get("action") or "").lower()
-            if op not in ("wait", "wait_window", "wait_stable", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "screenshot") and not (
+            if op not in ("wait", "wait_window", "wait_stable", "wait_clipboard", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "screenshot") and not (
                 op == "wait_any" and not _opt_bool(raw_step.get("click"), False)
             ):
                 had_mutation = True
@@ -5026,6 +5110,8 @@ class DesktopEngine:
             return self._run_wait_stable(step, None, background=True), extra_images
         if op == "assert_clipboard":
             return self._run_assert_clipboard(step), extra_images
+        if op == "wait_clipboard":
+            return self._run_wait_clipboard(step), extra_images
         if op in ("move", "hover"):
             pt = self.resolve_point(step, required=True, background=True)
             match_meta = dict(self._last_match_meta or {})
@@ -5472,6 +5558,9 @@ class DesktopEngine:
 
         if op == "assert_clipboard":
             return self._run_assert_clipboard(step), extra_images, active_win
+
+        if op == "wait_clipboard":
+            return self._run_wait_clipboard(step), extra_images, active_win
 
         if op == "open_url":
             url = str(step.get("url") or "").strip()
@@ -5954,7 +6043,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Execute batched desktop actions with a non-blocking 120Hz cyan AI cursor + click ripples (preserving "
             "your physical mouse). Chain full workflows in ONE call using launch, focus, open_url, wait_and_click, "
-            "wait_any, wait_window, wait_stable, assert_text, assert_gone, assert_window, assert_clipboard, click_and_type, click(text=...), keys, repeat, and wait(change=true, timeout_ms=800). "
+            "wait_any, wait_window, wait_stable, wait_clipboard, assert_text, assert_gone, assert_window, assert_clipboard, click_and_type, click(text=...), keys, repeat, and wait(change=true, timeout_ms=800). "
             "Text targets resolve locally via AX + 8-thread parallel OCR; pass observe='none' on intermediate bursts."
         ),
         "inputSchema": {
@@ -5963,7 +6052,7 @@ TOOLS: list[dict[str, Any]] = [
                 "steps": {
                     "type": "array",
                     "description": (
-                        "Ordered steps. Ops: click, click_and_type, wait_and_click, wait_any, wait_window, wait_stable, assert_text, assert_gone, assert_window, assert_clipboard, open_url, "
+                        "Ordered steps. Ops: click, click_and_type, wait_and_click, wait_any, wait_window, wait_stable, wait_clipboard, assert_text, assert_gone, assert_window, assert_clipboard, open_url, "
                         "keys, repeat, move/hover, drag, scroll, type, key/hotkey, ax_action, focus, window, launch, "
                         "wait, screenshot. Text targets support optional 'occurrence' (non-zero 1-based or negative index) "
                         "and 'near' (anchor string or {text, direction?: 'any'|'right'|'left'|'below'|'above', max_dist?}). "
@@ -5972,6 +6061,7 @@ TOOLS: list[dict[str, Any]] = [
                         "wait_window polls until a window matching app and/or title appears or disappears (supports absent, match: 'substring'|'exact'|'regex', case_sensitive, timeout_ms, poll_ms). "
                         "wait_stable polls until consecutive captures stay within threshold_pct (default 0.15%) for stable_ms (default 350ms, supports scope: 'screen'|'active'|'window'|'area', area, app/title/window_id, timeout_ms, poll_ms). "
                         "assert_clipboard verifies clipboard content without leaking text (supports match: 'substring'|'exact'|'regex', exact, regex, case_sensitive, absent). "
+                        "wait_clipboard polls clipboard content without leaking text until matched or cleared (supports match: 'substring'|'exact'|'regex', exact, regex, case_sensitive, absent, timeout_ms, poll_ms)."
                         "Any step also supports 'optional': true (skip target-not-found/timeout without bypassing policy) "
                         "and 'retry': 1..5 or {attempts: 1..5, delay_ms?: 0..2000}."
                     ),

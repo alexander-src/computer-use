@@ -2,6 +2,14 @@
 
 All notable changes to `computer-use` are documented here.
 
+## [2.19.0] - 2026-12-25
+
+### Polling `wait_clipboard` step op across foreground and background modes
+
+- Added `wait_clipboard` to `desktop_act` (`normalize_wait_clipboard_spec()` and `DesktopEngine._run_wait_clipboard()`, sharing `_normalize_clipboard_match_spec()` and `_normalize_poll_timeout_params()` with `assert_clipboard` and `wait_window`). Polls clipboard content for appearance (`absent: false`) or removal (`absent: true`) across `substring`, `exact`, and `regex` modes with `case_sensitive`, `timeout_ms` (default `2500ms`), and `poll_ms` (default `25ms`), returning immediately with zero sleep when already satisfied and raising `TargetNotFoundError` on timeout without leaking clipboard content.
+- Wired `wait_clipboard` trace and audit text redaction across `computer_use_mcp.py` (`_TRACE_TEXT_REDACT_OPS`, `_sanitize_audit_args`) and `scripts/trace_stats.py` (`_TEXT_REDACT_OPS`, `--trace-timeline`), plus `validate_act_steps()`, `dry_run`, `--validate-steps`, `--export-steps`, and `--schema`.
+- Bumped `SERVER_VERSION` and `plugin.json` to `2.19.0` and added cross-platform unit, mock-clipboard, optional/retry, redaction, and CLI tests in `tests/test_wait_clipboard.py`.
+
 ## [2.18.0] - 2026-12-22
 
 ### Visual settle `wait_stable` step op across foreground and background modes

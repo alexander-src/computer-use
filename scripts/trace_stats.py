@@ -21,7 +21,7 @@ from typing import Any, Mapping
 from policy import extract_command_basename
 
 _ALWAYS_REDACT_KEYS = frozenset({"value", "type_text", "clipboard", "password", "secret", "token"})
-_TEXT_REDACT_OPS = frozenset({"type", "click_and_type", "assert_clipboard"})
+_TEXT_REDACT_OPS = frozenset({"type", "click_and_type", "assert_clipboard", "wait_clipboard"})
 _REDACTED_MARKER_RE = re.compile(r"^<redacted:\d+ chars>$")
 _AUDIT_REDACTED_MARKER_RE = re.compile(r"^<(?:redacted:)?\d+ chars>$")
 _AUDIT_LONG_TEXT_LIMIT = 40
@@ -1775,7 +1775,7 @@ def _summarize_step_target(op: str, args_obj: Mapping[str, Any] | None) -> str:
         if args_obj.get("area"):
             parts.append(f"area={args_obj['area']}")
         return " ".join(parts)[:48]
-    if op == "assert_clipboard":
+    if op in ("assert_clipboard", "wait_clipboard"):
         m = str(args_obj.get("match") or ("regex" if args_obj.get("regex") else ("exact" if args_obj.get("exact") else "substring")))
         prefix = "absent:" if args_obj.get("absent") else ""
         return f"{prefix}clipboard({m})"[:48]
