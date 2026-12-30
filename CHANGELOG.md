@@ -2,6 +2,14 @@
 
 All notable changes to `computer-use` are documented here.
 
+## [2.20.0] - 2026-12-30
+
+### In-sequence `set_clipboard` step op across foreground and background modes
+
+- Added `set_clipboard` to `desktop_act` (`normalize_set_clipboard_spec()` and `DesktopEngine._run_set_clipboard()`), enabling atomic clipboard writes (`action: "set"`, `text`) and clearing (`action: "clear"` or `clear: true`) inside batched foreground and background step sequences without breaking out to `desktop_clipboard`. Enforces `validate_clipboard_text()` NUL-byte and size caps, cancels pending clipboard auto-restore timers, and returns `{action, length, backend}` without echoing clipboard text.
+- Wired `set_clipboard` trace and audit text redaction across `computer_use_mcp.py` (`_TRACE_TEXT_REDACT_OPS`, `_sanitize_audit_args`) and `scripts/trace_stats.py` (`_TEXT_REDACT_OPS`, `--trace-timeline`), plus `validate_act_steps()`, `dry_run`, `--validate-steps`, `--export-steps`, and `--schema`.
+- Bumped `SERVER_VERSION` and `plugin.json` to `2.20.0` and added cross-platform unit, mock-clipboard, redaction, and CLI tests in `tests/test_set_clipboard.py`.
+
 ## [2.19.0] - 2026-12-25
 
 ### Polling `wait_clipboard` step op across foreground and background modes

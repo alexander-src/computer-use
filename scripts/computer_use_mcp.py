@@ -116,7 +116,7 @@ from trace_stats import (
 from uinput_driver import _split_combo_tokens
 
 SERVER_NAME = "computer-use"
-SERVER_VERSION = "2.19.0"
+SERVER_VERSION = "2.20.0"
 PROTOCOL_VERSION = "2024-11-05"
 
 _LINUX_SHIFT_V_TERMINALS = (
@@ -217,12 +217,12 @@ _AUDIT_DEFAULT_MAX_BYTES = 5 * 1024 * 1024  # 5 MiB
 _AUDIT_DEFAULT_BACKUPS = 3
 
 _FOREGROUND_ACT_OPS = frozenset({
-    "click", "click_and_type", "wait_and_click", "wait_any", "wait_window", "wait_stable", "wait_clipboard", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "open_url", "keys", "repeat",
+    "click", "click_and_type", "wait_and_click", "wait_any", "wait_window", "wait_stable", "wait_clipboard", "set_clipboard", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "open_url", "keys", "repeat",
     "move", "hover", "drag", "scroll", "type", "key", "hotkey", "press",
     "ax_action", "focus", "window", "launch", "wait", "screenshot",
 })
 _BACKGROUND_ACT_OPS = frozenset({
-    "click", "click_and_type", "wait_and_click", "wait_any", "wait_window", "wait_stable", "wait_clipboard", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "keys", "repeat",
+    "click", "click_and_type", "wait_and_click", "wait_any", "wait_window", "wait_stable", "wait_clipboard", "set_clipboard", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "keys", "repeat",
     "move", "hover", "drag", "scroll", "type", "key", "hotkey", "press",
     "launch", "wait", "screenshot",
 })
@@ -239,7 +239,7 @@ _MAX_STEP_RETRY_DELAY_MS = 2000
 _DEFAULT_STEP_RETRY_DELAY_MS = 100
 _TRACE_SCHEMA_VERSION = 1
 _TRACE_ALWAYS_REDACT_KEYS = frozenset({"value", "type_text", "clipboard", "password", "secret", "token"})
-_TRACE_TEXT_REDACT_OPS = frozenset({"type", "click_and_type", "assert_clipboard", "wait_clipboard"})
+_TRACE_TEXT_REDACT_OPS = frozenset({"type", "click_and_type", "assert_clipboard", "wait_clipboard", "set_clipboard"})
 
 _OPTIONAL_SKIP_SUBSTRINGS = (
     "not found",
@@ -523,6 +523,36 @@ def normalize_wait_clipboard_spec(step: dict[str, Any]) -> dict[str, Any]:
     spec["timeout_ms"] = timeout_ms
     spec["poll_ms"] = poll_ms
     return spec
+
+
+def normalize_set_clipboard_spec(step: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize set_clipboard parameters (action: 'set'|'clear', clear, text/value)."""
+    raw_clear = step.get("clear")
+    if raw_clear is not None and not isinstance(raw_clear, bool):
+        raise ValueError(f"set_clipboard 'clear' must be a boolean, got {type(raw_clear).__name__}")
+
+    raw_action = step.get("action")
+    if raw_action is not None:
+        if not isinstance(raw_action, str) or not raw_action.strip():
+            raise ValueError("set_clipboard 'action' must be 'set' or 'clear'")
+        action = raw_action.strip().lower()
+        if action not in ("set", "clear"):
+            raise ValueError(f"Unsupported set_clipboard action: {action!r} (expected 'set' or 'clear')")
+        if raw_clear is True and action == "set":
+            raise ValueError("set_clipboard cannot combine clear=True with action='set'")
+    else:
+        action = "clear" if raw_clear else "set"
+
+    if action == "clear":
+        return {"action": "clear", "text": ""}
+
+    raw_text = step.get("text") if step.get("text") is not None else step.get("value")
+    if raw_text is None:
+        raise ValueError("set_clipboard requires 'text' when action='set'")
+    if not isinstance(raw_text, str):
+        raise ValueError(f"set_clipboard 'text' must be a string, got {type(raw_text).__name__}")
+    validate_clipboard_text(raw_text)
+    return {"action": "set", "text": raw_text}
 
 
 def normalize_retry_spec(raw: Any) -> dict[str, Any] | None:
@@ -1232,6 +1262,12 @@ def validate_act_steps(
                         "timeout_ms": cspec["timeout_ms"],
                         "poll_ms": cspec["poll_ms"],
                     })
+                elif op == "set_clipboard":
+                    cspec = normalize_set_clipboard_spec(raw_step)
+                    entry.update({
+                        "action": cspec["action"],
+                        "chars": len(cspec["text"]),
+                    })
                 elif op == "open_url":
                     raw_url = raw_step.get("url")
                     if not isinstance(raw_url, str) or not raw_url.strip():
@@ -1714,7 +1750,7 @@ class DesktopEngine:
                 if (
                     k in cls._AUDIT_REDACT_KEYS
                     and isinstance(v, str)
-                    and (len(v) > 40 or (k == "text" and step_op in ("assert_clipboard", "wait_clipboard")))
+                    and (len(v) > 40 or (k == "text" and step_op in ("assert_clipboard", "wait_clipboard", "set_clipboard")))
                 ):
                     out[k] = f"<{len(v)} chars>"
                 else:
@@ -2889,6 +2925,17 @@ class DesktopEngine:
             f"wait_clipboard timed out after {timeout_ms}ms: clipboard (length={last_len}) "
             f"{state_desc} (match={match_mode!r}, case_sensitive={cs}, polls={polls})"
         )
+
+    def _run_set_clipboard(self, step: dict[str, Any]) -> dict[str, Any]:
+        """Set or clear the system clipboard cleanly inside a desktop_act sequence."""
+        spec = normalize_set_clipboard_spec(step)
+        self._cancel_clip_restore()
+        self.clipboard.set_text(spec["text"])
+        return {
+            "action": spec["action"],
+            "length": len(spec["text"]),
+            "backend": getattr(self.clipboard, "backend", "clipboard"),
+        }
 
     def _find_text_match(
         self,
@@ -5112,6 +5159,8 @@ class DesktopEngine:
             return self._run_assert_clipboard(step), extra_images
         if op == "wait_clipboard":
             return self._run_wait_clipboard(step), extra_images
+        if op == "set_clipboard":
+            return self._run_set_clipboard(step), extra_images
         if op in ("move", "hover"):
             pt = self.resolve_point(step, required=True, background=True)
             match_meta = dict(self._last_match_meta or {})
@@ -5561,6 +5610,9 @@ class DesktopEngine:
 
         if op == "wait_clipboard":
             return self._run_wait_clipboard(step), extra_images, active_win
+
+        if op == "set_clipboard":
+            return self._run_set_clipboard(step), extra_images, active_win
 
         if op == "open_url":
             url = str(step.get("url") or "").strip()
@@ -6043,7 +6095,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Execute batched desktop actions with a non-blocking 120Hz cyan AI cursor + click ripples (preserving "
             "your physical mouse). Chain full workflows in ONE call using launch, focus, open_url, wait_and_click, "
-            "wait_any, wait_window, wait_stable, wait_clipboard, assert_text, assert_gone, assert_window, assert_clipboard, click_and_type, click(text=...), keys, repeat, and wait(change=true, timeout_ms=800). "
+            "wait_any, wait_window, wait_stable, wait_clipboard, set_clipboard, assert_text, assert_gone, assert_window, assert_clipboard, click_and_type, click(text=...), keys, repeat, and wait(change=true, timeout_ms=800). "
             "Text targets resolve locally via AX + 8-thread parallel OCR; pass observe='none' on intermediate bursts."
         ),
         "inputSchema": {
@@ -6052,7 +6104,7 @@ TOOLS: list[dict[str, Any]] = [
                 "steps": {
                     "type": "array",
                     "description": (
-                        "Ordered steps. Ops: click, click_and_type, wait_and_click, wait_any, wait_window, wait_stable, wait_clipboard, assert_text, assert_gone, assert_window, assert_clipboard, open_url, "
+                        "Ordered steps. Ops: click, click_and_type, wait_and_click, wait_any, wait_window, wait_stable, wait_clipboard, set_clipboard, assert_text, assert_gone, assert_window, assert_clipboard, open_url, "
                         "keys, repeat, move/hover, drag, scroll, type, key/hotkey, ax_action, focus, window, launch, "
                         "wait, screenshot. Text targets support optional 'occurrence' (non-zero 1-based or negative index) "
                         "and 'near' (anchor string or {text, direction?: 'any'|'right'|'left'|'below'|'above', max_dist?}). "
@@ -6061,7 +6113,8 @@ TOOLS: list[dict[str, Any]] = [
                         "wait_window polls until a window matching app and/or title appears or disappears (supports absent, match: 'substring'|'exact'|'regex', case_sensitive, timeout_ms, poll_ms). "
                         "wait_stable polls until consecutive captures stay within threshold_pct (default 0.15%) for stable_ms (default 350ms, supports scope: 'screen'|'active'|'window'|'area', area, app/title/window_id, timeout_ms, poll_ms). "
                         "assert_clipboard verifies clipboard content without leaking text (supports match: 'substring'|'exact'|'regex', exact, regex, case_sensitive, absent). "
-                        "wait_clipboard polls clipboard content without leaking text until matched or cleared (supports match: 'substring'|'exact'|'regex', exact, regex, case_sensitive, absent, timeout_ms, poll_ms)."
+                        "wait_clipboard polls clipboard content without leaking text until matched or cleared (supports match: 'substring'|'exact'|'regex', exact, regex, case_sensitive, absent, timeout_ms, poll_ms). "
+                        "set_clipboard writes or clears the system clipboard with NUL-byte and size guards without leaking text (supports action: 'set'|'clear', clear, text)."
                         "Any step also supports 'optional': true (skip target-not-found/timeout without bypassing policy) "
                         "and 'retry': 1..5 or {attempts: 1..5, delay_ms?: 0..2000}."
                     ),
