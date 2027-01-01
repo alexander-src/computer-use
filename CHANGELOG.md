@@ -2,6 +2,13 @@
 
 All notable changes to `computer-use` are documented here.
 
+## [2.21.0] - 2027-01-01
+
+### Bounded `scroll_until` step op across foreground and background modes
+- Added `scroll_until` to `desktop_act` (`normalize_scroll_until_spec()` and `DesktopEngine._run_scroll_until()` in `scripts/computer_use_mcp.py`), repeatedly scrolling (`direction`: `down`, `up`, `left`, `right`, `clicks`, `max_scrolls` 1..200, `delay_ms`) until target `text` appears via AX/OCR (or disappears when `absent: true` with `substring`/`exact`/`regex` matching). Checks the initial frame before scrolling, supports `click: true` with `offset_x`/`offset_y`/`button`/`count`, `area`, `near`, `occurrence`, and raises `TargetNotFoundError` when exhausted so `optional: true` and bounded `retry` work consistently.
+- Wired `scroll_until` into `validate_act_steps()`, `dry_run`, `--validate-steps`, `--export-steps`, `--trace-timeline`, `scripts/trace_stats.py` (`_summarize_step_target`), and `--schema`.
+- Bumped `SERVER_VERSION` and `plugin.json` to `2.21.0` and added unit, mock-engine, schema, and timeline tests in `tests/test_scroll_until.py`.
+
 ## [2.20.0] - 2026-12-30
 
 ### In-sequence `set_clipboard` step op across foreground and background modes
