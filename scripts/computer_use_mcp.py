@@ -3071,6 +3071,174 @@ class DesktopEngine:
             "backend": getattr(self.clipboard, "backend", "clipboard"),
         }
 
+    def _run_scroll_until(
+        self,
+        step: dict[str, Any],
+        active_win: dict[str, Any] | None = None,
+        *,
+        background: bool = False,
+        smooth: bool = True,
+        independent_cursor: bool = True,
+        _depth: int = 0,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any] | None]:
+        """Repeatedly scroll until target text appears (or disappears when absent=True), optionally clicking it."""
+        spec = normalize_scroll_until_spec(step)
+        q: str = spec["text"]
+        expect_absent: bool = spec["absent"]
+        cs: bool = spec["case_sensitive"]
+        match_mode: str = spec["match"]
+        direction: str = spec["direction"]
+        clicks: int = spec["clicks"]
+        max_scrolls: int = spec["max_scrolls"]
+        delay_s = max(0.0, min(2.0, float(spec["delay_ms"]) / 1000.0))
+        do_click: bool = spec["click"]
+        allow_ocr: bool = spec["ocr"]
+        area = spec["area"]
+        occ = spec["occurrence"]
+        near_spec = spec["near"]
+        ox: int = spec["offset_x"]
+        oy: int = spec["offset_y"]
+        btn: str = spec["button"]
+        cnt: int = spec["count"]
+
+        anchor_step = {
+            k: v for k, v in step.items()
+            if k in ("ref", "x", "y", "nx", "ny", "coord_scope")
+        }
+        pt = (
+            self.resolve_point(anchor_step, active_win=active_win, required=False, background=background)
+            if anchor_step
+            else None
+        )
+
+        ffm = False if background else (bool(getattr(self, "_focus_follows_mouse", lambda: False)()) if hasattr(self, "_focus_follows_mouse") else False)
+        extra_images: list[dict[str, Any]] = []
+        t_start = time.monotonic()
+        last_miss: dict[str, Any] | None = None
+        last_gone_hit: dict[str, Any] | None = None
+
+        for scroll_idx in range(max_scrolls + 1):
+            if expect_absent:
+                last_gone_hit = self._find_assert_gone_hit(
+                    q,
+                    active_win,
+                    match_mode=match_mode,
+                    case_sensitive=cs,
+                    area=area,
+                    allow_ocr=allow_ocr,
+                    background=background,
+                    occurrence=occ,
+                    near=near_spec,
+                )
+                if last_gone_hit is None:
+                    return {
+                        "absent": True,
+                        "text": q,
+                        "match": match_mode,
+                        "scrolls": scroll_idx,
+                        "direction": direction,
+                        "clicks_per_scroll": clicks,
+                        "waited_ms": round((time.monotonic() - t_start) * 1000.0, 1),
+                    }, extra_images, active_win
+            else:
+                hit, miss = self._find_text_match(
+                    q,
+                    active_win,
+                    area=area,
+                    allow_ocr=allow_ocr,
+                    background=background,
+                    case_sensitive=cs,
+                    occurrence=occ,
+                    near=near_spec,
+                )
+                if miss is not None:
+                    last_miss = miss
+                if hit is not None:
+                    src = str(hit.get("source") or "ocr")
+                    cx, cy = int(hit["center"][0]), int(hit["center"][1])
+                    if background:
+                        px, py = cx + ox, cy + oy
+                    else:
+                        px, py = self._clamp_screen(cx + ox, cy + oy)
+                    match_meta = self._extract_match_meta(hit) if (occ is not None or near_spec is not None) else {}
+                    out: dict[str, Any] = {
+                        "found": True,
+                        "text": q,
+                        "pos": [px, py],
+                        "source": src,
+                        "scrolls": scroll_idx,
+                        "direction": direction,
+                        "clicks_per_scroll": clicks,
+                        "clicked": False,
+                        "waited_ms": round((time.monotonic() - t_start) * 1000.0, 1),
+                        **match_meta,
+                    }
+                    if do_click:
+                        if background:
+                            cpos = self.background.click(px, py, button=btn, count=cnt)
+                            out.update({"clicked": True, "pos": list(cpos), "button": btn, "count": cnt})
+                        else:
+                            click_res, c_imgs, active_win = self._exec_step(
+                                "click",
+                                {"op": "click", "x": px, "y": py, "button": btn, "count": cnt},
+                                active_win,
+                                smooth=smooth,
+                                independent_cursor=independent_cursor,
+                                _depth=_depth,
+                            )
+                            extra_images.extend(c_imgs)
+                            out.update({**click_res, "clicked": True})
+                    return out, extra_images, active_win
+
+            if scroll_idx == max_scrolls:
+                break
+
+            if background:
+                self.background.scroll(
+                    direction=direction,
+                    clicks=clicks,
+                    x=pt[0] if pt else None,
+                    y=pt[1] if pt else None,
+                )
+            else:
+                saved_user_pos = None
+                if pt is not None:
+                    if scroll_idx == 0:
+                        self._glide_ai_cursor(pt[0], pt[1], label="Scroll", smooth=smooth, move_os_cursor=False)
+                    if independent_cursor and not ffm:
+                        saved_user_pos = self._safe_user_cursor()
+                try:
+                    self.input.scroll(
+                        direction=direction,
+                        clicks=clicks,
+                        x=pt[0] if pt else None,
+                        y=pt[1] if pt else None,
+                    )
+                finally:
+                    if saved_user_pos is not None:
+                        time.sleep(0.005)
+                        try:
+                            self._restore_user_cursor(saved_user_pos[0], saved_user_pos[1])
+                        except Exception:
+                            pass
+            if delay_s > 0.0:
+                time.sleep(delay_s)
+
+        if expect_absent:
+            matched_txt = (last_gone_hit or {}).get("text") or q
+            raise TargetNotFoundError(
+                f"scroll_until timed out after {max_scrolls} scroll(s) ({direction}): "
+                f"{matched_txt!r} remained present (match={match_mode!r}, case_sensitive={cs})"
+            )
+        detail = (
+            f" ({last_miss['reason']})"
+            if (last_miss and (occ is not None or near_spec is not None) and last_miss.get("reason"))
+            else ""
+        )
+        raise TargetNotFoundError(
+            f"scroll_until did not find {q!r} after {max_scrolls} scroll(s) ({direction}){detail}"
+        )
+
     def _find_text_match(
         self,
         query: str,
@@ -5295,6 +5463,10 @@ class DesktopEngine:
             return self._run_wait_clipboard(step), extra_images
         if op == "set_clipboard":
             return self._run_set_clipboard(step), extra_images
+        if op == "scroll_until":
+            res_su, su_imgs, _ = self._run_scroll_until(step, None, background=True, _depth=_depth)
+            extra_images.extend(su_imgs)
+            return res_su, extra_images
         if op in ("move", "hover"):
             pt = self.resolve_point(step, required=True, background=True)
             match_meta = dict(self._last_match_meta or {})
@@ -5747,6 +5919,17 @@ class DesktopEngine:
 
         if op == "set_clipboard":
             return self._run_set_clipboard(step), extra_images, active_win
+
+        if op == "scroll_until":
+            self._last_wait_frame = None
+            return self._run_scroll_until(
+                step,
+                active_win,
+                background=False,
+                smooth=smooth,
+                independent_cursor=independent_cursor,
+                _depth=_depth,
+            )
 
         if op == "open_url":
             url = str(step.get("url") or "").strip()
