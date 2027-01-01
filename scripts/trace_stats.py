@@ -1782,6 +1782,11 @@ def _summarize_step_target(op: str, args_obj: Mapping[str, Any] | None) -> str:
     if op == "set_clipboard":
         act = "clear" if (args_obj.get("clear") or str(args_obj.get("action") or "").lower() == "clear") else "set"
         return f"clipboard:{act}"
+    if op == "scroll_until":
+        direction = str(args_obj.get("direction") or "down").lower()
+        prefix = "gone:" if args_obj.get("absent") else ""
+        q = str(args_obj.get("text") or args_obj.get("target") or "").strip()
+        return f"scroll({direction}):{prefix}{q}"[:48]
     if op == "open_url" and args_obj.get("url"):
         return str(args_obj["url"])[:48]
     if op == "repeat":
