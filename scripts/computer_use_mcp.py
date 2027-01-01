@@ -217,12 +217,12 @@ _AUDIT_DEFAULT_MAX_BYTES = 5 * 1024 * 1024  # 5 MiB
 _AUDIT_DEFAULT_BACKUPS = 3
 
 _FOREGROUND_ACT_OPS = frozenset({
-    "click", "click_and_type", "wait_and_click", "wait_any", "wait_window", "wait_stable", "wait_clipboard", "set_clipboard", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "open_url", "keys", "repeat",
+    "click", "click_and_type", "wait_and_click", "wait_any", "wait_window", "wait_stable", "wait_clipboard", "set_clipboard", "scroll_until", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "open_url", "keys", "repeat",
     "move", "hover", "drag", "scroll", "type", "key", "hotkey", "press",
     "ax_action", "focus", "window", "launch", "wait", "screenshot",
 })
 _BACKGROUND_ACT_OPS = frozenset({
-    "click", "click_and_type", "wait_and_click", "wait_any", "wait_window", "wait_stable", "wait_clipboard", "set_clipboard", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "keys", "repeat",
+    "click", "click_and_type", "wait_and_click", "wait_any", "wait_window", "wait_stable", "wait_clipboard", "set_clipboard", "scroll_until", "assert_text", "assert_gone", "assert_window", "assert_clipboard", "keys", "repeat",
     "move", "hover", "drag", "scroll", "type", "key", "hotkey", "press",
     "launch", "wait", "screenshot",
 })
@@ -553,6 +553,116 @@ def normalize_set_clipboard_spec(step: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"set_clipboard 'text' must be a string, got {type(raw_text).__name__}")
     validate_clipboard_text(raw_text)
     return {"action": "set", "text": raw_text}
+
+
+def normalize_scroll_until_spec(step: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize scroll_until parameters (text/target, absent, direction, clicks, max_scrolls, delay_ms, click, area, near, occurrence)."""
+    raw_q = step.get("text") if step.get("text") is not None else step.get("target")
+    if not isinstance(raw_q, str) or not raw_q.strip():
+        raise ValueError("scroll_until requires a non-empty 'text' string")
+    q = raw_q.strip()
+
+    raw_absent = step.get("absent")
+    if raw_absent is not None and not isinstance(raw_absent, bool):
+        raise ValueError(f"scroll_until 'absent' must be a boolean, got {type(raw_absent).__name__}")
+    absent_flag = bool(raw_absent) if raw_absent is not None else False
+
+    raw_cs = step.get("case_sensitive")
+    if raw_cs is not None and not isinstance(raw_cs, bool):
+        raise ValueError(f"scroll_until 'case_sensitive' must be a boolean, got {type(raw_cs).__name__}")
+    cs_flag = bool(raw_cs) if raw_cs is not None else False
+
+    match_mode = normalize_assert_match_mode(step, pattern=q, case_sensitive=cs_flag)
+    if not absent_flag and match_mode != "substring":
+        raise ValueError("scroll_until 'match'/'exact'/'regex' is only supported with absent=true")
+
+    raw_dir = step.get("direction")
+    if raw_dir is None:
+        direction = "down"
+    elif not isinstance(raw_dir, str) or not raw_dir.strip():
+        raise ValueError(f"Invalid scroll_until direction: {raw_dir!r}")
+    else:
+        direction = raw_dir.strip().lower()
+        if direction not in _VALID_SCROLL_DIRECTIONS:
+            raise ValueError(f"Invalid scroll_until direction: {direction!r}")
+
+    raw_clicks = step.get("clicks") if step.get("clicks") is not None else step.get("amount")
+    if raw_clicks is None:
+        clicks = 5
+    elif isinstance(raw_clicks, bool) or not isinstance(raw_clicks, int):
+        raise ValueError(f"scroll_until 'clicks' must be an integer >= 1, got {raw_clicks!r}")
+    elif raw_clicks < 1:
+        raise ValueError(f"scroll_until 'clicks' must be >= 1, got {raw_clicks}")
+    else:
+        clicks = raw_clicks
+
+    raw_max = step.get("max_scrolls")
+    if raw_max is None:
+        max_scrolls = 15
+    elif isinstance(raw_max, bool) or not isinstance(raw_max, int):
+        raise ValueError(f"scroll_until 'max_scrolls' must be an integer in 1..200, got {raw_max!r}")
+    elif not (1 <= raw_max <= 200):
+        raise ValueError(f"scroll_until 'max_scrolls' must be in 1..200, got {raw_max}")
+    else:
+        max_scrolls = raw_max
+
+    raw_delay = step.get("delay_ms")
+    if raw_delay is None:
+        delay_ms = 120.0
+    elif isinstance(raw_delay, bool) or not isinstance(raw_delay, (int, float)):
+        raise ValueError(f"scroll_until 'delay_ms' must be a finite number >= 0, got {type(raw_delay).__name__}")
+    elif not math.isfinite(float(raw_delay)) or float(raw_delay) < 0:
+        raise ValueError(f"scroll_until 'delay_ms' must be finite and >= 0, got {raw_delay!r}")
+    else:
+        delay_ms = float(raw_delay)
+
+    raw_click = step.get("click")
+    if raw_click is not None and not isinstance(raw_click, bool):
+        raise ValueError(f"scroll_until 'click' must be a boolean, got {type(raw_click).__name__}")
+    click_flag = bool(raw_click) if raw_click is not None else False
+    if absent_flag and click_flag:
+        raise ValueError("scroll_until cannot combine 'click=true' with 'absent=true'")
+
+    raw_ocr = step.get("ocr")
+    if raw_ocr is not None and not isinstance(raw_ocr, bool):
+        raise ValueError(f"scroll_until 'ocr' must be a boolean, got {type(raw_ocr).__name__}")
+    allow_ocr = bool(raw_ocr) if raw_ocr is not None else True
+
+    area = DesktopEngine._parse_area(step.get("area"), required=False)
+    occ = validate_occurrence(step.get("occurrence"))
+    near_v = normalize_near_spec(step.get("near"))
+    ox = _opt_int(step.get("offset_x"), 0)
+    oy = _opt_int(step.get("offset_y"), 0)
+
+    btn = _opt_str(step.get("button"), "left").lower()
+    if btn not in _VALID_MOUSE_BUTTONS:
+        raise ValueError(f"Unsupported button: {btn!r}")
+    raw_double = step.get("double")
+    if raw_double is not None and not isinstance(raw_double, bool):
+        raise ValueError(f"scroll_until 'double' must be a boolean, got {type(raw_double).__name__}")
+    cnt = 2 if bool(raw_double) else _opt_int(step.get("count"), 1)
+    if cnt < 1:
+        raise ValueError(f"click count must be >= 1, got {cnt}")
+
+    return {
+        "text": q,
+        "absent": absent_flag,
+        "case_sensitive": cs_flag,
+        "match": match_mode,
+        "direction": direction,
+        "clicks": clicks,
+        "max_scrolls": max_scrolls,
+        "delay_ms": delay_ms,
+        "click": click_flag,
+        "ocr": allow_ocr,
+        "area": area,
+        "occurrence": occ,
+        "near": near_v,
+        "offset_x": ox,
+        "offset_y": oy,
+        "button": btn,
+        "count": cnt,
+    }
 
 
 def normalize_retry_spec(raw: Any) -> dict[str, Any] | None:
@@ -1268,6 +1378,30 @@ def validate_act_steps(
                         "action": cspec["action"],
                         "chars": len(cspec["text"]),
                     })
+                elif op == "scroll_until":
+                    anchor_step = {
+                        k: v for k, v in raw_step.items()
+                        if k not in ("text", "target", "text_target")
+                    }
+                    _validate_point_fields(anchor_step, prefix="", required=False, allow_text=False, step_idx=t_idx, op=op, path=loc)
+                    sspec = normalize_scroll_until_spec(raw_step)
+                    entry.update({
+                        "text": sspec["text"],
+                        "absent": sspec["absent"],
+                        "direction": sspec["direction"],
+                        "clicks": sspec["clicks"],
+                        "max_scrolls": sspec["max_scrolls"],
+                        "delay_ms": sspec["delay_ms"],
+                        "click": sspec["click"],
+                    })
+                    if sspec["absent"]:
+                        entry["match"] = sspec["match"]
+                    if sspec["area"] is not None:
+                        entry["area"] = list(sspec["area"])
+                    if sspec["occurrence"] is not None:
+                        entry["occurrence"] = sspec["occurrence"]
+                    if sspec["near"] is not None:
+                        entry["near"] = sspec["near"]
                 elif op == "open_url":
                     raw_url = raw_step.get("url")
                     if not isinstance(raw_url, str) or not raw_url.strip():
@@ -6095,7 +6229,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Execute batched desktop actions with a non-blocking 120Hz cyan AI cursor + click ripples (preserving "
             "your physical mouse). Chain full workflows in ONE call using launch, focus, open_url, wait_and_click, "
-            "wait_any, wait_window, wait_stable, wait_clipboard, set_clipboard, assert_text, assert_gone, assert_window, assert_clipboard, click_and_type, click(text=...), keys, repeat, and wait(change=true, timeout_ms=800). "
+            "wait_any, wait_window, wait_stable, wait_clipboard, set_clipboard, scroll_until, assert_text, assert_gone, assert_window, assert_clipboard, click_and_type, click(text=...), keys, repeat, and wait(change=true, timeout_ms=800). "
             "Text targets resolve locally via AX + 8-thread parallel OCR; pass observe='none' on intermediate bursts."
         ),
         "inputSchema": {
@@ -6104,7 +6238,7 @@ TOOLS: list[dict[str, Any]] = [
                 "steps": {
                     "type": "array",
                     "description": (
-                        "Ordered steps. Ops: click, click_and_type, wait_and_click, wait_any, wait_window, wait_stable, wait_clipboard, set_clipboard, assert_text, assert_gone, assert_window, assert_clipboard, open_url, "
+                        "Ordered steps. Ops: click, click_and_type, wait_and_click, wait_any, wait_window, wait_stable, wait_clipboard, set_clipboard, scroll_until, assert_text, assert_gone, assert_window, assert_clipboard, open_url, "
                         "keys, repeat, move/hover, drag, scroll, type, key/hotkey, ax_action, focus, window, launch, "
                         "wait, screenshot. Text targets support optional 'occurrence' (non-zero 1-based or negative index) "
                         "and 'near' (anchor string or {text, direction?: 'any'|'right'|'left'|'below'|'above', max_dist?}). "
@@ -6114,7 +6248,8 @@ TOOLS: list[dict[str, Any]] = [
                         "wait_stable polls until consecutive captures stay within threshold_pct (default 0.15%) for stable_ms (default 350ms, supports scope: 'screen'|'active'|'window'|'area', area, app/title/window_id, timeout_ms, poll_ms). "
                         "assert_clipboard verifies clipboard content without leaking text (supports match: 'substring'|'exact'|'regex', exact, regex, case_sensitive, absent). "
                         "wait_clipboard polls clipboard content without leaking text until matched or cleared (supports match: 'substring'|'exact'|'regex', exact, regex, case_sensitive, absent, timeout_ms, poll_ms). "
-                        "set_clipboard writes or clears the system clipboard with NUL-byte and size guards without leaking text (supports action: 'set'|'clear', clear, text)."
+                        "set_clipboard writes or clears the system clipboard with NUL-byte and size guards without leaking text (supports action: 'set'|'clear', clear, text). "
+                        "scroll_until scrolls a target area or window up to max_scrolls (default 15) until text appears or disappears (supports direction: 'down'|'up'|'left'|'right', clicks, max_scrolls, delay_ms, absent, click, area, near, occurrence)."
                         "Any step also supports 'optional': true (skip target-not-found/timeout without bypassing policy) "
                         "and 'retry': 1..5 or {attempts: 1..5, delay_ms?: 0..2000}."
                     ),
